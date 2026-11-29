@@ -18,6 +18,7 @@ The swap engine, protocols and wallet handling are BasicSwap's; they are not cop
 | BasicSwap with the XBT coin module | fork: [AwokenLazarus/basicswap](https://github.com/AwokenLazarus/basicswap), branch `xbt` |
 | The commit this repo is tested against | [`basicswap.pin`](basicswap.pin) |
 | Scripts to run the regtest swaps and audit them | [`scripts/`](scripts) |
+| The taker's side as a Rust library, for the web page (started) | [`taker/`](taker) |
 | Design notes: replay protection, the service fee, what is tested | [`docs/design.md`](docs/design.md) |
 | Plan for the web page a swap is made from | [`docs/web-taker.md`](docs/web-taker.md) |
 
