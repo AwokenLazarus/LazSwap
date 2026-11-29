@@ -1,0 +1,4 @@
+# The BasicSwap fork and commit LazSwap is tested against. Sourced by scripts/setup.sh.
+BASICSWAP_REPO=https://github.com/AwokenLazarus/basicswap
+BASICSWAP_BRANCH=xbt
+BASICSWAP_COMMIT=1fb951df81c18ac30fa9e606a559a8dff3e7f2bb
