@@ -11,7 +11,7 @@ export DATADIRS=${DATADIRS:-/dev/shm/lazswap-regtest}
 rm -rf "$DATADIRS"
 cd "$SRC"
 if [ $# -eq 0 ]; then
-  set -- -k "test_01_a_full_swap or test_01_b or test_02_a or test_03_a or test_04_a or test_3"
+  set -- -k "test_01_a_full_swap or test_01_b or test_02_a or test_03_a or test_04_a or test_3 or test_4"
 fi
-python -m pytest -p no:cacheprovider tests/basicswap/test_xbt_sighash.py tests/basicswap/test_xbt_shared_history.py
+python -m pytest -p no:cacheprovider tests/basicswap/test_xbt_sighash.py tests/basicswap/test_xbt_shared_history.py tests/basicswap/test_xbt_rates.py
 python -m pytest -p no:cacheprovider tests/basicswap/extended/test_xbt.py "$@"

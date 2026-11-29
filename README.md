@@ -18,7 +18,8 @@ The swap engine, protocols and wallet handling are BasicSwap's; they are not cop
 | BasicSwap with the XBT coin module | fork: [AwokenLazarus/basicswap](https://github.com/AwokenLazarus/basicswap), branch `xbt` |
 | The commit this repo is tested against | [`basicswap.pin`](basicswap.pin) |
 | Scripts to run the regtest swaps and audit them | [`scripts/`](scripts) |
-| Design notes: replay protection, what is tested | [`docs/design.md`](docs/design.md) |
+| Design notes: replay protection, the service fee, what is tested | [`docs/design.md`](docs/design.md) |
+| Plan for the web page a swap is made from | [`docs/web-taker.md`](docs/web-taker.md) |
 
 XBT is Bitcoin on BLAKE2b proof of work (Bitcoin Knots 29.4.1 and later, from block 961,640).
 BTC here means the coin of the SHA-256 fork. The two share their history up to that block,
@@ -30,6 +31,7 @@ which is the one thing a swap between them has to be careful about: see the desi
 - XBT to BTC and BTC to XBT
 - Refunds for both pairs, for whichever side walks away
 - Every signature a swap puts on the XBT chain is replay protected (`SIGHASH_UNIFIED`)
+- A service fee (1% in the tests) paid on-chain by a completed swap, and by none that is refunded
 
 ## Run the tests
 
