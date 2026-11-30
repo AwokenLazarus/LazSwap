@@ -1,0 +1,10 @@
+honest_seller: [ok] No violation found 
+honest_taker: [ok] No violation found 
+both_honest: [ok] No violation found 
+no_u1_clocks: [ok] No violation found 
+no_u2_seller: [violation] Found an issue 
+no_u2_taker: [violation] Found an issue 
+no_u3_view: [violation] Found an issue 
+no_u3_taker: [violation] Found an issue 
+no_u4_finisher: [violation] Found an issue 
+no_margin: [violation] Found an issue 
