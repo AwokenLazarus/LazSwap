@@ -116,5 +116,6 @@ export async function watch(env) {
     if (funded) report.funded++;
     await put(l, "open", "open");
   }
+  if (now % 3600 < 60) await guard("prune", () => env.store.prune(now));
   return report;
 }

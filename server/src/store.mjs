@@ -21,6 +21,7 @@ export class MemoryStore {
     return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status)).sort((a, b) => a.updated - b.updated).slice(0, limit).map((d) => structuredClone(d));
   }
   async delete(kind, id) { this.docs.delete(`${kind}/${id}`); }
+  async prune() {}
   // Counts one more event under `key` in the current window; returns the count.
   async bump(key, windowSecs, now) {
     const k = `${key}/${Math.floor(now / windowSecs)}`;
@@ -64,6 +65,8 @@ export class D1Store {
     return results.map((r) => JSON.parse(r.body));
   }
   async delete(kind, id) { await this.db.prepare("DELETE FROM docs WHERE kind = ? AND id = ?").bind(kind, id).run(); }
+  // Counters of windows long past are dropped: called by the watchtower now and then.
+  async prune(now) { await this.db.prepare("DELETE FROM counters WHERE expires < ?").bind(now).run(); }
   async bump(key, windowSecs, now) {
     const k = `${key}/${Math.floor(now / windowSecs)}`;
     const row = await this.db.prepare("INSERT INTO counters (k, n, expires) VALUES (?, 1, ?) ON CONFLICT (k) DO UPDATE SET n = n + 1 RETURNING n").bind(k, now + 2 * windowSecs).first();
