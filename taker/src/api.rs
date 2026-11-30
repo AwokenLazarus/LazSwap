@@ -193,6 +193,27 @@ fn dispatch(req: &Value) -> Reply {
             Ok(json!({"script": hex::encode(script.as_bytes()), "p2wpkh": script.is_p2wpkh()}))
         }
         "script_address" => Ok(json!({"address": address_of(&ScriptBuf::from(bytes(req, "script")?), network(req)?)?})),
+        // Which output of a transaction pays a script, and how much.
+        "find_output" => {
+            let (tx, spk) = (tx(req, "tx")?, ScriptBuf::from(bytes(req, "script")?));
+            let (vout, out) = tx.output.iter().enumerate().find(|(_, o)| o.script_pubkey == spk).ok_or("no output pays that script")?;
+            Ok(json!({"vout": vout, "value": out.value.to_sat(), "txid": tx.compute_txid().to_string()}))
+        }
+        "txid" => Ok(json!({"txid": tx(req, "tx")?.compute_txid().to_string()})),
+        // Whether a transaction spends a given output.
+        "spends" => {
+            let (tx, txid, vout): (_, String, u32) = (tx(req, "tx")?, field(req, "txid")?, field(req, "vout")?);
+            Ok(json!({"spends": tx.input.iter().any(|i| i.previous_output.vout == vout && i.previous_output.txid.to_string() == txid)}))
+        }
+        // The script of the one output of a transaction that carries exactly `value`.
+        "find_output_script" => {
+            let (tx, value): (_, u64) = (tx(req, "tx")?, field(req, "value")?);
+            let mut hits = tx.output.iter().filter(|o| o.value.to_sat() == value);
+            match (hits.next(), hits.next()) {
+                (Some(o), None) => Ok(json!({"script": hex::encode(o.script_pubkey.as_bytes())})),
+                _ => Err("not exactly one output of that value".into()),
+            }
+        }
         "deposit_for" => Ok(json!({"sats": wallet::deposit_for(field(req, "amount")?, field(req, "fee_rate")?)})),
         // Pays `amount` to `dest` from the coins at a key's address; the rest goes to `change`.
         "pay" => {

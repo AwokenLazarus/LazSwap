@@ -1,0 +1,51 @@
+// Where the server keeps listings and swaps: documents by id, in a D1 table or, for tests, in
+// memory. Nothing stored here is a secret that moves coins. Emails are kept apart from the
+// public documents.
+
+export class MemoryStore {
+  constructor() { this.docs = new Map(); this.counters = new Map(); }
+  async get(kind, id) { const d = this.docs.get(`${kind}/${id}`); return d ? structuredClone(d) : null; }
+  async put(kind, id, status, doc) { this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated })); }
+  async list(kind, statuses, limit = 200) {
+    return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status))
+      .sort((a, b) => b.updated - a.updated).slice(0, limit).map((d) => structuredClone(d));
+  }
+  async delete(kind, id) { this.docs.delete(`${kind}/${id}`); }
+  // Counts one more event under `key` in the current window; returns the count.
+  async bump(key, windowSecs, now) {
+    const k = `${key}/${Math.floor(now / windowSecs)}`;
+    const n = (this.counters.get(k) || 0) + 1;
+    this.counters.set(k, n);
+    return n;
+  }
+}
+
+export const SCHEMA = `
+CREATE TABLE IF NOT EXISTS docs (kind TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, updated INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (kind, id));
+CREATE INDEX IF NOT EXISTS docs_by_status ON docs (kind, status, updated);
+CREATE TABLE IF NOT EXISTS counters (k TEXT PRIMARY KEY, n INTEGER NOT NULL, expires INTEGER NOT NULL);
+`;
+
+export class D1Store {
+  constructor(db) { this.db = db; }
+  async get(kind, id) {
+    const row = await this.db.prepare("SELECT body FROM docs WHERE kind = ? AND id = ?").bind(kind, id).first();
+    return row ? JSON.parse(row.body) : null;
+  }
+  async put(kind, id, status, doc) {
+    const body = JSON.stringify({ ...doc, id, kind, status });
+    await this.db.prepare("INSERT INTO docs (kind, id, status, updated, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET status = excluded.status, updated = excluded.updated, body = excluded.body")
+      .bind(kind, id, status, doc.updated, body).run();
+  }
+  async list(kind, statuses, limit = 200) {
+    const marks = statuses.map(() => "?").join(",");
+    const { results } = await this.db.prepare(`SELECT body FROM docs WHERE kind = ? AND status IN (${marks}) ORDER BY updated DESC LIMIT ?`).bind(kind, ...statuses, limit).all();
+    return results.map((r) => JSON.parse(r.body));
+  }
+  async delete(kind, id) { await this.db.prepare("DELETE FROM docs WHERE kind = ? AND id = ?").bind(kind, id).run(); }
+  async bump(key, windowSecs, now) {
+    const k = `${key}/${Math.floor(now / windowSecs)}`;
+    const row = await this.db.prepare("INSERT INTO counters (k, n, expires) VALUES (?, 1, ?) ON CONFLICT (k) DO UPDATE SET n = n + 1 RETURNING n").bind(k, now + 2 * windowSecs).first();
+    return row.n;
+  }
+}

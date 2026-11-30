@@ -2,8 +2,14 @@
 // a JSON request in, a JSON reply out. See taker/src/api.rs for the operations.
 
 export async function loadSwap(source) {
-  const bytes = source instanceof ArrayBuffer || ArrayBuffer.isView(source) ? source : await (await fetch(source)).arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
+  // `source` is a URL, the module's bytes, or an already compiled WebAssembly.Module.
+  let instance;
+  if (source instanceof WebAssembly.Module) {
+    instance = await WebAssembly.instantiate(source, {});
+  } else {
+    const bytes = source instanceof ArrayBuffer || ArrayBuffer.isView(source) ? source : await (await fetch(source)).arrayBuffer();
+    ({ instance } = await WebAssembly.instantiate(bytes, {}));
+  }
   const { memory, lazswap_alloc, lazswap_free, lazswap_call } = instance.exports;
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
