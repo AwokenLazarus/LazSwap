@@ -14,7 +14,7 @@ const NOW = 1_800_000_000;
 
 // A chain as the readers of web/chain.mjs present it.
 class FakeChain {
-  constructor() { this.txs = new Map(); this.time = NOW; this.sent = []; this.coins = new Map(); }
+  constructor() { this.txs = new Map(); this.time = NOW; this.sent = []; this.coins = new Map(); this.junk = []; }
   add(hex, { confirmations = 1 } = {}) {
     const txid = swap({ op: "txid", tx: hex }).txid;
     this.txs.set(txid, { txid, hex, confirmations });
@@ -23,17 +23,16 @@ class FakeChain {
   async tip() { return { height: 1000, hash: "00", time: this.time, mediantime: this.time - 3600 }; }
   async tx(txid) { return this.txs.get(txid) || null; }
   async utxos(address) { return this.coins.get(address) || []; }
-  async spender(txid, vout) {
-    for (const t of this.txs.values()) {
-      if (swap({ op: "spends", tx: t.hex, txid, vout }).spends) return { txid: t.txid, hex: t.hex, confirmed: t.confirmations > 0 };
-    }
-    return null;
+  // As web/chain.mjs `spends`: what looks like a spend of the output, unproven.
+  async spends(txid, vout) {
+    const candidates = [...this.txs.values()].filter((t) => swap({ op: "spends", tx: t.hex, txid, vout }).spends).map((t) => ({ txid: t.txid, hex: t.hex }));
+    return { unspent: candidates.length ? false : true, candidates: [...candidates, ...this.junk] };
   }
   async broadcast(hex) { this.sent.push(hex); this.add(hex, { confirmations: 0 }); return { accepted: 2, errors: [] }; }
 }
 
 function world() {
-  const env = { store: new MemoryStore(), swap, chains: { btc: new FakeChain(), xbt: new FakeChain() }, clock: NOW, mails: [], network: "main" };
+  const env = { store: new MemoryStore(), swap, chains: { btc: new FakeChain(), xbt: new FakeChain() }, clock: NOW, mails: [], network: "main", open: true };
   env.now = () => env.clock;
   env.mail = async (to, subject, text) => { env.mails.push({ to, subject, text }); };
   return env;
@@ -47,7 +46,7 @@ const SELLER_TOKEN = "s".repeat(40), TAKER_TOKEN = "t".repeat(40);
 // A seller's page lists; returns what the page keeps.
 async function list(env, email = "seller@example.org", seed = 21) {
   const seller = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-  const { id } = await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_script: seller.deposit_script, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN), email });
+  const { id } = await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN), email });
   return { id, seller };
 }
 
@@ -86,7 +85,10 @@ test("a swap runs through the server, and the watchtower pays the seller", async
   // A take whose payment is not on chain is not accepted.
   const { taker, lockA, request } = await takeIt(env, id, board.listings[0].listing);
   await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 425);
-  env.chains.btc.add(lockA.hex);
+  // Nor one that is only in a mempool: it could still be replaced.
+  env.chains.btc.add(lockA.hex, { confirmations: 0 });
+  await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 425);
+  confirm(env.chains.btc, lockA.txid, 1);
   await post(env, `/api/listings/${id}/take`, request);
   assert.equal(env.mails.length, 1);
   assert.equal(env.mails[0].to, "seller@example.org");
@@ -181,36 +183,113 @@ test("the watchtower refunds both sides when a swap stalls", async () => {
   assert.deepEqual(env.chains.btc.sent, [request.refund_a_tx]);
 });
 
-test("the watchtower concludes nothing it cannot prove", async () => {
+test("what an explorer makes up neither ends a swap nor hides how it really ended", async () => {
   const env = world();
   const { id, seller } = await list(env);
-  const { lockA, request } = await takeIt(env, id, seller.listing);
+  const { taker, lockA, request } = await takeIt(env, id, seller.listing);
   env.chains.btc.add(lockA.hex);
   await post(env, `/api/listings/${id}/take`, request);
   const visit = visitOf(seller, request.take, env.clock);
   env.chains.xbt.add(visit.lock_b_tx.hex);
   await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
 
-  // An explorer shows a "spend" of the seller's lock that is neither its refund nor a claim
-  // (here: some other transaction's bytes). The swap is not written off.
-  const realSpender = env.chains.xbt.spender.bind(env.chains.xbt);
-  env.chains.xbt.spender = async () => ({ txid: lockA.txid, hex: lockA.hex, confirmed: true });
+  // An explorer offers "spends" of both locks: bytes that name the outpoints and carry no
+  // valid signature. They are first in line, ahead of anything real.
+  const fake = (lockTx) => {
+    const info = swap({ op: "tx_info", tx: lockTx });
+    return swap({ op: "pay", chain: "btc", key: key(9), utxos: [{ txid: info.txid, vout: 0, value: 30_000 }, { txid: info.txid, vout: 1, value: 30_000 }], dest: addr(9).script, amount: 20_000, fee_rate: 2000, change: addr(9).script });
+  };
+  const junkB = fake(visit.lock_b_tx.hex), junkA = fake(lockA.hex);
+  env.chains.xbt.junk = [{ txid: junkB.txid, hex: junkB.hex }];
+  env.chains.btc.junk = [{ txid: junkA.txid, hex: junkA.hex }];
+  env.chains.xbt.txs.set(junkB.txid, { txid: junkB.txid, hex: junkB.hex, confirmations: 9 });
   await watch(env);
-  assert.equal((await env.store.get("listing", id)).status, "locked");
-  assert.match(JSON.stringify((await env.store.get("listing", id)).swap.log), /neither its refund nor a claim/);
+  assert.equal((await env.store.get("listing", id)).status, "locked", "not written off");
 
-  // The chain cannot be read: nothing changes, and it is reported.
-  env.chains.xbt.spender = async () => { throw new Error("explorers do not agree"); };
-  const report = await watch(env);
-  assert.equal(report.errors.length, 1);
-  assert.equal((await env.store.get("listing", id)).status, "locked");
-
-  // Back to normal, the taker collects and the seller is paid.
-  env.chains.xbt.spender = realSpender;
-  const claim = swap({ op: "taker_claim", state: (await takeIt(env, id, seller.listing)).taker.state, locked: visit.locked, now: env.clock });
+  // The taker really collects. The junk does not hide it: the seller is paid.
+  const claim = swap({ op: "taker_claim", state: taker.state, locked: visit.locked, now: env.clock });
   env.chains.xbt.add(claim.claim_b_tx.hex, { confirmations: 0 });
+  let report = await watch(env);
+  assert.deepEqual(report.errors, []);
+  assert.equal(env.chains.btc.sent.length, 1, "the payout to the seller was published");
+  // The seller's refund, public because it was sent and lost the race, is no reason to call it refunded.
+  env.chains.xbt.add(visit.refund_b_tx.hex, { confirmations: 0 });
+  confirm(env.chains.xbt, claim.claim_b_tx.txid, 3);
   await watch(env);
-  assert.equal(env.chains.btc.sent.length, 1);
+  assert.equal((await env.store.get("listing", id)).status, "locked");
+  confirm(env.chains.btc, swap({ op: "txid", tx: env.chains.btc.sent[0] }).txid, 2);
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).outcome, "completed");
+
+  // And when the chain cannot be read, nothing changes and it is reported.
+  const env2 = world();
+  const two = await list(env2);
+  const t2 = await takeIt(env2, two.id, two.seller.listing);
+  env2.chains.btc.add(t2.lockA.hex);
+  await post(env2, `/api/listings/${two.id}/take`, t2.request);
+  const v2 = visitOf(two.seller, t2.request.take, env2.clock);
+  env2.chains.xbt.add(v2.lock_b_tx.hex);
+  await post(env2, `/api/listings/${two.id}/locked`, lockedBody(v2), SELLER_TOKEN);
+  env2.chains.xbt.spends = async () => { throw new Error("explorers do not agree"); };
+  report = await watch(env2);
+  assert.ok(report.errors.length >= 1);
+  assert.equal((await env2.store.get("listing", two.id)).status, "locked");
+});
+
+test("a refund that is due is sent even when an explorer claims the lock is spent", async () => {
+  const env = world();
+  const { id, seller } = await list(env);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  const info = swap({ op: "tx_info", tx: lockA.hex });
+  const junk = swap({ op: "pay", chain: "btc", key: key(9), utxos: [{ txid: info.txid, vout: 0, value: 30_000 }, { txid: info.txid, vout: 1, value: 30_000 }], dest: addr(9).script, amount: 20_000, fee_rate: 2000, change: addr(9).script });
+  env.chains.btc.junk = [{ txid: junk.txid, hex: junk.hex }];
+  env.clock = env.chains.btc.time = request.take.refund_a_time + 3600 + 1;
+  await watch(env);
+  assert.deepEqual(env.chains.btc.sent, [request.refund_a_tx]);
+});
+
+test("while LazSwap is not open only the operator starts anything; a lister must hold the deposit key", async () => {
+  const env = world();
+  env.open = false;
+  env.operatorHash = await sha("p".repeat(40));
+  const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const asOp = (path, body) => handle(env, "POST", path, body, "x", null, "p".repeat(40));
+  await assert.rejects(handle(env, "POST", "/api/listings", good, "x"), (e) => e.status === 403);
+  await assert.rejects(handle(env, "POST", "/api/listings", good, "x", null, "q".repeat(40)), (e) => e.status === 403);
+  const { id } = await asOp("/api/listings", good);
+  await assert.rejects(post(env, `/api/listings/${id}/reserve`, { auth_hash: await sha(TAKER_TOKEN) }), (e) => e.status === 403);
+  await asOp(`/api/listings/${id}/reserve`, { auth_hash: await sha(TAKER_TOKEN) });
+  assert.equal((await get(env, "/api/listings")).listings.length, 1, "anyone may look");
+  assert.equal((await get(env, "/api/health")).open, false);
+  // The seller of an existing listing is never shut out.
+  env.clock += 50 * 60;
+  await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
+
+  // A listing that names someone else's address as its deposit is refused: the proof is by key.
+  env.open = true;
+  const other = swap({ op: "seller_new", terms, seed: key(33), recv_a: addr(1).script, refund_b: addr(2).script });
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_pubkey: other.deposit_pubkey }, "y"), /listing/);
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_proof: other.deposit_proof }, "y"), /listing/);
+  const made = await handle(env, "POST", "/api/listings", { ...good, deposit_script: other.deposit_script }, "y");
+  assert.equal((await get(env, `/api/listings/${made.id}`)).deposit_script, seller.deposit_script, "the address is derived from the key, not taken from the request");
+});
+
+test("a taker the server never accepted can still leave its refund with the watchtower", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { taker, lockA, request } = await takeIt(env, id, seller.listing);
+  const body = { chain: "btc", lock_txid: lockA.txid, script: taker.lock_a_witness_script, kt: taker.kt, ks: taker.ks, refund_tx: request.refund_a_tx };
+  await assert.rejects(post(env, "/api/refunds", body), (e) => e.status === 425);
+  env.chains.btc.add(lockA.hex);
+  await assert.rejects(post(env, "/api/refunds", { ...body, refund_tx: lockA.hex }), /refund/);
+  await assert.rejects(post(env, "/api/refunds", { ...body, kt: seller.listing.ks }), /refund/);
+  await post(env, "/api/refunds", body);
+  env.clock = env.chains.btc.time = request.take.refund_a_time + 3600 + 1;
+  await watch(env);
+  assert.deepEqual(env.chains.btc.sent, [request.refund_a_tx]);
 });
 
 test("takes and seller visits that do not check out never touch a listing", async () => {
@@ -246,17 +325,21 @@ test("takes and seller visits that do not check out never touch a listing", asyn
   await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
   await still("locked");
 
-  // A seller's lock that never reaches the chain is given up on; the taker's refund stays on watch.
+  // A seller's lock that is not on chain is set aside, and still looked at: when it turns up
+  // after all, the swap is watched again. The taker's refund stays on watch throughout.
   env.clock += 2 * 3600 + 60;
   await watch(env);
   await still("abandoned");
   assert.equal((await env.store.list("refund", ["pending"])).length, 1);
+  env.chains.xbt.add(visit.lock_b_tx.hex);
+  await watch(env);
+  await still("locked");
 });
 
 test("bad requests are turned away", async () => {
   const env = world();
   const { id, seller } = await list(env, null);
-  const good = { terms, listing: seller.listing, deposit_script: seller.deposit_script, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   const refuse = (change, pattern) => assert.rejects(handle(env, "POST", "/api/listings", { ...good, ...change }, "1.2.3.4"), pattern);
   await refuse({ terms: { ...terms, chain_b: "btc" } }, /pair/);
   await refuse({ terms: { ...terms, amount_a: 100 } }, /terms/);
@@ -298,6 +381,8 @@ test("a listing is held for the taker who reserved it", async () => {
   env.clock = again.reserved_until + 1;
   await watch(env);
   assert.equal((await get(env, "/api/listings")).listings[0].status, "open");
+  // A taker cannot hold a listing over and over without paying.
+  await assert.rejects(post(env, `/api/listings/${id}/reserve`, { auth_hash: request.auth_hash }), (e) => e.status === 409 || e.status === 429);
   // A lapsed hold does not stop a taker who has paid.
   await post(env, `/api/listings/${id}/reserve`, { auth_hash: other.auth_hash });
   env.clock += 46 * 60;

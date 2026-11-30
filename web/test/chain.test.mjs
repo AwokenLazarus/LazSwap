@@ -59,7 +59,7 @@ test("with one explorer down the other two still carry it; with two down nothing
   await assert.rejects(alone.tx(TX), NoQuorum);
   await assert.rejects(alone.utxos("addr"), NoQuorum);
   await assert.rejects(alone.feeRate(), NoQuorum);
-  await assert.rejects(alone.spender(TX, 0, "addr"), NoQuorum);
+  assert.equal((await alone.spends(TX, 0, "addr")).unspent, null);
   // A quorum that says "no such transaction" is an answer.
   assert.equal(await chain({ [A]: honest(), [B]: honest() }).tx("99".repeat(32)), null);
 });
@@ -91,28 +91,27 @@ test("broadcast reaches every explorer and counts those that took it", async () 
   assert.deepEqual(ex[A].posted, ["0200"]);
 });
 
-test("a spend counts only when its bytes prove it", async () => {
+test("spends: what the explorers offer, and whether a quorum calls the output spent", async () => {
   const SP = "ef".repeat(32), FAKE = "aa".repeat(32);
   const proof = `spend:${TX}:0`;
-  // Two explorers know the real spend; it is confirmed by both.
   const knows = () => ({ ...honest(), [`/tx/${TX}/outspends`]: [{ spent: true, txid: SP, status: { confirmed: true } }, { spent: false }], [`/tx/${SP}/hex`]: proof });
-  assert.deepEqual(await chain({ [A]: knows(), [B]: knows(), [C]: honest() }).spender(TX, 0, "addr"), { txid: SP, hex: proof, confirmed: true });
-  assert.equal(await chain({ [A]: knows(), [B]: knows() }).spender(TX, 1, "addr"), null);
-
-  // One explorer alone has seen it (in its mempool): the spend is real, and not confirmed.
+  assert.deepEqual(await chain({ [A]: knows(), [B]: knows(), [C]: honest() }).spends(TX, 0, "addr"), { unspent: false, candidates: [{ txid: SP, hex: proof }] });
+  assert.deepEqual(await chain({ [A]: knows(), [B]: knows() }).spends(TX, 1, "addr"), { unspent: true, candidates: [] });
+  // One explorer alone has seen a spend: it is offered, while the quorum still says unspent.
   const early = { ...honest(), "/address/addr/txs": [{ txid: SP, vin: [{ txid: TX, vout: 0 }], status: { confirmed: false } }], [`/tx/${SP}/hex`]: proof };
-  assert.deepEqual(await chain({ [A]: honest(), [B]: honest(), [C]: early }).spender(TX, 0, "addr"), { txid: SP, hex: proof, confirmed: false });
-
-  // One lying explorer claims a confirmed spend and serves bytes that spend nothing: with two
-  // honest explorers saying "unspent", the output is unspent.
-  const liar = { ...honest(), [`/tx/${TX}/outspends`]: [{ spent: true, txid: FAKE, status: { confirmed: true } }, { spent: false }], [`/tx/${FAKE}/hex`]: "0200",
-    "/address/addr/txs": [{ txid: FAKE, vin: [{ txid: TX, vout: 0 }], status: { confirmed: true } }] };
-  assert.equal(await chain({ [A]: liar, [B]: honest(), [C]: honest() }).spender(TX, 0, "addr"), null);
-  // With only one honest explorer beside it, nothing can be concluded either way.
-  await assert.rejects(chain({ [A]: liar, [B]: honest() }).spender(TX, 0, "addr"), NoQuorum);
-  // A real spend that a liar calls confirmed is still unconfirmed without a quorum.
-  const eager = { ...knows(), [`/tx/${TX}/outspends`]: [{ spent: true, txid: SP, status: { confirmed: true } }, { spent: false }] };
-  assert.equal((await chain({ [A]: eager, [B]: early, [C]: honest() }).spender(TX, 0, "addr")).confirmed, false);
+  assert.deepEqual(await chain({ [A]: honest(), [B]: honest(), [C]: early }).spends(TX, 0, "addr"), { unspent: true, candidates: [{ txid: SP, hex: proof }] });
+  // A liar's bytes that do not even name the output are dropped here; bytes that do are
+  // offered, and it is the caller that judges them by their signatures.
+  const liar = { ...honest(), [`/tx/${TX}/outspends`]: [{ spent: true, txid: FAKE, status: { confirmed: true } }, { spent: false }], [`/tx/${FAKE}/hex`]: "0200" };
+  assert.deepEqual(await chain({ [A]: liar, [B]: honest(), [C]: honest() }).spends(TX, 0, "addr"), { unspent: true, candidates: [] });
+  assert.equal((await chain({ [A]: liar, [B]: honest() }).spends(TX, 0, "addr")).unspent, null, "one against one: no agreement");
+  // Missing, short or broken answers are not answers.
+  const broken = { ...honest(), [`/tx/${TX}/outspends`]: null };
+  const short = { ...honest(), [`/tx/${TX}/outspends`]: [] };
+  assert.equal((await chain({ [A]: broken, [B]: short, [C]: honest() }).spends(TX, 0, "addr")).unspent, null);
+  // The real spend is offered even when a liar's candidate comes first.
+  const both = { ...knows(), [`/tx/${TX}/outspends`]: [{ spent: true, txid: FAKE }, { spent: false }], [`/tx/${FAKE}/hex`]: "0200" };
+  assert.deepEqual((await chain({ [A]: both, [B]: knows(), [C]: knows() }).spends(TX, 0, "addr")).candidates, [{ txid: SP, hex: proof }]);
 });
 
 test("the fee rate is the median of a quorum", async () => {

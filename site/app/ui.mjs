@@ -36,19 +36,21 @@ const store = {
   keys: async () => Object.keys(localStorage).filter((k) => k.startsWith("lazswap/")).map((k) => k.slice(8)),
 };
 
-// A party's token goes in a header, never in the URL.
+// A party's token goes in a header, never in the URL. While LazSwap is not open, the
+// operator's code goes along too: the server, not this page, decides who may start a swap.
 async function api(method, path, body, token) {
-  const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-lazswap-token": token } : {}) };
-  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
+  const code = localStorage.getItem("lazswap/operator");
+  const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-lazswap-token": token } : {}), ...(code ? { "x-lazswap-operator": code } : {}) };
+  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store", signal: AbortSignal.timeout(30000) });
   const out = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status });
   return out;
 }
 
 // One step of one swap at a time, across every tab of this browser: two tabs must never both
-// sign for the same swap.
+// sign for the same swap. (A browser without this lock is refused at start.)
 function exclusive(id, fn) {
-  return navigator.locks ? navigator.locks.request(`lazswap/${id}`, fn) : fn();
+  return navigator.locks.request(`lazswap/${id}`, fn);
 }
 
 let flow;
@@ -165,7 +167,7 @@ function card(r) {
     b.addEventListener("click", () => download(`lazswap-safety-${r.id}.json`, flow.safetyFile(r)));
     actions.append(b, " ");
   }
-  if (r.role === "seller" && !["taken", "locking", "locked", "done", "refunded"].includes(r.phase)) {
+  if (r.role === "seller" && !["taken", "locking", "locked"].includes(r.phase)) {
     const b = el("button", { textContent: r.phase === "listed" ? "Cancel and take my deposit back" : "Take back what is at the deposit address" });
     b.addEventListener("click", async () => {
       b.disabled = true;
@@ -199,8 +201,11 @@ $("import").addEventListener("change", async (e) => {
     if (data.lazswap_backup !== 1 || !Array.isArray(data.records)) throw new Error("not a LazSwap backup");
     for (const r of data.records) {
       if (!/^[0-9a-f]{18}$/.test(r.id) || !["seller", "taker"].includes(r.role)) throw new Error("a record in the file is not valid");
-      const have = await store.get(`swap/${r.id}`);
-      if (!have || (have.updated || 0) < (r.updated || 0)) await store.set(`swap/${r.id}`, r);
+      await exclusive(r.id, async () => {
+        const have = await store.get(`swap/${r.id}`);
+        if (have && have.role !== r.role) throw new Error(`this browser already has the other side of swap ${r.id}`);
+        if (!have || (have.updated || 0) < (r.updated || 0)) await store.set(`swap/${r.id}`, r);
+      });
     }
     status(`Restored ${data.records.length} swaps.`);
   } catch (err) { status(`Could not restore: ${err.message}`, true); }
@@ -222,7 +227,19 @@ async function tick() {
         // Read again inside the lock: another tab may have moved it on.
         const r = await store.get(`swap/${listed.id}`);
         if (!r || FINAL.includes(r.phase)) return;
-        try { await flow.step(r); } catch (e) { r.note = `Waiting: ${e.message}`; await flow.save(r); }
+        try { await flow.step(r); } catch (e) {
+          // The step is not half-kept: the stored record gets the message and nothing else.
+          const kept = await store.get(`swap/${listed.id}`);
+          kept.note = `Waiting: ${e.message}`;
+          await flow.save(kept);
+        }
+        // Once a swap has a signed refund, its safety file is saved without being asked for.
+        const now = await store.get(`swap/${listed.id}`);
+        if (now?.refund_tx && !now.safety_saved) {
+          download(`lazswap-safety-${now.id}.json`, flow.safetyFile(now));
+          now.safety_saved = true;
+          await flow.save(now);
+        }
       });
     }
     await drawMine();
@@ -231,10 +248,14 @@ async function tick() {
 
 // ---- not open yet: visitors can look, only the operator's test browser can act
 
-const OPEN = false;
-const operator = () => OPEN || location.hash === "#operator" || localStorage.getItem("lazswap/operator") === "1";
+// Whether the server is open comes from the server (/api/health). The operator's code is
+// given once as swap.lazarus-xbt.xyz/#operator=<code> and kept in this browser.
+let serverOpen = false;
+const given = /^#operator=([0-9a-f]{32,128})$/.exec(location.hash);
+if (given) { try { localStorage.setItem("lazswap/operator", given[1]); } catch {} history.replaceState(null, "", location.pathname); }
+const operator = () => serverOpen || !!localStorage.getItem("lazswap/operator");
 function gate() {
-  if (operator()) { try { localStorage.setItem("lazswap/operator", "1"); } catch {} return; }
+  if (operator()) return;
   document.querySelector(".tag").textContent = "Preview · not open yet";
   for (const b of document.querySelectorAll("#sell-form button, #board button")) { b.disabled = true; b.title = "LazSwap is still being tested and is not open yet."; }
 }
@@ -243,6 +264,8 @@ new MutationObserver(gate).observe(document.getElementById("board"), { childList
 // ---- start
 
 try {
+  if (!navigator.locks || !crypto?.subtle) throw new Error("it needs a current browser (Web Locks and Web Crypto)");
+  serverOpen = await api("GET", "/api/health").then((h) => !!h.open, () => false);
   const swap = await loadSwap("/app/lazswap.wasm");
   const verifySpend = verifier(swap);
   flow = new Flow({ swap, chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) }, api, store });

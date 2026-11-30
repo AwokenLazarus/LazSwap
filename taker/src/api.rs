@@ -107,8 +107,9 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let deposit_key = derive(&seed, "deposit");
                 let deposit_script = sign::p2wpkh_script(&sign::pubkey(&deposit_key).map_err(err)?);
                 let listing = seller.listing().map_err(err)?;
+                let (deposit_pubkey, deposit_proof) = protocol2::prove_listing(&listing, &deposit_key).map_err(err)?;
                 let state = SellerState { seller, deposit_key, chain_b: terms.chain_b, amount_b: terms.amount_b, fee_rate_b: terms.fee_rate_b, refund_b };
-                Ok(json!({"state": save(&state)?, "listing": listing, "deposit_script": hex::encode(deposit_script.as_bytes()),
+                Ok(json!({"state": save(&state)?, "listing": listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "deposit_script": hex::encode(deposit_script.as_bytes()),
                     "deposit_address": address_of(&deposit_script, network(req)?)?, "deposit_sats": wallet::deposit_for(terms.amount_b, terms.fee_rate_b)}))
             }
             // The seller's one visit. `take.lock_a_tx` must be confirmed on chain: the page checks.
@@ -129,8 +130,9 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let terms: protocol2::Terms = field(req, "terms")?;
                 let seed: [u8; 32] = fixed(req, "seed")?;
                 let taker = protocol2::Taker::new(terms.clone(), derive(&seed, "kt"), derive(&seed, "y"), field(req, "listing")?, script(req, "recv_b")?, script(req, "refund_a")?, field(req, "now")?).map_err(err)?;
-                let lock = taker.lock_a_script().map_err(err)?.to_p2wsh();
-                Ok(json!({"state": save(&taker)?, "lock_a_script": hex::encode(lock.as_bytes()), "lock_a_address": address_of(&lock, network(req)?)?, "amount": terms.amount_a}))
+                let (witness_script, kt, ks) = taker.lock_a().map_err(err)?;
+                let lock = witness_script.to_p2wsh();
+                Ok(json!({"state": save(&taker)?, "lock_a_witness_script": hex::encode(witness_script.as_bytes()), "kt": hex::encode(kt), "ks": hex::encode(ks), "lock_a_script": hex::encode(lock.as_bytes()), "lock_a_address": address_of(&lock, network(req)?)?, "amount": terms.amount_a}))
             }
             // The taker's payment as seen on chain: the message for the seller, and the refund.
             "taker_take" => {
@@ -151,13 +153,28 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "taker_claim" => {
                 let taker: protocol2::Taker = state(req)?;
                 let locked: protocol2::Locked = field(req, "locked")?;
-                Ok(json!({"claim_b_tx": tx_out(&taker.claim(&locked, field(req, "now")?).map_err(err)?), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string()}))
+                Ok(json!({"claim_b_tx": tx_out(&taker.claim(&locked, field(req, "now")?).map_err(err)?), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string(),
+                    "lock_b_witness_script": hex::encode(taker.lock_b_script(locked.refund_b_time).map_err(err)?.as_bytes())}))
+            }
+            // What a transaction spending a lock is, judged by its signatures: "claim" or "refund".
+            // Fails for anything else, such as bytes that only name the lock's outpoint.
+            "spend_kind" => {
+                let kind = protocol2::classify_spend(field(req, "chain")?, &tx(req, "lock_tx")?, &script(req, "script")?, &fixed(req, "kt")?, &fixed(req, "ks")?, &fixed(req, "owner")?, &tx(req, "seen")?).map_err(err)?;
+                Ok(json!({"kind": if kind == protocol2::SpendKind::Claim { "claim" } else { "refund" }, "txid": tx(req, "seen")?.compute_txid().to_string()}))
+            }
+            // A listing's proof that its poster holds the deposit key.
+            "listing_check" => {
+                let spk = protocol2::check_listing(&field(req, "listing")?, &fixed(req, "deposit_pubkey")?, &bytes(req, "deposit_proof")?).map_err(err)?;
+                Ok(json!({"deposit_script": hex::encode(spk.as_bytes())}))
             }
             // The public checks of a take and of a seller's visit, as the server runs them.
             "take_check" => {
                 let take: protocol2::Take = field(req, "take")?;
                 let spk = protocol2::check_take(&field(req, "terms")?, &field(req, "listing")?, &take, field(req, "now")?).map_err(err)?;
-                Ok(json!({"lock_a_script": hex::encode(spk.as_bytes()), "lock_a_txid": take.lock_a_tx.compute_txid().to_string(), "refund_a_time": take.refund_a_time}))
+                let listing: protocol2::Listing = field(req, "listing")?;
+                let witness_script = crate::swap2::lock_script(&take.kt, &listing.ks, &take.kt, take.refund_a_time);
+                Ok(json!({"lock_a_script": hex::encode(spk.as_bytes()), "lock_a_witness_script": hex::encode(witness_script.as_bytes()), "kt": hex::encode(take.kt), "ks": hex::encode(listing.ks),
+                    "lock_a_txid": take.lock_a_tx.compute_txid().to_string(), "lock_a_tx": hex::encode(serialize(&take.lock_a_tx)), "refund_a_time": take.refund_a_time}))
             }
             "locked_check" => {
                 let locked: protocol2::Locked = field(req, "locked")?;
@@ -175,7 +192,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
     })())
 }
 
-const KNOWN2: [&str; 12] = ["take_check", "locked_check", "terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_claim", "finish"];
+const KNOWN2: [&str; 14] = ["spend_kind", "listing_check", "take_check", "locked_check", "terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_claim", "finish"];
 
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {
@@ -220,6 +237,15 @@ fn dispatch(req: &Value) -> Reply {
         "tx_of" => Ok(tx_out(&field::<Transaction>(req, "tx")?)),
         // How a transaction's first input is shaped: used to tell a claim from a refund.
         "witness_items" => Ok(json!({"items": tx(req, "tx")?.input.first().map_or(0, |i| i.witness.len())})),
+        // A transaction's plain facts: its id, its lock time, what it spends and what it pays.
+        "tx_info" => {
+            let t = tx(req, "tx")?;
+            Ok(json!({"txid": t.compute_txid().to_string(), "lock_time": t.lock_time.to_consensus_u32(),
+                "inputs": t.input.iter().map(|i| json!({"txid": i.previous_output.txid.to_string(), "vout": i.previous_output.vout})).collect::<Vec<_>>(),
+                "outputs": t.output.iter().map(|o| json!({"script": hex::encode(o.script_pubkey.as_bytes()), "value": o.value.to_sat()})).collect::<Vec<_>>()}))
+        }
+        // The output script (P2WSH) of a witness script.
+        "p2wsh" => Ok(json!({"script": hex::encode(ScriptBuf::from(bytes(req, "script")?).to_p2wsh().as_bytes())})),
         "txid" => Ok(json!({"txid": tx(req, "tx")?.compute_txid().to_string()})),
         // Whether a transaction spends a given output.
         "spends" => {

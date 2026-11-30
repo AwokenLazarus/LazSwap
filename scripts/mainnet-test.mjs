@@ -36,8 +36,12 @@ const keys = Object.fromEntries(readFileSync(WALLET, "utf8").split("\n").filter(
 const wallet = { xbt: { key: keys.XBT_KEY }, btc: { key: keys.BTC_KEY } };
 for (const w of Object.values(wallet)) Object.assign(w, swap({ op: "key", key: w.key }));
 
+// The operator's code, while LazSwap is not open to everyone (LAZSWAP_OPERATOR_CODE in the admin file).
+const ADMIN = process.env.LAZSWAP_ADMIN_FILE || join(homedir(), ".config/lazswap/admin.env");
+const operatorCode = existsSync(ADMIN) ? (readFileSync(ADMIN, "utf8").match(/^LAZSWAP_OPERATOR_CODE=(\S+)/m) || [])[1] : null;
+
 async function api(method, path, body, token) {
-  const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-lazswap-token": token } : {}) };
+  const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-lazswap-token": token } : {}), ...(operatorCode ? { "x-lazswap-operator": operatorCode } : {}) };
   const res = await ua(API + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const out = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status });

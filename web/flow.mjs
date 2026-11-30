@@ -13,6 +13,8 @@
 //   store   { get(key), set(key, value), keys() } kept on the user's device
 //   clock   () -> Unix seconds
 
+import { lockSpends } from "./chain.mjs";
+
 export const CONFIRMATIONS = { btc: 2, xbt: 3 };
 // A payout or a collection counts as final after this many confirmations.
 const SETTLED = 2;
@@ -119,7 +121,8 @@ export class Flow {
     await this.checkFees(terms);
     const seed = randomHex(32), token = randomHex(32);
     const made = this.swap({ op: "seller_new", terms, seed, recv_a: this.script(receive), refund_b: this.script(refund), network: this.network });
-    const { id } = await this.api("POST", "/api/listings", { terms, listing: made.listing, deposit_script: made.deposit_script, deposit_sats: made.deposit_sats, auth_hash: await sha256hex(token), email: email || undefined });
+    const { id } = await this.api("POST", "/api/listings", { terms, listing: made.listing, deposit_pubkey: made.deposit_pubkey, deposit_proof: made.deposit_proof, deposit_sats: made.deposit_sats,
+      auth_hash: await sha256hex(token), email: email || undefined });
     const rec = { id, role: "seller", created: this.clock(), token, terms, state: made.state, listing: made.listing, deposit_address: made.deposit_address, deposit_script: made.deposit_script,
       deposit_sats: made.deposit_sats, funded: false };
     return this.save(this.note(rec, "listed", "Send your coins to the deposit address to fund the listing."));
@@ -134,6 +137,11 @@ export class Flow {
     return this.save(this.note(rec, "listed", `That buyer's request could not be used (${why}). The listing is open again.`));
   }
 
+  sellerLock(rec) {
+    const f = rec.finisher;
+    return { chain: rec.terms.chain_b, txid: rec.lock_b_tx.txid, vout: rec.lock_b_vout, address: this.address(rec.lock_b_script), hex: rec.lock_b_tx.hex, script: f.lock_b_script, kt: f.kt, ks: f.ks, owner: f.ks };
+  }
+
   async sellerStep(rec) {
     const { terms } = rec;
     const a = this.chains[terms.chain_a], b = this.chains[terms.chain_b];
@@ -143,6 +151,7 @@ export class Flow {
       const l = await this.api("GET", `/api/listings/${rec.id}`);
       if (l.status === "taken") return this.save(this.note(rec, "taken", "A buyer has paid. Checking their payment."));
       if (l.status === "cancelled" || l.status === "expired") return this.save(this.note(rec, l.status, `The listing is ${l.status}. If coins are still at its deposit address you can take them back.`));
+      if (["locked", "done", "abandoned"].includes(l.status)) return this.save(this.note(rec, null, "The server shows this listing as already swapped, but this browser has no record of it. Restore your latest backup or safety file."));
       return this.save(this.note(rec, null, rec.funded ? "Funded and on the board. Waiting for a buyer." : `Waiting for ${rec.deposit_sats} sats at the deposit address (confirmed).`));
     }
     if (rec.phase === "taken") {
@@ -162,10 +171,10 @@ export class Flow {
       const seen = await a.tx(checked.lock_a_txid);
       const need = this.confirmations[terms.chain_a];
       if (!seen || seen.confirmations < need) return this.save(this.note(rec, null, `The buyer's payment has ${seen?.confirmations || 0} of ${need} confirmations.`));
-      const vout = this.swap({ op: "find_output", tx: seen.hex, script: checked.lock_a_script }).vout;
-      if (await a.spender(checked.lock_a_txid, vout, this.address(checked.lock_a_script))) return this.reject(rec, "their payment was withdrawn");
-      // The payout to this seller is signed at the listing's fee rate: it must still be enough.
-      if (terms.fee_rate_a < await a.feeRate()) return this.reject(rec, "mining fees have risen since the listing was made; list again");
+      // The payout to this seller is signed at the listing's fee rate. If fees have run far
+      // above it, wait for them to come back down: the buyer's lock has many hours left, and
+      // the check above ends the wait when it does not.
+      if (terms.fee_rate_a * 2 < await a.feeRate()) return this.save(this.note(rec, null, "Mining fees are far above what this listing was priced for. Waiting for them to fall before locking your coins."));
       const coins = (await this.deposit(rec)).filter((u) => u.confirmed).map(({ txid, vout: n, value }) => ({ txid, vout: n, value }));
       let visit;
       try {
@@ -183,9 +192,13 @@ export class Flow {
       await this.save(this.note(rec, "locking", "Locking your coins for the buyer."));
     }
     if (rec.phase === "locking") {
-      const sent = await b.broadcast(rec.lock_b_tx.hex);
-      const seen = await b.tx(rec.lock_b_tx.txid).catch(() => null);
-      if (!seen && !sent.accepted) return this.save(this.note(rec, null, `Could not publish the lock yet: ${sent.errors[0] || "no explorer answered"}`));
+      const seen = await b.tx(rec.lock_b_tx.txid);
+      if (!seen) {
+        // Not published yet. A lock that would be nearly expired is not published at all.
+        if ((await this.now()) + CLAIM_MARGIN > rec.refund_time) return this.save(this.note(rec, "expired", "The lock was never published and its time has run out. Nothing left your deposit address; you can take it back."));
+        const sent = await b.broadcast(rec.lock_b_tx.hex);
+        return this.save(this.note(rec, null, sent.accepted ? "Your lock has been sent; waiting for the explorers to show it." : `Could not publish the lock yet: ${sent.errors[0] || "no explorer answered"}`));
+      }
       await this.save(this.note(rec, "locked", "Your coins are locked for the buyer."));
     }
     if (rec.phase === "locked") {
@@ -194,29 +207,29 @@ export class Flow {
         try {
           await this.api("POST", `/api/listings/${rec.id}/locked`, { locked: rec.locked, finisher: rec.finisher, refund_b_tx: rec.refund_tx }, rec.token);
           rec.reported = true;
-        } catch (e) { if (e.status === 409) rec.reported = true; else rec.report_error = e.message; }
-      }
-      const lock = await b.tx(rec.lock_b_tx.txid);
-      if (!lock?.confirmations) await b.broadcast(rec.lock_b_tx.hex);
-      const until = new Date(rec.pay_deadline * 1000 - 6 * 3600_000).toLocaleString();
-      const spent = lock ? await b.spender(rec.lock_b_tx.txid, rec.lock_b_vout, this.address(rec.lock_b_script)) : null;
-      if (spent?.txid === rec.refund_txid) {
-        return this.save(this.note(rec, spent.confirmed ? "refunded" : null, "The buyer did not collect. Your coins are back at your refund address" + (spent.confirmed ? "." : " once the refund confirms.")));
-      }
-      if (spent) {
-        let paid;
-        try { paid = this.swap({ op: "finish", finisher: rec.finisher, seen: spent.hex }).claim_a_tx; } catch (e) {
-          return this.save(this.note(rec, null, `Your lock was spent in a way this page does not recognise (${e.message}). Keep your safety file and check again shortly.`));
+        } catch (e) {
+          // Refused as "already": true only if what the server holds is this very lock.
+          const sw = e.status === 409 ? await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token).catch(() => null) : null;
+          rec.reported = sw?.lock_b_txid === rec.lock_b_tx.txid;
+          if (!rec.reported) rec.report_error = e.message;
         }
+      }
+      const lock = await b.tx(rec.lock_b_tx.txid).catch(() => null);
+      if (lock && !lock.confirmations) await b.broadcast(rec.lock_b_tx.hex);
+      const until = new Date(rec.pay_deadline * 1000 - 6 * 3600_000).toLocaleString();
+      const spent = await lockSpends(b, this.swap, this.sellerLock(rec));
+      if (spent.claim) {
+        const paid = this.swap({ op: "finish", finisher: rec.finisher, seen: spent.claim.hex }).claim_a_tx;
         rec.payout_txid = paid.txid;
-        const seen = await a.tx(paid.txid);
+        const seen = await a.tx(paid.txid).catch(() => null);
         if (seen?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Done. You have been paid."));
-        if (!seen?.confirmations) await a.broadcast(paid.hex);
+        await a.broadcast(paid.hex);
         return this.save(this.note(rec, null, `The buyer has collected. Your payment is on its way (${seen?.confirmations || 0} of ${SETTLED} confirmations). Keep this page open, or look in again before ${until}.`));
       }
+      if (spent.refund?.confirmations >= SETTLED) return this.save(this.note(rec, "refunded", "The buyer did not collect. Your coins are back at your refund address."));
       if ((await b.tip()).mediantime > rec.refund_time) {
         await b.broadcast(rec.refund_tx);
-        return this.save(this.note(rec, null, "The buyer did not collect in time. Your refund has been sent."));
+        return this.save(this.note(rec, null, "The buyer did not collect in time. Your refund has been sent and is confirming."));
       }
       return this.save(this.note(rec, null, `Your coins are locked for the buyer${rec.reported ? "" : " (the server has not confirmed it knows yet)"}. When they collect, LazSwap's server sends your payment, and so does this page whenever it is open. Look in again before ${until} to be sure you were paid.`));
     }
@@ -228,9 +241,14 @@ export class Flow {
   async withdraw(rec) {
     if (["taken", "locking", "locked"].includes(rec.phase)) throw new Error("a buyer has paid for this listing: it cannot be withdrawn now");
     if (rec.phase === "listed") {
-      await this.api("POST", `/api/listings/${rec.id}/cancel`, {}, rec.token).catch((e) => { if (e.status !== 409) throw e; });
-      const l = await this.api("GET", `/api/listings/${rec.id}`);
-      if (!["cancelled", "expired"].includes(l.status)) throw new Error(`the listing is ${l.status}: try again in a few minutes`);
+      // The server is asked to take the listing off first, so that nobody pays for it meanwhile.
+      // If the server cannot be reached at all, nobody can take the listing either.
+      let reached = true;
+      await this.api("POST", `/api/listings/${rec.id}/cancel`, {}, rec.token).catch((e) => { if (e.status === undefined) reached = false; else if (e.status !== 409) throw e; });
+      if (reached) {
+        const l = await this.api("GET", `/api/listings/${rec.id}`);
+        if (!["cancelled", "expired"].includes(l.status)) throw new Error(`the listing is ${l.status} right now (someone may be paying for it): try again in a little while`);
+      }
       rec.phase = "cancelled";
       await this.save(rec);
     }
@@ -252,57 +270,82 @@ export class Flow {
   // Holds a listing and makes the address to pay. `receive` is an address on the listing's
   // coin's chain, `refund` one on the chain the taker pays from.
   async take(listing, { receive, refund }) {
+    // One record per listing: a second take must never write over the keys of a first.
+    if (await this.store.get(`swap/${listing.id}`)) throw new Error("this browser already has a swap for this listing: see My swaps");
     const { terms } = listing;
     this.swap({ op: "terms_check", terms });
     if (terms.service_fee) throw new Error("this listing carries a fee: not taken");
     await this.checkFees(terms);
-    // The board's "funded" is the server's word; the coins are looked at here.
-    const funds = (await this.chains[terms.chain_b].utxos(this.address(listing.deposit_script))).filter((u) => u.confirmed).reduce((s, u) => s + u.value, 0);
-    if (funds < terms.amount_b) throw new Error("this listing is not funded");
+    // The board's word is checked here: the deposit address is the one whose key signed the
+    // listing, and the coins are there, confirmed.
+    const proven = this.swap({ op: "listing_check", listing: listing.listing, deposit_pubkey: listing.deposit_pubkey, deposit_proof: listing.deposit_proof }).deposit_script;
+    const funds = (await this.chains[terms.chain_b].utxos(this.address(proven))).filter((u) => u.confirmed).reduce((s, u) => s + u.value, 0);
+    if (funds < listing.deposit_sats || listing.deposit_sats < terms.amount_b) throw new Error("this listing is not funded");
+    const [receiveScript, refundScript, now] = [this.script(receive), this.script(refund), await this.now()];
     const seed = randomHex(32), token = randomHex(32);
-    const made = this.swap({ op: "taker_new", terms, seed, listing: listing.listing, recv_b: this.script(receive), refund_a: this.script(refund), now: await this.now(), network: this.network });
-    // Saved before the address is shown: the key to the refund is in `state`.
-    const rec = await this.save(this.note({ id: listing.id, role: "taker", created: this.clock(), token, terms, state: made.state, lock_a_address: made.lock_a_address, lock_a_script: made.lock_a_script, amount: made.amount,
-      refund_time: this.swap({ op: "taker_take_time", state: made.state }).refund_a_time }, "reserving", "Holding the listing for you."));
     const held = await this.api("POST", `/api/listings/${listing.id}/reserve`, { auth_hash: await sha256hex(token) });
-    rec.reserved_until = held.reserved_until;
+    const made = this.swap({ op: "taker_new", terms, seed, listing: listing.listing, recv_b: receiveScript, refund_a: refundScript, now, network: this.network });
+    // Saved before the address is shown: the key to the refund is in `state`.
+    const rec = { id: listing.id, role: "taker", created: this.clock(), token, terms, state: made.state, lock_a_address: made.lock_a_address, lock_a_script: made.lock_a_script, amount: made.amount,
+      lock_a_witness_script: made.lock_a_witness_script, kt: made.kt, ks: made.ks, refund_time: this.swap({ op: "taker_take_time", state: made.state }).refund_a_time, reserved_until: held.reserved_until };
     return this.save(this.note(rec, "pay", `Send exactly ${made.amount} sats to the address shown.`));
   }
 
-  // The taker's way out, whenever it is due: its refund, if its payment is still in the lock.
+  takerLockA(rec) {
+    return { chain: rec.terms.chain_a, txid: rec.lock_a_txid, vout: rec.lock_a_vout, address: rec.lock_a_address, hex: rec.lock_a_hex, script: rec.lock_a_witness_script, kt: rec.kt, ks: rec.ks, owner: rec.kt };
+  }
+
+  // The taker's way out, whenever it is due: its refund. Returns the record when it had
+  // something to say, null when the refund is not due yet.
   async takerRefund(rec) {
     if (!rec.refund_tx || !rec.lock_a_txid) return null;
     const a = this.chains[rec.terms.chain_a];
+    const spent = await lockSpends(a, this.swap, this.takerLockA(rec));
+    if (spent.refund?.confirmations >= SETTLED) return this.save(this.note(rec, "refunded", "Your payment has been returned."));
+    if (spent.claim?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Your payment was paid out to the seller."));
+    if (spent.claim) return this.save(this.note(rec, null, "Your payment is being paid out to the seller."));
     if ((await a.tip()).mediantime <= rec.refund_time) return null;
-    const refundTxid = this.txid(rec.refund_tx);
-    const spent = await a.spender(rec.lock_a_txid, rec.lock_a_vout, rec.lock_a_address);
-    if (spent?.txid === refundTxid && spent.confirmed) return this.save(this.note(rec, "refunded", "Your payment has been returned."));
-    if (spent && spent.txid !== refundTxid) return this.save(this.note(rec, spent.confirmed ? "done" : null, "Your payment went to the seller: the swap completed."));
     const sent = await a.broadcast(rec.refund_tx);
-    return this.save(this.note(rec, null, sent.accepted || spent ? "Your refund has been sent and is confirming." : `Your refund is due; could not publish it yet (${sent.errors[0] || "no explorer answered"}).`));
+    for (const hex of Object.values(rec.extra_refunds || {})) await a.broadcast(hex).catch(() => {});
+    return this.save(this.note(rec, null, sent.accepted || spent.refund ? "Your refund has been sent and is confirming." : `Your refund is due; could not publish it yet (${sent.errors[0] || "no explorer answered"}).`));
+  }
+
+  // The same verdict has to come several times in a row before a swap is given up on: one
+  // odd reply from the server is not the end of it.
+  async lost(rec, text, votes = 1) {
+    rec.lost_votes = (rec.lost_votes || 0) + 1;
+    if (rec.lost_votes < votes) return this.save(this.note(rec, null, "Checking with the server again."));
+    // The refund is left with the server's watchtower too, if it will have it.
+    if (rec.refund_tx && !rec.refund_left) {
+      rec.refund_left = await this.api("POST", "/api/refunds", { chain: rec.terms.chain_a, lock_txid: rec.lock_a_txid, script: rec.lock_a_witness_script, kt: rec.kt, ks: rec.ks, refund_tx: rec.refund_tx }).then(() => true, () => false);
+    }
+    const when = new Date((rec.refund_time + 3600) * 1000).toLocaleString();
+    const who = rec.refund_left ? "this page and LazSwap's server both send it" : "this page sends it when it is open at that time (keep your backup: the server does not hold this refund)";
+    return this.save(this.note(rec, "lost", `${text} Your payment comes back to your refund address after ${when}; ${who}.`));
   }
 
   async takerStep(rec) {
     const { terms } = rec;
     const a = this.chains[terms.chain_a], b = this.chains[terms.chain_b];
-    const lost = (text) => this.save(this.note(rec, "lost", `${text} Your payment comes back to your refund address after ${new Date((rec.refund_time + 3600) * 1000).toLocaleString()}; this page and LazSwap's server both send it.`));
 
     if (rec.phase === "pay") {
       const coins = await a.utxos(rec.lock_a_address);
-      // Only a payment of exactly the agreed amount is the swap's; anything else at the address
-      // (someone's dust, a second payment) is left aside.
+      // Only a payment of exactly the agreed amount is the swap's. Anything else at the address
+      // (a second payment, a wrong amount) gets a refund of its own, kept for later.
       const exact = coins.filter((u) => u.value === rec.amount);
-      if (!exact.length) {
-        const stray = coins.filter((u) => u.confirmed && u.value > 2000).sort((x, y) => y.value - x.value)[0];
+      const chosen = exact.find((u) => u.confirmed) || exact[0];
+      for (const u of coins.filter((c) => c.confirmed && c !== chosen && c.value > 2000)) {
+        const key = `${u.txid}:${u.vout}`;
+        if (rec.extra_refunds?.[key]) continue;
+        const tx = await a.tx(u.txid).catch(() => null);
+        try { (rec.extra_refunds ||= {})[key] = this.swap({ op: "taker_refund", state: rec.state, lock_a_tx: tx.hex }).refund_a_tx.hex; } catch { /* cannot be refunded by this page */ }
+      }
+      if (!chosen) {
+        const stray = coins.filter((u) => u.confirmed && rec.extra_refunds?.[`${u.txid}:${u.vout}`])[0];
         if (stray) {
-          const seen = await a.tx(stray.txid);
-          if (seen) {
-            try {
-              rec.refund_tx = this.swap({ op: "taker_refund", state: rec.state, lock_a_tx: seen.hex }).refund_a_tx.hex;
-              Object.assign(rec, { lock_a_txid: stray.txid, lock_a_vout: stray.vout });
-              return this.save(this.note(rec, "wrong-amount", `A payment of ${stray.value} sats arrived, not ${rec.amount}. It cannot be used for the swap and comes back to your refund address after ${new Date((rec.refund_time + 3600) * 1000).toLocaleString()}.`));
-            } catch { /* too small to refund: ignored */ }
-          }
+          const tx = await a.tx(stray.txid);
+          Object.assign(rec, { lock_a_txid: stray.txid, lock_a_vout: stray.vout, lock_a_hex: tx.hex, refund_tx: rec.extra_refunds[`${stray.txid}:${stray.vout}`] });
+          return this.lost(rec, `A payment of ${stray.value} sats arrived, not ${rec.amount}. It cannot be used for the swap.`);
         }
         if (this.clock() > rec.reserved_until) return this.save(this.note(rec, null, "The hold on this listing has run out. If you have not paid, do not pay now."));
         return this.save(this.note(rec, null, `Waiting for your payment of ${rec.amount} sats.`));
@@ -312,17 +355,15 @@ export class Flow {
         const held = await this.api("POST", `/api/listings/${rec.id}/reserve`, { auth_hash: await sha256hex(rec.token) }).catch(() => null);
         if (held) rec.reserved_until = held.reserved_until;
       }
-      const paid = exact.find((u) => u.confirmed);
       // The take is signed for a confirmed payment only: an unconfirmed one can still be replaced.
-      if (!paid) return this.save(this.note(rec, null, "Payment seen. Waiting for its first confirmation."));
-      const seen = await a.tx(paid.txid);
-      if (!seen?.confirmations) return this.save(this.note(rec, null, "Payment seen. Waiting for its first confirmation."));
-      Object.assign(rec, { lock_a_txid: paid.txid, lock_a_vout: paid.vout });
+      const seen = chosen.confirmed ? await a.tx(chosen.txid) : null;
+      if (!seen?.confirmations) return this.save(this.note(rec, null, "Payment seen. Waiting for its first confirmation. Keep this page open."));
+      Object.assign(rec, { lock_a_txid: chosen.txid, lock_a_vout: chosen.vout, lock_a_hex: seen.hex });
       // The refund is made and kept first.
       rec.refund_tx = this.swap({ op: "taker_refund", state: rec.state, lock_a_tx: seen.hex }).refund_a_tx.hex;
       // Coins from before the chains split exist on both: this payment can then be copied to
       // the other chain by anyone.
-      rec.twin = !!(await this.chains[OTHER[terms.chain_a]].tx(paid.txid).catch(() => null));
+      rec.twin = !!(await this.chains[OTHER[terms.chain_a]].tx(chosen.txid).catch(() => null));
       rec.take = this.swap({ op: "taker_take", state: rec.state, lock_a_tx: seen.hex }).take;
       await this.save(this.note(rec, "paid", "Payment confirmed. Telling the seller."));
     }
@@ -333,53 +374,63 @@ export class Flow {
         if (e.status === 409) {
           // Taken already: by this page in an earlier try, or by someone else.
           const ours = await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token).then(() => true, (x) => (x.status === 403 || x.status === 404 ? false : null));
-          if (ours === false) return lost("Someone else took this listing first.");
+          if (ours === false) return this.lost(rec, "Someone else took this listing first, or it was withdrawn.", 3);
           if (ours === null) return this.save(this.note(rec, null, "Waiting for the server."));
         } else if (e.status === 400) {
-          return lost(`The server could not accept this payment for the listing (${e.message}).`);
+          return this.lost(rec, `The server could not accept this payment for the listing (${e.message}).`, 3);
         } else {
           return (await this.takerRefund(rec)) || this.save(this.note(rec, null, `Payment confirmed. Waiting to tell the seller (${e.message}).`));
         }
       }
+      rec.lost_votes = 0;
+      rec.refund_left = true; // an accepted take leaves the refund with the server
       await this.save(this.note(rec, "taken", "The seller has been told. Waiting for them to lock their coins."));
     }
     if (rec.phase === "taken") {
       let sw;
       try { sw = await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token); } catch (e) {
-        if (e.status === 403 || e.status === 404) return lost("The seller turned this request down.");
+        if (e.status === 403 || e.status === 404) return this.lost(rec, "The seller turned this request down.", 3);
         return (await this.takerRefund(rec)) || this.save(this.note(rec, null, `Waiting for the server (${e.message}).`));
       }
+      rec.lost_votes = 0;
       if (!sw.locked) return (await this.takerRefund(rec)) || this.save(this.note(rec, null, `Waiting for the seller to answer. If they never do, your payment comes back after ${new Date((rec.refund_time + 3600) * 1000).toLocaleString()}.`));
       let lockB;
-      try { lockB = this.swap({ op: "tx_of", tx: sw.locked.lock_b_tx }); } catch { return lost("The seller's answer could not be read."); }
+      try { lockB = this.swap({ op: "tx_of", tx: sw.locked.lock_b_tx }); } catch { return this.lost(rec, "The seller's answer could not be read.", 3); }
       const seen = await b.tx(lockB.txid);
       const need = this.confirmations[terms.chain_b];
       if (!seen) return (await this.takerRefund(rec)) || this.save(this.note(rec, null, "The seller says they have locked. Their transaction is not on chain yet."));
       if (seen.confirmations < need) return this.save(this.note(rec, null, `The seller has locked. ${seen.confirmations} of ${need} confirmations.`));
-      // Collecting shows the secret, so it is done only on a lock that is still there, in good time.
-      let claim;
-      try { claim = this.swap({ op: "taker_claim", state: rec.state, locked: sw.locked, now: await this.now() }).claim_b_tx; } catch (e) {
-        if (permanent(e)) return lost(/TooLate/.test(e.message) ? "The seller's lock is too close to running out to collect safely." : `The seller's lock did not check out (${e.message}).`);
+      // Collecting shows the secret, so it is done only on a lock that checks out, in good time.
+      let made;
+      try { made = this.swap({ op: "taker_claim", state: rec.state, locked: sw.locked, now: await this.now() }); } catch (e) {
+        if (permanent(e)) return this.lost(rec, /TooLate/.test(e.message) ? "The seller's lock is too close to running out to collect safely." : `The seller's lock did not check out (${e.message}).`);
         throw e;
       }
-      const script = this.swap({ op: "find_output_script", tx: lockB.hex, value: terms.amount_b }).script;
-      Object.assign(rec, { lock_b: { txid: lockB.txid, vout: this.swap({ op: "find_output", tx: lockB.hex, script }).vout, script }, refund_b_time: sw.locked.refund_b_time, claim_tx: claim });
-      const spent = await b.spender(lockB.txid, rec.lock_b.vout, this.address(script));
-      if (spent && spent.txid !== claim.txid) return lost("The seller took their coins back before you collected.");
+      const spk = this.swap({ op: "p2wsh", script: made.lock_b_witness_script }).script;
+      Object.assign(rec, { claim_tx: made.claim_b_tx, refund_b_time: sw.locked.refund_b_time, claim_sent: false,
+        lock_b: { chain: terms.chain_b, txid: lockB.txid, vout: this.swap({ op: "find_output", tx: lockB.hex, script: spk }).vout, address: this.address(spk), hex: lockB.hex, script: made.lock_b_witness_script, kt: rec.kt, ks: rec.ks, owner: rec.ks } });
       await this.save(this.note(rec, "claiming", "Collecting your coins."));
     }
     if (rec.phase === "claiming") {
-      const seen = await b.tx(rec.claim_tx.txid);
+      const seen = await b.tx(rec.claim_tx.txid).catch(() => null);
       if (seen?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Done. Your coins have arrived."));
-      if (seen) return this.save(this.note(rec, null, `Your coins are on their way (${seen.confirmations} of ${SETTLED} confirmations).`));
-      // Not on chain: before (re)publishing, the lock must still be there and time must remain.
-      const spent = await b.spender(rec.lock_b.txid, rec.lock_b.vout, this.address(rec.lock_b.script));
-      if (spent && spent.txid !== rec.claim_tx.txid) return lost("The seller took their coins back before your collection confirmed.");
-      if (!spent && (await this.now()) + CLAIM_MARGIN > rec.refund_b_time) return lost("Too little time is left to collect safely.");
-      const sent = await b.broadcast(rec.claim_tx.hex);
-      return this.save(this.note(rec, null, sent.accepted ? "Your coins are on their way." : `Could not publish yet: ${sent.errors[0] || "no explorer answered"}`));
+      const spent = await lockSpends(b, this.swap, rec.lock_b);
+      // The seller's own refund, buried: the coins are gone back. Nothing else ends this phase.
+      if (spent.refund?.confirmations >= SETTLED && !spent.claim) return this.lost(rec, "The seller took their coins back before you collected.");
+      if (!rec.claim_sent) {
+        // Before the secret is shown for the first time: the lock must not be on its way back,
+        // and time must remain.
+        if (spent.refund) return this.lost(rec, "The seller is taking their coins back.");
+        if ((await this.now()) + CLAIM_MARGIN > rec.refund_b_time) return this.lost(rec, "Too little time is left to collect safely.");
+        rec.claim_sent = true;
+        await this.save(rec);
+      }
+      // Once sent, the claim is pushed until it is buried: the secret is out, and stopping
+      // could only help the other side.
+      const sent = seen?.confirmations ? { accepted: 1, errors: [] } : await b.broadcast(rec.claim_tx.hex);
+      return this.save(this.note(rec, null, seen ? `Your coins are on their way (${seen.confirmations} of ${SETTLED} confirmations).` : sent.accepted ? "Your coins are on their way." : `Could not publish yet: ${sent.errors[0] || "no explorer answered"}. Keep this page open.`));
     }
-    if (["lost", "wrong-amount"].includes(rec.phase)) return (await this.takerRefund(rec)) || rec;
+    if (rec.phase === "lost") return (await this.takerRefund(rec)) || rec;
     return rec;
   }
 

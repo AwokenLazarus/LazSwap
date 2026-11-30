@@ -49,8 +49,8 @@ async function authed(token, hash) {
 
 // What anyone may see of a listing.
 function publicListing(l) {
-  const { id, status, created, updated, expires, terms, listing, deposit_script, deposit_sats, funded, price } = l;
-  return { id, status, created, updated, expires, terms, listing, deposit_script, deposit_sats, funded, price };
+  const { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price } = l;
+  return { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price };
 }
 
 function checkTerms(env, terms) {
@@ -63,6 +63,13 @@ function checkTerms(env, terms) {
   return clean;
 }
 
+// While LazSwap is not open, only the operator may start anything new. Parties to swaps that
+// already exist are never shut out.
+async function gate(env, operator) {
+  if (env.open) return;
+  if (!env.operatorHash || !(await authed(operator, env.operatorHash))) throw new HttpError(403, "LazSwap is not open yet");
+}
+
 async function limit(env, key, max, windowSecs) {
   if ((await env.store.bump(key, windowSecs, env.now())) > max) throw new HttpError(429, "too many requests, try later");
 }
@@ -71,7 +78,10 @@ async function createListing(env, body, ip) {
   await limit(env, `list/${ip}`, 10, 3600);
   const terms = checkTerms(env, body.terms);
   const listing = { ks: hex(body.listing?.ks, 33, "listing.ks"), recv_a: hexUpTo(body.listing?.recv_a, 34, "listing.recv_a") };
-  const deposit_script = hexUpTo(body.deposit_script, 34, "deposit_script");
+  // The deposit address is the one whose key signed this listing: nobody can list another's coins.
+  const deposit_pubkey = hex(body.deposit_pubkey, 33, "deposit_pubkey"), deposit_proof = hexUpTo(body.deposit_proof, 80, "deposit_proof");
+  let deposit_script;
+  try { deposit_script = env.swap({ op: "listing_check", listing, deposit_pubkey, deposit_proof }).deposit_script; } catch (e) { throw bad(`listing: ${e.message}`); }
   const auth = hex(body.auth_hash, 32, "auth_hash");
   if (!Number.isSafeInteger(body.deposit_sats) || body.deposit_sats < terms.amount_b) throw bad("deposit_sats");
   let email = null;
@@ -81,7 +91,7 @@ async function createListing(env, body, ip) {
   }
   const now = env.now();
   const id = newId();
-  const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_sats: body.deposit_sats, funded: false,
+  const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
   await env.store.put("listing", id, "open", doc);
   if (email) await env.store.put("email", id, "kept", { updated: now, email });
@@ -117,14 +127,26 @@ async function cancel(env, id, token) {
 
 // A taker says it is about to pay. The listing is held for it for a while, so that two takers
 // do not both pay for one listing (the second would wait two days for a refund).
+const MAX_HOLDS_PER_TAKER = 3;      // the first hold and two extensions: 135 minutes in all
+const MAX_HOLDS_PER_DAY = 12;       // for one listing, from everyone
+const HOLD_COOLDOWN = 2 * 3600;     // after an unpaid hold, before the same taker may hold again
+
 async function reserve(env, id, body, ip) {
   await limit(env, `reserve/${ip}`, 6, 3600);
   const l = await getListing(env, id);
   const now = env.now();
   const who = hex(body.auth_hash, 32, "auth_hash");
-  // The holder may extend its own hold (its payment is waiting for a block).
-  const free = l.status === "open" || (l.status === "reserved" && (l.reserved_until <= now || l.reserved_by === who));
+  // The holder may extend its own hold (its payment is waiting for a block), a few times.
+  const mine = l.status === "reserved" && l.reserved_by === who;
+  const free = l.status === "open" || (l.status === "reserved" && l.reserved_until <= now) || mine;
   if (!free) throw new HttpError(409, `the listing is ${l.status}`);
+  const h = (l.holds ||= { day: 0, n: 0, takers: {} });
+  if (now - h.day > 86400) Object.assign(h, { day: now, n: 0, takers: {} });
+  const t = (h.takers[who] ||= { n: 0, last: 0 });
+  if (!mine && t.n > 0 && now - t.last < HOLD_COOLDOWN) throw new HttpError(429, "you held this listing recently without paying; try later");
+  if (t.n >= MAX_HOLDS_PER_TAKER || h.n >= MAX_HOLDS_PER_DAY) throw new HttpError(429, "this listing has been held too often today");
+  t.n++; t.last = now; h.n++;
+  if (Object.keys(h.takers).length > 40) delete h.takers[Object.keys(h.takers)[0]];
   l.reserved_by = who;
   l.reserved_until = now + RESERVE_SECS;
   await save(env, l, "reserved", "open,reserved");
@@ -152,11 +174,13 @@ async function take(env, id, body, ip) {
   try { checked = env.swap({ op: "take_check", terms: l.terms, listing: l.listing, take: t, now }); } catch (e) { throw bad(`take: ${e.message}`); }
   let seen;
   try { seen = await env.chains[l.terms.chain_a].tx(checked.lock_a_txid); } catch { throw new HttpError(503, "the chain cannot be read right now, try again"); }
-  if (!seen) throw new HttpError(425, "the payment is not on chain yet");
+  // In a block, not just in a mempool: an unconfirmed payment can be replaced after the take.
+  if (!seen || seen.confirmations < 1) throw new HttpError(425, "the payment is not confirmed yet");
   // The refund the watchtower will hold: it must be a spend of that same payment.
   const vout = env.swap({ op: "find_output", tx: seen.hex, script: checked.lock_a_script }).vout;
   if (!env.swap({ op: "spends", tx: refund, txid: checked.lock_a_txid, vout }).spends) throw bad("refund_a_tx does not spend the payment");
   l.swap = { taken: now, taker_auth: taker, take: t, lock_a_txid: checked.lock_a_txid, lock_a_script: checked.lock_a_script, lock_a_vout: vout,
+    lock_a: { chain: l.terms.chain_a, txid: checked.lock_a_txid, vout, hex: seen.hex, script: checked.lock_a_witness_script, kt: checked.kt, ks: checked.ks, owner: checked.kt },
     refund_a_tx: refund, refund_a_time: checked.refund_a_time, locked: null, finisher: null, refund_b_tx: null, log: [] };
   await save(env, l, "taken", "open,reserved");
   // The taker's refund goes on the watchtower's list at once, whatever happens to the listing.
@@ -166,12 +190,14 @@ async function take(env, id, body, ip) {
   return {};
 }
 
+// One mail per listing, ever: the address was typed by whoever made the listing, and is not
+// to be mailed again and again by someone taking and re-taking it.
 async function notifySeller(env, l) {
   const e = await env.store.get("email", l.id);
-  if (!e) return;
-  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with (or with your swap link) to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the taker is refunded after two days and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
-  try { await env.mail(e.email, "Your LazSwap listing was taken", text); l.swap.log.push({ at: env.now(), what: "seller mailed" }); } catch (err) { l.swap.log.push({ at: env.now(), what: `mail failed: ${String(err.message).slice(0, 80)}` }); }
-  await save(env, l, l.status);
+  if (!e || e.sent) return;
+  await env.store.put("email", l.id, "kept", { ...e, sent: env.now(), updated: env.now() });
+  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next 18 hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the taker is refunded after two days and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // Either party reads the swap's messages with its token.
@@ -204,11 +230,36 @@ async function locked(env, id, body, token) {
   return {};
 }
 
+// A taker whose take the server never accepted (someone else got there first, or the listing
+// went away) may still leave its refund with the watchtower. Checked in full: the lock is on
+// chain, and the transaction is a real refund of it, signed by its owner.
+async function leaveRefund(env, body, ip) {
+  await limit(env, `refund/${ip}`, 10, 3600);
+  const chain = body.chain;
+  if (!["btc", "xbt"].includes(chain)) throw bad("chain");
+  const lock = { chain, txid: hex(body.lock_txid, 32, "lock_txid"), script: hexUpTo(body.script, 120, "script"), kt: hex(body.kt, 33, "kt"), ks: hex(body.ks, 33, "ks") };
+  lock.owner = lock.kt;
+  const tx = hexUpTo(body.refund_tx, 1000, "refund_tx");
+  let seen;
+  try { seen = await env.chains[chain].tx(lock.txid); } catch { throw new HttpError(503, "the chain cannot be read right now, try again"); }
+  if (!seen || seen.confirmations < 1) throw new HttpError(425, "the payment is not confirmed yet");
+  lock.hex = seen.hex;
+  let info;
+  try {
+    if (env.swap({ op: "spend_kind", chain, lock_tx: seen.hex, script: lock.script, kt: lock.kt, ks: lock.ks, owner: lock.owner, seen: tx }).kind !== "refund") throw new Error("not a refund");
+    info = env.swap({ op: "tx_info", tx });
+  } catch (e) { throw bad(`refund: ${e.message}`); }
+  lock.vout = info.inputs[0].vout;
+  const spk = env.swap({ op: "p2wsh", script: lock.script }).script;
+  await env.store.put("refund", `x-${info.txid.slice(0, 24)}`, "pending", { updated: env.now(), chain, tx, at: info.lock_time, spk, lock });
+  return {};
+}
+
 // A taker's refund outlives whatever becomes of the listing: it is kept under a record of its
 // own until it is on chain.
 export async function keepRefund(env, l) {
   const w = l.swap;
-  await env.store.put("refund", `${l.id}-${w.taken}`, "pending", { updated: env.now(), chain: l.terms.chain_a, tx: w.refund_a_tx, at: w.refund_a_time, txid: w.lock_a_txid, vout: w.lock_a_vout, script: w.lock_a_script });
+  await env.store.put("refund", `${l.id}-${w.taken}`, "pending", { updated: env.now(), chain: l.terms.chain_a, tx: w.refund_a_tx, at: w.refund_a_time, spk: w.lock_a_script, lock: w.lock_a });
 }
 
 // The seller's page found the take wanting. The listing opens again.
@@ -224,13 +275,14 @@ async function reject(env, id, token) {
 }
 
 // `token` is the caller's secret, from the x-lazswap-token header (never the URL, which is logged).
-export async function handle(env, method, path, body, ip = "local", token = null) {
+export async function handle(env, method, path, body, ip = "local", token = null, operator = null) {
   const parts = path.replace(/^\/api\//, "").split("/").filter(Boolean);
   if (parts.length === 1 && parts[0] === "health" && method === "GET") {
     const last = await env.store.get("meta", "watch");
     const now = env.now();
-    return { now, watch_age: last ? now - last.updated : null, watch: last?.report || null };
+    return { now, open: !!env.open, watch_age: last ? now - last.updated : null, watch: last?.report || null };
   }
+  if (parts.length === 1 && parts[0] === "refunds" && method === "POST") return leaveRefund(env, body, ip);
   if (parts[0] !== "listings") throw new HttpError(404, "not found");
   if (parts.length === 1 && method === "GET") {
     await limit(env, `read/${ip}`, 600, 3600);
@@ -238,14 +290,14 @@ export async function handle(env, method, path, body, ip = "local", token = null
     const shown = (await env.store.list("listing", ["open", "reserved"])).filter((l) => l.expires > now);
     return { listings: shown.map((l) => ({ ...publicListing(l), status: l.status === "reserved" && l.reserved_until > now ? "reserved" : "open" })) };
   }
-  if (parts.length === 1 && method === "POST") return createListing(env, body, ip);
+  if (parts.length === 1 && method === "POST") { await gate(env, operator); return createListing(env, body, ip); }
   const id = parts[1];
   if (parts.length === 2 && method === "GET") return publicListing(await getListing(env, id));
   if (parts.length === 3 && method === "GET" && parts[2] === "swap") return swapView(env, id, token);
   if (parts.length === 3 && method === "POST") {
     if (parts[2] === "cancel") return cancel(env, id, token);
-    if (parts[2] === "reserve") return reserve(env, id, body, ip);
-    if (parts[2] === "take") return take(env, id, body, ip);
+    if (parts[2] === "reserve") { await gate(env, operator); return reserve(env, id, body, ip); }
+    if (parts[2] === "take") { await gate(env, operator); return take(env, id, body, ip); }
     if (parts[2] === "locked") return locked(env, id, body, token);
     if (parts[2] === "reject") return reject(env, id, token);
   }

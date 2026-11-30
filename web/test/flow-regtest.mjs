@@ -55,7 +55,7 @@ const until = async (what, fn, tries = 30) => {
 
 async function run(sell, outcome) {
   const buy = sell === "xbt" ? "btc" : "xbt";
-  const server = { store: new MemoryStore(), swap, chains: chains(), now: clock, network: "regtest", mail: async () => {} };
+  const server = { store: new MemoryStore(), swap, chains: chains(), now: clock, network: "regtest", mail: async () => {}, open: true };
   const seller = party(server), taker = party(server);
   const amount = 40_000_000, want = 15_000_000;
   const sellerGets = await address(buy), sellerRefund = await address(sell), takerGets = await address(sell), takerRefund = await address(buy);
@@ -103,6 +103,9 @@ async function run(sell, outcome) {
   // The seller's one visit.
   s = await seller.sellerStep(s);
   assert.equal(s.phase, "taken");
+  // The lock is sent, and counts as made once the explorers show it.
+  s = await seller.sellerStep(s);
+  assert.equal(s.phase, "locking", s.note);
   s = await seller.sellerStep(s);
   assert.equal(s.phase, "locked", s.note);
   assert.ok(seller.safetyFile(s).refund_tx && seller.safetyFile(s).finisher);

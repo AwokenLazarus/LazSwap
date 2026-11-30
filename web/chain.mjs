@@ -82,30 +82,32 @@ export class Chain {
     return (list || []).map((u) => ({ txid: u.txid, vout: u.vout, value: u.value, confirmed: u.status?.confirmed === true }));
   }
 
-  // The transaction that spends output `vout` of `txid`, or null when a quorum says the output
-  // is unspent and no explorer can show a spend. What is returned is proven by its own bytes
-  // (`verifySpend`); `confirmed` is true only when a quorum says the spend is in a block.
-  // Throws NoQuorum when the explorers neither agree that it is unspent nor produce the spend.
-  async spender(txid, vout, address = null) {
-    if (!this.verifySpend) throw new Error("spender needs verifySpend");
+  // What the explorers show about output `vout` of `txid` being spent:
+  //   unspent     true when a quorum says it is unspent, false when a quorum says it is spent,
+  //               null when they do not agree;
+  //   candidates  every transaction any explorer offers as the spend, whose bytes at least name
+  //               the output: [{txid, hex}]. These are NOT yet proven: bytes that name an
+  //               outpoint can be made up. The caller judges each by its signatures
+  //               (`lockSpends` below) and ignores the rest.
+  async spends(txid, vout, address = null) {
+    if (!this.verifySpend) throw new Error("spends needs verifySpend");
     const answers = await this.#all(`/tx/${txid}/outspends`, "json");
     const entries = answers.map(([, list]) => (Array.isArray(list) ? list[vout] : null)).filter((e) => e && typeof e.spent === "boolean");
-    const unspent = entries.filter((e) => !e.spent).length, confirmed = entries.filter((e) => e.spent && e.status?.confirmed === true).length;
-    const candidates = new Set(entries.map((e) => e.txid).filter((t) => typeof t === "string" && /^[0-9a-f]{64}$/.test(t)));
+    const no = entries.filter((e) => !e.spent).length, yes = entries.length - no;
+    const ids = new Set(entries.map((e) => e.txid).filter((t) => typeof t === "string" && /^[0-9a-f]{64}$/.test(t)));
     if (address) {
-      // Also what any explorer lists for the output's address: catches a spend only some have seen.
       for (const [, txs] of await this.#all(`/address/${address}/txs`, "json")) {
-        for (const t of Array.isArray(txs) ? txs : []) if (Array.isArray(t?.vin) && t.vin.some((i) => i?.txid === txid && i?.vout === vout) && /^[0-9a-f]{64}$/.test(t.txid)) candidates.add(t.txid);
+        for (const t of Array.isArray(txs) ? txs : []) if (Array.isArray(t?.vin) && t.vin.some((i) => i?.txid === txid && i?.vout === vout) && /^[0-9a-f]{64}$/.test(t.txid)) ids.add(t.txid);
       }
     }
-    for (const candidate of candidates) {
-      for (const [, hex] of await this.#all(`/tx/${candidate}/hex`, "text")) {
-        const proven = hex && this.verifySpend(hex, txid, vout);
-        if (proven) return { txid: proven, hex, confirmed: confirmed >= this.quorum };
+    const candidates = new Map();
+    for (const id of [...ids].slice(0, 12)) {
+      for (const [, hex] of await this.#all(`/tx/${id}/hex`, "text")) {
+        const real = typeof hex === "string" && hex.length < 20000 && this.verifySpend(hex, txid, vout);
+        if (real && !candidates.has(real)) candidates.set(real, { txid: real, hex });
       }
     }
-    if (unspent >= this.quorum) return null;
-    throw new NoQuorum(`explorers do not agree whether ${txid}:${vout} is spent`);
+    return { unspent: no >= this.quorum ? true : yes >= this.quorum ? false : null, candidates: [...candidates.values()] };
   }
 
   // Sends a transaction to every explorer. Returns how many took it (already-known counts).
@@ -136,4 +138,23 @@ export class Chain {
     if (rates.length < this.quorum) throw new NoQuorum("no fee estimate");
     return Math.ceil(rates[Math.floor((rates.length - 1) / 2)] * 1000);
   }
+}
+
+// How a lock has been spent, if it has, judged by signatures. `lock` is
+// { chain, txid, vout, address, hex, script, kt, ks, owner }: the lock's transaction and output,
+// its witness script and the keys in it. Returns
+//   { unspent, claim, refund }  where claim / refund are { txid, hex, confirmations } or null.
+// A candidate that is neither a real claim nor a real refund is ignored: nothing an explorer
+// makes up can stand in for a spend, or hide one that another explorer shows. `confirmations`
+// is what a quorum says of that very transaction.
+export async function lockSpends(chain, swap, lock) {
+  const seen = await chain.spends(lock.txid, lock.vout, lock.address);
+  const out = { unspent: seen.unspent, claim: null, refund: null };
+  for (const c of seen.candidates) {
+    let kind;
+    try { kind = swap({ op: "spend_kind", chain: lock.chain, lock_tx: lock.hex, script: lock.script, kt: lock.kt, ks: lock.ks, owner: lock.owner, seen: c.hex }).kind; } catch { continue; }
+    const confirmations = (await chain.tx(c.txid).catch(() => null))?.confirmations ?? 0;
+    if (!out[kind] || out[kind].confirmations < confirmations) out[kind] = { txid: c.txid, hex: c.hex, confirmations };
+  }
+  return out;
 }

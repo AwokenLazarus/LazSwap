@@ -1,54 +1,61 @@
 // The watchtower. It runs on a timer and does three things for swaps whose parties have gone:
 //   1. sees the taker collect lock B, and pays lock A to the seller (the finisher);
 //   2. publishes the seller's refund of lock B when its time has come and nobody collected;
-//   3. publishes a taker's refund of lock A when its time has come and lock A is still there.
+//   3. publishes a taker's refund of lock A when its time has come.
 // Every transaction it publishes was signed by a party to pay that party. It cannot make any
 // other. It also marks which open listings are funded.
 //
-// It concludes nothing it cannot prove. A swap is over only when a transaction that ends it is
-// confirmed, by a quorum of explorers, and that transaction is one it recognises by its bytes.
-// When the chain cannot be read, it leaves things as they are and tries again next minute.
+// It concludes nothing it cannot prove. What spent a lock is judged by signatures (a claim
+// carries both parties', a refund its owner's), never by an explorer's word, and a swap is over
+// only when such a transaction is buried. Anything an explorer shows that is neither is
+// ignored. When the chain cannot be read it tries again next minute; a refund that is due is
+// sent whether or not the explorers agree that the lock is still there, since publishing it
+// can do no harm.
 import { keepRefund } from "./api.mjs";
+import { lockSpends } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
-const PER_RUN = 12;
-// A seller's lock that is still not on chain this long after it was announced is given up on.
-const LOCK_B_GRACE = 2 * 3600;
+const PER_RUN = 10;
+// Confirmations after which a payout or a refund is taken as final.
+const BURIED = 2;
+// A swap whose seller's lock never appeared is still looked at until this long after the
+// taker's refund time, in case the lock turns up late and the taker collects it.
+const KEEP_WATCHING = 2 * 86400;
 
 function note(l, env, what) {
   l.swap.log.push({ at: env.now(), what: String(what).slice(0, 200) });
   if (l.swap.log.length > 50) l.swap.log.splice(0, l.swap.log.length - 50);
 }
 
-const address = (env, script) => env.swap({ op: "script_address", script, network: env.network }).address;
+const address = (env, spk) => env.swap({ op: "script_address", script: spk, network: env.network }).address;
 
-// One locked swap. Returns the listing's new status, or nothing to leave it locked.
+function lockB(env, l) {
+  const s = l.swap, f = s.finisher;
+  return { chain: l.terms.chain_b, txid: s.lock_b_txid, vout: s.lock_b_vout, address: address(env, s.lock_b_script), hex: s.lock_b_tx, script: f.lock_b_script, kt: f.kt, ks: f.ks, owner: f.ks };
+}
+
+// One locked swap. Returns the listing's new status, or nothing to leave it as it is.
 async function watchLocked(env, l) {
   const s = l.swap;
   const b = env.chains[l.terms.chain_b], a = env.chains[l.terms.chain_a];
-  const lockB = await b.tx(s.lock_b_txid);
-  if (!lockB) {
-    note(l, env, "the seller's lock is not on chain");
-    if (env.now() - s.locked_at > LOCK_B_GRACE) { l.outcome = "seller's lock never appeared"; return "abandoned"; }
-    return;
-  }
-  const spent = await b.spender(s.lock_b_txid, s.lock_b_vout, address(env, s.lock_b_script));
-  if (spent) {
-    if (spent.txid === s.refund_b_txid) {
-      // The seller's own refund. Over once it is confirmed; the taker's refund stays on watch.
-      if (spent.confirmed) { l.outcome = "seller refunded"; return "done"; }
-      return note(l, env, "the seller's refund is in the mempool");
-    }
-    let paid;
-    try { paid = env.swap({ op: "finish", finisher: s.finisher, seen: spent.hex }).claim_a_tx; } catch (e) {
-      return note(l, env, `a spend of the seller's lock that is neither its refund nor a claim: ${e.message}`);
-    }
-    s.claim_b_txid = spent.txid;
+  const spent = await lockSpends(b, env.swap, lockB(env, l));
+  if (spent.claim) {
+    // The taker has collected: the seller is owed lock A. Sent until it is buried.
+    const paid = env.swap({ op: "finish", finisher: s.finisher, seen: spent.claim.hex }).claim_a_tx;
+    s.claim_b_txid = spent.claim.txid;
     s.claim_a_txid = paid.txid;
-    const seenPaid = await a.tx(paid.txid);
-    if (seenPaid?.confirmations >= 2) { l.outcome = "completed"; return "done"; }
+    const seenPaid = await a.tx(paid.txid).catch(() => null);
+    if (seenPaid?.confirmations >= BURIED) { l.outcome = "completed"; return "done"; }
     const sent = await a.broadcast(paid.hex);
     return note(l, env, `payout to the seller: ${seenPaid?.confirmations || 0} confirmations; sent to ${sent.accepted} explorers${sent.errors.length ? `; ${sent.errors[0]}` : ""}`);
+  }
+  if (spent.refund?.confirmations >= BURIED) { l.outcome = "seller refunded"; return "done"; }
+  const lock = await b.tx(s.lock_b_txid).catch(() => null);
+  if (!lock && l.status === "locked" && env.now() - s.locked_at > 2 * 3600) { note(l, env, "the seller's lock is not on chain"); return "abandoned"; }
+  if (l.status === "abandoned") {
+    if (lock) return "locked"; // it turned up after all
+    if (env.now() > s.refund_a_time + KEEP_WATCHING) { l.outcome = "seller's lock never appeared"; return "expired"; }
+    return;
   }
   // Nobody has collected. The seller's refund goes out once chain B's clock has passed its time.
   if ((await b.tip()).mediantime > s.refund_b_time) {
@@ -57,17 +64,17 @@ async function watchLocked(env, l) {
   }
 }
 
-// One taker refund. True once nothing more is to be done: the lock is spent and confirmed so,
-// whether by this refund or by the swap's payout.
+// One taker refund. True once nothing more is to be done: lock A is spent for good, by this
+// refund or by the swap's payout to the seller.
 async function refundTaker(env, r) {
   const chain = env.chains[r.chain];
-  const lock = await chain.tx(r.txid);
-  if (!lock) return env.now() > r.at + 7 * 86400; // never confirmed and long past: forget it
-  const vout = r.vout ?? env.swap({ op: "find_output", tx: lock.hex, script: r.script }).vout;
-  const spent = await chain.spender(r.txid, vout, address(env, r.script));
-  if (spent) return spent.confirmed;
+  const lock = { ...r.lock, address: address(env, r.spk) };
+  const spent = await lockSpends(chain, env.swap, lock);
+  if ((spent.claim?.confirmations ?? 0) >= BURIED || (spent.refund?.confirmations ?? 0) >= BURIED) return true;
+  if (spent.claim) return false; // the payout to the seller is on its way: no refund against it
   if ((await chain.tip()).mediantime > r.at) await chain.broadcast(r.tx);
-  return false;
+  // A lock that left the chain (reorged out, never replaced) is forgotten a week on.
+  return env.now() > r.at + 7 * 86400;
 }
 
 export async function watch(env) {
@@ -77,15 +84,16 @@ export async function watch(env) {
   // Written only if the listing is still in the status it was read in.
   const put = (l, status, from) => { l.updated = now; l.status = status; return env.store.put("listing", l.id, status, l, [from]); };
 
-  for (const l of await env.store.oldest("listing", ["locked"], PER_RUN)) {
+  for (const l of await env.store.oldest("listing", ["locked", "abandoned"], PER_RUN)) {
     report.locked++;
+    const was = l.status;
     const result = await guard(`listing ${l.id}`, () => watchLocked(env, l));
     if (result === "done") report.done++;
-    await put(l, result || "locked", "locked");
+    await put(l, result || was, was);
   }
 
-  // Taken listings: the taker's refund goes on watch under its own record at once, and the
-  // listing itself ends when the seller has let the taker's lock run out.
+  // Taken listings end when the seller has let the taker's lock run out. The taker's refund is
+  // on watch under its own record from the moment of the take.
   for (const l of await env.store.oldest("listing", ["taken"], PER_RUN)) {
     if (!l.swap.refund_kept) { await keepRefund(env, l); l.swap.refund_kept = true; }
     const expired = now > l.swap.refund_a_time;

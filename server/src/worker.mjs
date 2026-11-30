@@ -19,6 +19,8 @@ async function environment(env) {
     chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) },
     now: () => Math.floor(Date.now() / 1000),
     network: "main",
+    open: env.OPEN === "1",
+    operatorHash: env.OPERATOR_HASH || null,
     mail: async (to, subject, text) => {
       if (!env.SMTP_TOKEN) throw new Error("mail is not set up");
       await sendMail({ host: env.SMTP_HOST, port: env.SMTP_PORT, user: env.SMTP_USER, token: env.SMTP_TOKEN, to, subject, text });
@@ -45,7 +47,9 @@ export default {
         try { body = JSON.parse(text); } catch { throw new HttpError(400, "not JSON"); }
         if (!body || typeof body !== "object") throw new HttpError(400, "not an object");
       }
-      const ip = request.headers.get("cf-connecting-ip") || "unknown";
+      const raw = request.headers.get("cf-connecting-ip") || "unknown";
+      // One IPv6 customer has a whole /64: limits count by that, not by the single address.
+      const ip = raw.includes(":") ? raw.split(":").slice(0, 4).join(":") : raw;
       // The operator's check that mail goes out: sends one message to LazSwap's own address.
       if (url.pathname === "/api/admin/mailtest" && request.method === "POST") {
         const given = request.headers.get("x-lazswap-admin") || "";
@@ -54,7 +58,7 @@ export default {
         try { await e.mail(env.SMTP_USER, "LazSwap mail test (from the server)", "This is a test of LazSwap's alert mail, sent by the server. No action needed."); } catch (err) { throw new HttpError(502, String(err.message).slice(0, 200)); }
         return json(200, { sent: true });
       }
-      const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"));
+      const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"), request.headers.get("x-lazswap-operator"));
       return json(200, out);
     } catch (e) {
       if (e instanceof HttpError) return json(e.status, { error: e.message });

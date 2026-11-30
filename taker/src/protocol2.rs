@@ -469,3 +469,79 @@ pub fn check_locked(terms: &Terms, listing: &Listing, take: &Take, locked: &Lock
     terms.chain_b.verify(&listing.ks, &hash, sig).map_err(|_| Error::Refused("the refund's signature"))?;
     Ok(lock_b_script.to_p2wsh())
 }
+
+/// What a transaction that spends a lock is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendKind {
+    /// Both parties' signatures: the lock was paid out.
+    Claim,
+    /// Its owner's signature alone, after the refund time.
+    Refund,
+}
+
+/// Tells whether `seen` is a real spend of the lock `script` in `lock_tx`, by its signatures:
+/// bytes that merely name the lock's outpoint prove nothing, and an explorer can make them up.
+/// A claim carries valid signatures of both `kt` and `ks`; a refund carries the owner's.
+pub fn classify_spend(chain: Chain, lock_tx: &Transaction, script: &bitcoin::Script, kt: &[u8; 33], ks: &[u8; 33], owner: &[u8; 33], seen: &Transaction) -> Result<SpendKind, Error> {
+    let (outpoint, value) = swap2::locked(lock_tx, script)?;
+    let input = match seen.input.as_slice() {
+        [only] if only.previous_output == outpoint => only,
+        _ => return Err(Error::Refused("not a spend of that lock")),
+    };
+    let items: Vec<&[u8]> = input.witness.iter().collect();
+    if items.last().copied() != Some(script.as_bytes()) {
+        return Err(Error::Refused("not a spend of that lock's script"));
+    }
+    let mut unsigned = seen.clone();
+    unsigned.input[0].witness = bitcoin::Witness::new();
+    let hash = chain.sighash_p2wsh(&unsigned, script, value)?;
+    match items.len() {
+        5 => {
+            chain.verify(kt, &hash, items[1]).map_err(|_| Error::Refused("the taker's signature"))?;
+            chain.verify(ks, &hash, items[2]).map_err(|_| Error::Refused("the seller's signature"))?;
+            Ok(SpendKind::Claim)
+        }
+        3 => {
+            chain.verify(owner, &hash, items[0]).map_err(|_| Error::Refused("the owner's signature"))?;
+            Ok(SpendKind::Refund)
+        }
+        _ => Err(Error::Refused("not a claim or a refund")),
+    }
+}
+
+fn listing_proof_hash(listing: &Listing, deposit_pubkey: &[u8; 33]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash, HashEngine};
+    let mut engine = sha256::Hash::engine();
+    engine.input(b"LazSwap/listing/v1");
+    engine.input(&listing.ks);
+    engine.input(listing.recv_a.as_bytes());
+    engine.input(deposit_pubkey);
+    sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+/// The deposit key's signature over a listing: proof that whoever posted the listing holds the
+/// key of the address it calls its deposit. Without it a listing could point at anyone's coins.
+pub fn prove_listing(listing: &Listing, deposit_key: &[u8; 32]) -> Result<([u8; 33], Vec<u8>), Error> {
+    let pubkey = sign::pubkey(deposit_key)?;
+    Ok((pubkey, Chain::Btc.sign(deposit_key, &listing_proof_hash(listing, &pubkey))?))
+}
+
+/// Checks [`prove_listing`]'s proof. Returns the deposit address's output script.
+pub fn check_listing(listing: &Listing, deposit_pubkey: &[u8; 33], proof: &[u8]) -> Result<ScriptBuf, Error> {
+    sign::check_pubkey(&listing.ks).map_err(|_| Error::Refused("the seller's key"))?;
+    pay_to(&listing.recv_a, "the seller's address")?;
+    Chain::Btc.verify(deposit_pubkey, &listing_proof_hash(listing, deposit_pubkey), proof).map_err(|_| Error::Refused("the deposit key's signature"))?;
+    Ok(sign::p2wpkh_script(deposit_pubkey))
+}
+
+impl Taker {
+    /// Lock A's script (the witness script) and the two keys in it.
+    pub fn lock_a(&self) -> Result<(ScriptBuf, [u8; 33], [u8; 33]), Error> {
+        Ok((self.lock_a_script()?, sign::pubkey(&self.kt)?, self.listing.ks))
+    }
+
+    /// Lock B's script for a given refund time.
+    pub fn lock_b_script(&self, refund_b_time: u32) -> Result<ScriptBuf, Error> {
+        Ok(swap2::lock_script(&sign::pubkey(&self.kt)?, &self.listing.ks, &self.listing.ks, refund_b_time))
+    }
+}
