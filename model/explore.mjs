@@ -75,8 +75,9 @@ export function explore(c) {
   const key = (s) => Object.values(s).join(",");
   const start = init();
   const seen = new Map([[key(start), null]]);
-  let frontier = [start], completed = false, unwound = false, bad = null;
+  let frontier = [start], completed = false, unwound = false, bad = null, depth = -1;
   while (frontier.length && !bad) {
+    depth++;
     const nextFrontier = [];
     for (const s of frontier) {
       completed ||= s.lockA === "claimed" && s.lockB === "claimed";
@@ -95,7 +96,9 @@ export function explore(c) {
     for (let k = key(bad); seen.get(k); k = seen.get(k)[0]) trace.unshift(seen.get(k));
     trace = trace.map(([, name, s]) => ({ action: name, time: s.time, clockA: s.clockA, clockB: s.clockB, lockA: s.lockA, lockB: s.lockB, tA: s.tA, tB: s.tB }));
   }
-  return { states: seen.size, completed, unwound, trace };
+  // `depth` is the number of steps the farthest state is from the start: a bounded check of
+  // at least that many steps has seen every state.
+  return { states: seen.size, completed, unwound, trace, depth };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -103,7 +106,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   for (const name of only) {
     const r = explore(CONFIGS[name]);
     const verdict = r.trace ? `LOSS in ${r.trace.length} steps` : "no loss reachable";
-    console.log(`${name.padEnd(15)} ${String(r.states).padStart(8)} states  ${verdict}${r.trace ? "" : `  (completes: ${r.completed}, unwinds: ${r.unwound})`}`);
+    console.log(`${name.padEnd(15)} ${String(r.states).padStart(8)} states  ${verdict}${r.trace ? "" : `  (completes: ${r.completed}, unwinds: ${r.unwound}, farthest state: ${r.depth} steps)`}`);
     if (r.trace && process.argv.includes("--trace")) {
       let last = "";
       for (const t of r.trace) {

@@ -116,17 +116,18 @@ The 20 survivors (`docs/measurements/mutation-survivors.txt`):
 None of the survivors is a check whose absence loses a coin. Eight are guards made redundant
 by another check, which is a judgement, not a proof.
 
-**Fuzzing** (libFuzzer through `cargo-fuzz`, 20 minutes each, overflow checks on):
+**Fuzzing** (libFuzzer through `cargo-fuzz`, overflow checks on). Two rounds: 20 minutes per
+target before the fee ladder and the deletion, 10 minutes per target on the final code.
 
-| Target | Runs | Result |
+| Target | Runs (first + final round) | Result |
 |---|---|---|
-| `api_call`: arbitrary text into the one function the page and server call | 30,486,808 | no crash |
-| `swap_messages`: a real swap's messages with bytes changed, into every step | 623,841 | no crash; no payout to any address but the seller's; no claim to any but the buyer's |
-| `adaptor_bytes`: arbitrary bytes as signature, keys and message | 1,509,795 | no crash; nothing random verified |
+| `api_call`: arbitrary text into the one function the page and server call | 30,486,808 + 15,310,757 | no crash |
+| `swap_messages`: a real swap's messages with bytes changed, into every step | 623,841 + 264,207 | no crash; no agreed-fee payout to any address but the seller's; no claim to any but the buyer's |
+| `adaptor_bytes`: arbitrary bytes as signature, keys and message | 1,509,795 + 622,437 | no crash; nothing random verified |
 
-Twenty minutes is short. The second target runs at about 500 executions a second and has
-certainly not saturated. The fuzzing was run before the fee ladder was added and has not been
-repeated on it.
+This is short. The second target runs at about 450 executions a second and has certainly not
+saturated. Its checks on where money goes cover the payout at the agreed fee; the higher steps
+of the ladder are covered by the unit tests in `protocol2_checks.rs`, not by the fuzzer.
 
 **Not measured:** the JavaScript that drives the swap in the browser and on the server
 (`web/flow.mjs`, `web/chain.mjs`, `server/src/watch.mjs`). It has tests, but no mutation score

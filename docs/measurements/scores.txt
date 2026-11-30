@@ -5,7 +5,12 @@ pass 2 (22 survivors, with the real-node tests): 20 missed, 2 caught
 total: 473 mutants, 66 unviable, 387 caught, 20 missed (95.1% of 407)
 history the same day: 192/333 before new tests; 316/333 before the deletion; 373/409 right after it
 
-fuzzing (before the fee ladder; not repeated since):
+fuzzing, final code (commit 91ccd95), 600 s per target, crashes: 0
+fuzz api_call: 15310757 runs
+fuzz swap_messages: 264207 runs
+fuzz adaptor_bytes: 622437 runs
+
+fuzzing, first round (before the fee ladder and the deletion), 1200 s per target:
 fuzz api_call: Done 30486808 runs in 1201 second(s) cov: 10345 ft: 24537 corp: 4811/4317Kb; crashes: 0
 fuzz swap_messages: Done 623841 runs in 1201 second(s) cov: 3728 ft: 8272 corp: 887/9178b; crashes: 0
 fuzz adaptor_bytes: Done 1509795 runs in 1201 second(s) cov: 498 ft: 1079 corp: 53/15447b; crashes: 0
