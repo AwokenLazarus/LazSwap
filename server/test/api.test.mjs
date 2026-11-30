@@ -304,7 +304,7 @@ test("takes and seller visits that do not check out never touch a listing", asyn
   await refuse((r) => { r.take.lock_a_tx.output[0].value -= 1; return r; }, /take/);
   await refuse((r) => { r.take.refund_a_time = Number.MAX_SAFE_INTEGER; return r; }, /take/);
   await refuse((r) => { r.take.refund_a_time += 1; return r; }, /take/);
-  await refuse((r) => { r.take.claim_a_esig = "00".repeat(196); return r; }, /take/);
+  await refuse((r) => { r.take.claim_a_esig = "00".repeat(162); return r; }, /take/);
   await refuse((r) => { r.take.lock_a_tx = null; return r; }, /take/);
   await refuse((r) => { r.take.kt = seller.listing.ks; return r; }, /take/);
   await refuse((r) => { r.refund_a_tx = lockA.hex; return r; }, /refund_a_tx/);
@@ -316,7 +316,7 @@ test("takes and seller visits that do not check out never touch a listing", asyn
   const visit = visitOf(seller, request.take, env.clock);
   const refuseLocked = async (change, pattern) => { await assert.rejects(post(env, `/api/listings/${id}/locked`, change(structuredClone(lockedBody(visit))), SELLER_TOKEN), pattern); await still("taken"); };
   await refuseLocked((b) => { b.locked.lock_b_tx.output[0].value -= 1; return b; }, /locked/);
-  await refuseLocked((b) => { b.locked.claim_b_esig = "00".repeat(196); return b; }, /locked/);
+  await refuseLocked((b) => { b.locked.claim_b_esig = "00".repeat(162); return b; }, /locked/);
   await refuseLocked((b) => { b.finisher.claim_a_tx.output[0].value -= 1; return b; }, /locked/);
   await refuseLocked((b) => { b.finisher.claim_a_sig_s = "3006020101020101" + "01"; return b; }, /locked/);
   await refuseLocked((b) => { b.refund_b_tx = request.refund_a_tx; return b; }, /locked/);

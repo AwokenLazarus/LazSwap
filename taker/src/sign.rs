@@ -113,6 +113,17 @@ impl Chain {
         Ok(adaptor::rec_enc_key(encrypt_pubkey, ct, self.strip(sig)?)?)
     }
 
+    /// Decrypts a standard adaptor signature ([`crate::ecdsa_adaptor`]) into one ready for a witness.
+    pub fn decrypt_std(self, decrypt_key: &[u8; 32], sig: &[u8; crate::ecdsa_adaptor::ADAPTOR_SIG_LEN]) -> Result<Vec<u8>, Error> {
+        Ok(self.finish(crate::ecdsa_adaptor::decrypt_der(decrypt_key, sig)?))
+    }
+
+    /// The decryption key, from a signature seen on chain (hash type byte still on) and the
+    /// standard adaptor signature it was decrypted from.
+    pub fn recover_std(self, encrypt_pubkey: &[u8; 33], sig: &[u8; crate::ecdsa_adaptor::ADAPTOR_SIG_LEN], seen: &[u8]) -> Result<[u8; 32], Error> {
+        Ok(crate::ecdsa_adaptor::recover_der(self.strip(seen)?, sig, encrypt_pubkey)?)
+    }
+
     fn finish(self, mut der: Vec<u8>) -> Vec<u8> {
         der.push(self.hash_type());
         der

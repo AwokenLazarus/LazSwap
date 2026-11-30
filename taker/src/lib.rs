@@ -11,6 +11,7 @@
 
 pub mod adaptor;
 pub mod api;
+pub mod ecdsa_adaptor;
 mod hexser;
 pub mod messages;
 pub mod protocol;

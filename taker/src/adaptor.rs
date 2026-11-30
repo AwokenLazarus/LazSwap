@@ -72,12 +72,12 @@ pub(crate) fn reduce(bytes: &[u8; 32]) -> Scalar {
     <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*bytes))
 }
 
-fn invert(s: &Scalar) -> Result<Scalar, Error> {
+pub(crate) fn invert(s: &Scalar) -> Result<Scalar, Error> {
     Option::<Scalar>::from(s.invert()).ok_or(Error::Degenerate)
 }
 
 /// The x coordinate of a point, reduced into the scalar field.
-fn x_scalar(p: &ProjectivePoint) -> Scalar {
+pub(crate) fn x_scalar(p: &ProjectivePoint) -> Scalar {
     let x: [u8; 32] = p.to_affine().x().into();
     reduce(&x)
 }
@@ -119,43 +119,20 @@ fn nonce_scalar(msg: &[u8; 32], key: &[u8; 32], algo16: &[u8; 16], data: &[u8; 3
     (0..1000).find_map(|count| seckey(&nonce(msg, key, algo16, data, count)).ok()).ok_or(Error::Degenerate)
 }
 
-/// What the proof's challenge covers beyond the ciphertext's own points.
-#[derive(Clone, Copy)]
-enum Bind<'a> {
-    /// Nothing: BasicSwap's format. Sound only when the verifier chose the encryption key.
-    Nothing,
-    /// The signer's key, the encryption key and the message.
-    Statement { sign_pubkey: &'a [u8; 33], encrypt_pubkey: &'a [u8; 33], msg: &'a [u8; 32] },
-}
-
-fn challenge(ct: &[u8], bind: Bind) -> Scalar {
+fn challenge(ct: &[u8]) -> Scalar {
     let mut engine = sha256::Hash::engine();
-    if let Bind::Statement { sign_pubkey, encrypt_pubkey, msg } = bind {
-        engine.input(b"LazSwap/adaptor/v1");
-        engine.input(sign_pubkey);
-        engine.input(encrypt_pubkey);
-        engine.input(msg);
-    }
     engine.input(&ct[..66]);
     engine.input(&ct[98..164]);
     reduce(&sha256::Hash::from_engine(engine).to_byte_array())
 }
 
-/// Sign `msg` with `sign_key`, encrypted to `encrypt_pubkey`. Deterministic. BasicSwap's format:
-/// use it only where the party that verifies chose `encrypt_pubkey`.
+/// Sign `msg` with `sign_key`, encrypted to `encrypt_pubkey`. Deterministic.
+///
+/// BasicSwap's format. Its proof does not cover the encryption key, so use it only where the
+/// party that verifies chose `encrypt_pubkey`: a signer who picks that key last can make a
+/// ciphertext that verifies and decrypts to nothing (`tests/protocol2_attacks.rs`). The
+/// website's swap uses [`crate::ecdsa_adaptor`], which has no such condition.
 pub fn enc_sign(sign_key: &[u8; 32], encrypt_pubkey: &[u8; 33], msg: &[u8; 32]) -> Result<[u8; CIPHERTEXT_LEN], Error> {
-    enc_sign_inner(sign_key, encrypt_pubkey, msg, false)
-}
-
-/// The same, with the proof bound to the signer, the encryption key and the message. This is
-/// the one to use when the signer has a say in the encryption key: with [`enc_sign`]'s proof
-/// a signer who picks that key last can make a ciphertext that verifies and decrypts to
-/// nothing. Not readable by BasicSwap.
-pub fn enc_sign_bound(sign_key: &[u8; 32], encrypt_pubkey: &[u8; 33], msg: &[u8; 32]) -> Result<[u8; CIPHERTEXT_LEN], Error> {
-    enc_sign_inner(sign_key, encrypt_pubkey, msg, true)
-}
-
-fn enc_sign_inner(sign_key: &[u8; 32], encrypt_pubkey: &[u8; 33], msg: &[u8; 32], bound: bool) -> Result<[u8; CIPHERTEXT_LEN], Error> {
     let pe = point(encrypt_pubkey)?;
     let sec = seckey(sign_key)?;
     // The nonce is bound to the encryption key, all 33 bytes of it.
@@ -169,9 +146,7 @@ fn enc_sign_inner(sign_key: &[u8; 32], encrypt_pubkey: &[u8; 33], msg: &[u8; 32]
     ct[33..66].copy_from_slice(&ser(&r2)?);
     ct[98..131].copy_from_slice(&ser(&(ProjectivePoint::GENERATOR * j))?);
     ct[131..164].copy_from_slice(&ser(&(pe * j))?);
-    let sign_pubkey = ser(&(ProjectivePoint::GENERATOR * sec))?;
-    let bind = if bound { Bind::Statement { sign_pubkey: &sign_pubkey, encrypt_pubkey, msg } } else { Bind::Nothing };
-    let r = j - challenge(&ct, bind) * k;
+    let r = j - challenge(&ct) * k;
     ct[164..].copy_from_slice(&r.to_bytes());
 
     let r2x = x_scalar(&r2);
@@ -186,15 +161,6 @@ fn enc_sign_inner(sign_key: &[u8; 32], encrypt_pubkey: &[u8; 33], msg: &[u8; 32]
 /// Check that `ct` is `sign_pubkey`'s signature on `msg`, encrypted to `encrypt_pubkey`, as
 /// [`enc_sign`] makes it. Sound only when the caller chose `encrypt_pubkey` itself.
 pub fn enc_verify(sign_pubkey: &[u8; 33], encrypt_pubkey: &[u8; 33], msg: &[u8; 32], ct: &[u8; CIPHERTEXT_LEN]) -> Result<(), Error> {
-    enc_verify_inner(sign_pubkey, encrypt_pubkey, msg, ct, Bind::Nothing)
-}
-
-/// Check a ciphertext made by [`enc_sign_bound`].
-pub fn enc_verify_bound(sign_pubkey: &[u8; 33], encrypt_pubkey: &[u8; 33], msg: &[u8; 32], ct: &[u8; CIPHERTEXT_LEN]) -> Result<(), Error> {
-    enc_verify_inner(sign_pubkey, encrypt_pubkey, msg, ct, Bind::Statement { sign_pubkey, encrypt_pubkey, msg })
-}
-
-fn enc_verify_inner(sign_pubkey: &[u8; 33], encrypt_pubkey: &[u8; 33], msg: &[u8; 32], ct: &[u8; CIPHERTEXT_LEN], bind: Bind) -> Result<(), Error> {
     let g = ser(&ProjectivePoint::GENERATOR)?;
     let ps = point(sign_pubkey)?;
     let pe = point(encrypt_pubkey)?;
@@ -212,7 +178,7 @@ fn enc_verify_inner(sign_pubkey: &[u8; 33], encrypt_pubkey: &[u8; 33], msg: &[u8
     }
 
     // R1 and R2 are the same multiple of G and E.
-    let c = challenge(ct, bind);
+    let c = challenge(ct);
     let t1 = ProjectivePoint::GENERATOR * r + r1 * c;
     let t2 = pe * r + r2 * c;
     if ser(&t1).ok().as_ref().map(|b| &b[..]) != Some(&ct[98..131]) || ser(&t2).ok().as_ref().map(|b| &b[..]) != Some(&ct[131..164]) {

@@ -6,7 +6,7 @@ use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use k256::{FieldBytes, ProjectivePoint, Scalar, U256};
-use lazswap_taker::adaptor;
+use lazswap_taker::{adaptor, ecdsa_adaptor};
 use lazswap_taker::protocol::FeeTerms;
 use lazswap_taker::protocol2::{Error, Esig, Finisher, Seller, Taker, Terms, TAKER_LOCK_SECS};
 use lazswap_taker::sign::{self, Chain};
@@ -48,16 +48,27 @@ fn ser(p: ProjectivePoint) -> [u8; 33] {
     p.to_affine().to_encoded_point(true).as_bytes().try_into().unwrap()
 }
 
-/// A ciphertext that passes the unbound check for signer key `d` on `m`, with the secret of
-/// the encryption key it passes under. The signer picked that key last, to fit the proof, so
-/// what it decrypts to is not a signature.
-fn forge(d: [u8; 32], m: [u8; 32]) -> ([u8; 196], [u8; 32]) {
+/// The forgery of review finding 1, made for both formats. The signer picks R' = k·G and
+/// R = u·G unrelated, commits to proof nonces a·G and b·G, and only then solves for the
+/// encryption key Y that makes the proof's equations hold. Against BasicSwap's proof, whose
+/// challenge leaves Y out, this works. Against the standard proof it cannot: Y is in the
+/// challenge, so it must be fixed before the challenge is, and the solved-for Y is another one.
+struct Forgery {
+    basicswap: [u8; 196],
+    basicswap_key: [u8; 32],
+    standard: [u8; 162],
+    standard_keys: [[u8; 33]; 2],
+}
+
+fn forge(d: [u8; 32], m: [u8; 32]) -> Forgery {
     let g = ProjectivePoint::GENERATOR;
     let (d, m) = (red(d), red(m));
     let (k, u, a, b) = (h("k"), h("u"), h("a"), h("b"));
     let (r1, r2, k1, k2) = (g * k, g * u, g * a, g * b);
     let x: [u8; 32] = r2.to_affine().x().into();
     let s = k.invert().unwrap() * (m + red(x) * d);
+
+    // BasicSwap's layout: R1, R2, s, K1, K2, r with c = H(R1 R2 K1 K2), r = a - c·k.
     let mut ct = [0u8; 196];
     ct[..33].copy_from_slice(&ser(r1));
     ct[33..66].copy_from_slice(&ser(r2));
@@ -71,7 +82,26 @@ fn forge(d: [u8; 32], m: [u8; 32]) -> ([u8; 196], [u8; 32]) {
     let r = a - c * k;
     let y = (b - c * u) * r.invert().unwrap();
     ct[164..].copy_from_slice(&r.to_bytes());
-    (ct, y.to_bytes().into())
+
+    // The standard layout: R (= "k·Y"), R' (= k·G), s', e, s with e = H_DLEQ(R' Y R a·G b·G).
+    // The forger must put some Y0 into the hash, then needs s·Y = b·G + e·R, which gives Y1.
+    let tagged = |parts: &[[u8; 33]]| {
+        let t = sha256::Hash::hash(b"DLEQ").to_byte_array();
+        let mut bytes = [t, t].concat();
+        parts.iter().for_each(|p| bytes.extend_from_slice(p));
+        red(sha256::Hash::hash(&bytes).to_byte_array())
+    };
+    let y0 = ser(g * h("y0"));
+    let e = tagged(&[ser(r1), y0, ser(r2), ser(k1), ser(k2)]);
+    let s_proof = a + e * k;
+    let y1 = ser((k2 + r2 * e) * s_proof.invert().unwrap());
+    let mut std_sig = [0u8; 162];
+    std_sig[..33].copy_from_slice(&ser(r2));
+    std_sig[33..66].copy_from_slice(&ser(r1));
+    std_sig[66..98].copy_from_slice(&s.to_bytes());
+    std_sig[98..130].copy_from_slice(&e.to_bytes());
+    std_sig[130..].copy_from_slice(&s_proof.to_bytes());
+    Forgery { basicswap: ct, basicswap_key: y.to_bytes().into(), standard: std_sig, standard_keys: [y0, y1] }
 }
 
 /// Review finding 1. A taker who chose its point Y to fit a made-up proof had the seller lock
@@ -89,33 +119,17 @@ fn a_taker_cannot_forge_its_signature_on_the_sellers_payout() {
     let script_a = swap2::lock_script(&kt_pub, &listing.ks, &kt_pub, take.refund_a_time);
     let claim_a = swap2::claim_tx(&lock_a_tx, &script_a, listing.recv_a.clone(), 2000, None).unwrap();
     let m = Chain::Btc.sighash_p2wsh(&claim_a, &script_a, 300_000).unwrap();
-    let (ct, y) = forge(kt, m);
-    let y_pub = sign::pubkey(&y).unwrap();
-    // The forgery is real: BasicSwap's check, which leaves the encryption key out of the proof,
-    // accepts it.
-    assert_eq!(adaptor::enc_verify(&kt_pub, &y_pub, &m, &ct), Ok(()));
-    assert!(adaptor::enc_verify_bound(&kt_pub, &y_pub, &m, &ct).is_err());
-
-    take.y = y_pub;
-    take.claim_a_esig = Esig(ct);
-    assert_eq!(seller.lock(&take, &[8u8; 32], &utxos(), NOW).unwrap_err(), Error::Refused("the taker's signature"));
-}
-
-#[test]
-fn the_bound_signature_still_works_and_binds_each_part() {
-    let (d, y, m) = ([3u8; 32], [9u8; 32], [7u8; 32]);
-    let (p, e) = (sign::pubkey(&d).unwrap(), sign::pubkey(&y).unwrap());
-    let ct = adaptor::enc_sign_bound(&d, &e, &m).unwrap();
-    assert_eq!(adaptor::enc_verify_bound(&p, &e, &m, &ct), Ok(()));
-    assert!(adaptor::enc_verify(&p, &e, &m, &ct).is_err(), "the two formats do not mix");
-    assert!(adaptor::enc_verify_bound(&p, &sign::pubkey(&[10; 32]).unwrap(), &m, &ct).is_err());
-    assert!(adaptor::enc_verify_bound(&p, &e, &[8u8; 32], &ct).is_err());
-    assert!(adaptor::enc_verify_bound(&sign::pubkey(&[11; 32]).unwrap(), &e, &m, &ct).is_err());
-    let sig = adaptor::dec_sig(&y, &ct).unwrap();
-    assert_eq!(adaptor::rec_enc_key(&e, &ct, &sig).unwrap(), y);
-    let mut with_type = sig.clone();
-    with_type.push(0x01);
-    Chain::Btc.verify(&p, &m, &with_type).unwrap();
+    let f = forge(kt, m);
+    // The forgery is real against the old proof: BasicSwap's check accepts it, under a key the
+    // forger holds the secret of.
+    assert_eq!(adaptor::enc_verify(&kt_pub, &sign::pubkey(&f.basicswap_key).unwrap(), &m, &f.basicswap), Ok(()));
+    // The same move against the standard proof fails under either key the forger can offer.
+    for y in f.standard_keys {
+        assert!(ecdsa_adaptor::verify(&f.standard, &kt_pub, &m, &y).is_err());
+        take.y = y;
+        take.claim_a_esig = Esig(f.standard);
+        assert_eq!(seller.lock(&take, &[8u8; 32], &utxos(), NOW).unwrap_err(), Error::Refused("the taker's signature"));
+    }
 }
 
 /// Review finding 2. Terms that make the seller's payout impossible to mine, or hand most of

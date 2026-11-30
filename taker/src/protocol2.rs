@@ -8,7 +8,8 @@
 use bitcoin::{ScriptBuf, Transaction};
 use serde::{Deserialize, Serialize};
 
-use crate::adaptor::{self, CIPHERTEXT_LEN};
+use crate::adaptor;
+use crate::ecdsa_adaptor::{self, ADAPTOR_SIG_LEN};
 use crate::protocol::FeeTerms;
 use crate::sign::{self, Chain};
 use crate::swap2;
@@ -111,7 +112,7 @@ impl From<wallet::Error> for Error {
 
 /// An encrypted signature.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Esig(#[serde(with = "crate::hexser")] pub [u8; CIPHERTEXT_LEN]);
+pub struct Esig(#[serde(with = "crate::hexser")] pub [u8; ADAPTOR_SIG_LEN]);
 
 /// What a seller publishes with a listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +253,7 @@ impl Taker {
     pub fn take(&self, lock_a_tx: &Transaction) -> Result<(Take, Transaction), Error> {
         let kt = sign::pubkey(&self.kt)?;
         let (_, _, hash) = coin_a(&self.terms, &kt, &self.listing, self.refund_a_time, lock_a_tx)?;
-        let esig = adaptor::enc_sign_bound(&self.kt, &sign::pubkey(&self.y)?, &hash)?;
+        let esig = ecdsa_adaptor::encrypt(&self.kt, &sign::pubkey(&self.y)?, &hash, None)?;
         let refund = self.refund(lock_a_tx)?;
         let take = Take { kt, y: sign::pubkey(&self.y)?, recv_b: self.recv_b.clone(), refund_a_time: self.refund_a_time, lock_a_tx: lock_a_tx.clone(), claim_a_esig: Esig(esig) };
         Ok((take, refund))
@@ -278,8 +279,8 @@ impl Taker {
         }
         let kt = sign::pubkey(&self.kt)?;
         let (script, mut claim, hash) = coin_b(&self.terms, &kt, &self.listing.ks, &self.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
-        adaptor::enc_verify_bound(&self.listing.ks, &sign::pubkey(&self.y)?, &hash, &locked.claim_b_esig.0).map_err(|_| Error::Refused("the seller's signature"))?;
-        let sig_s = self.terms.chain_b.decrypt(&self.y, &locked.claim_b_esig.0)?;
+        ecdsa_adaptor::verify(&locked.claim_b_esig.0, &self.listing.ks, &hash, &sign::pubkey(&self.y)?).map_err(|_| Error::Refused("the seller's signature"))?;
+        let sig_s = self.terms.chain_b.decrypt_std(&self.y, &locked.claim_b_esig.0)?;
         let sig_t = self.terms.chain_b.sign(&self.kt, &hash)?;
         claim.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, &sig_s, &script);
         Ok(claim)
@@ -346,13 +347,13 @@ impl Seller {
         let ks = sign::pubkey(&self.ks)?;
         let listing = self.listing()?;
         let (lock_a_script, claim_a_tx, claim_a_hash) = coin_a(&self.terms, &take.kt, &listing, take.refund_a_time, &take.lock_a_tx)?;
-        adaptor::enc_verify_bound(&take.kt, &take.y, &claim_a_hash, &take.claim_a_esig.0).map_err(|_| Error::Refused("the taker's signature"))?;
+        ecdsa_adaptor::verify(&take.claim_a_esig.0, &take.kt, &claim_a_hash, &take.y).map_err(|_| Error::Refused("the taker's signature"))?;
 
         let refund_b_time = now.checked_add(SELLER_LOCK_SECS).ok_or(Error::TooLate("not a time"))?;
         let lock_b_script = swap2::lock_script(&take.kt, &ks, &ks, refund_b_time);
         let lock_b_tx = wallet::pay(self.terms.chain_b, deposit_key, utxos, lock_b_script.to_p2wsh(), self.terms.amount_b, self.terms.fee_rate_b, self.refund_b.clone())?;
         let (_, _, claim_b_hash) = coin_b(&self.terms, &take.kt, &ks, &take.recv_b, refund_b_time, &lock_b_tx)?;
-        let claim_b_esig = Esig(adaptor::enc_sign_bound(&self.ks, &take.y, &claim_b_hash)?);
+        let claim_b_esig = Esig(ecdsa_adaptor::encrypt(&self.ks, &take.y, &claim_b_hash, None)?);
 
         let mut refund_b_tx = swap2::refund_tx(&lock_b_tx, &lock_b_script, refund_b_time, self.refund_b.clone(), self.terms.fee_rate_b)?;
         let refund_hash = self.terms.chain_b.sighash_p2wsh(&refund_b_tx, &lock_b_script, self.terms.amount_b)?;
@@ -389,8 +390,8 @@ impl Finisher {
         };
         // The seller's signature is the second of the two, and only a claim carries five items.
         let sig_s = witness.nth(2).filter(|_| witness.len() == 5).ok_or(Error::Refused("not a claim of lock B"))?;
-        let y = self.chain_b.recover(&self.y, &self.claim_b_esig.0, sig_s)?;
-        let sig_t = self.chain_a.decrypt(&y, &self.claim_a_esig.0)?;
+        let y = self.chain_b.recover_std(&self.y, &self.claim_b_esig.0, sig_s)?;
+        let sig_t = self.chain_a.decrypt_std(&y, &self.claim_a_esig.0)?;
         // Both signatures are checked here, so that what comes out is known to be valid.
         let hash = self.chain_a.sighash_p2wsh(&self.claim_a_tx, &self.lock_a_script, self.lock_a_value)?;
         self.chain_a.verify(&self.kt, &hash, &sig_t).map_err(|_| Error::Refused("the taker's signature on the payout"))?;
@@ -420,7 +421,7 @@ pub fn check_take(terms: &Terms, listing: &Listing, take: &Take, now: u32) -> Re
         return Err(Error::Refused("the taker's lock runs longer than agreed"));
     }
     let (script, _, hash) = coin_a(terms, &take.kt, listing, take.refund_a_time, &take.lock_a_tx)?;
-    adaptor::enc_verify_bound(&take.kt, &take.y, &hash, &take.claim_a_esig.0).map_err(|_| Error::Refused("the taker's signature"))?;
+    ecdsa_adaptor::verify(&take.claim_a_esig.0, &take.kt, &hash, &take.y).map_err(|_| Error::Refused("the taker's signature"))?;
     Ok(script.to_p2wsh())
 }
 
@@ -433,7 +434,7 @@ pub fn check_locked(terms: &Terms, listing: &Listing, take: &Take, locked: &Lock
         return Err(Error::Refused("the seller's lock runs out too close to the taker's"));
     }
     let (lock_b_script, _, claim_b_hash) = coin_b(terms, &take.kt, &listing.ks, &take.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
-    adaptor::enc_verify_bound(&listing.ks, &take.y, &claim_b_hash, &locked.claim_b_esig.0).map_err(|_| Error::Refused("the seller's signature"))?;
+    ecdsa_adaptor::verify(&locked.claim_b_esig.0, &listing.ks, &claim_b_hash, &take.y).map_err(|_| Error::Refused("the seller's signature"))?;
 
     let (lock_a_script, claim_a_tx, claim_a_hash) = coin_a(terms, &take.kt, listing, take.refund_a_time, &take.lock_a_tx)?;
     let same = finisher.chain_a == terms.chain_a
