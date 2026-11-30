@@ -4,25 +4,78 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>LazSwap</title>
-<meta name="description" content="Peer-to-peer swaps between XBT, BTC and XMR, with no one holding your coins. In development.">
+<meta name="description" content="Swap XBT and BTC directly with another person. No account, no fee, and no one holds your coins.">
 <meta name="robots" content="noindex">
-<style>
-  :root { color-scheme: dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0d1117; color: #e6edf3;
-         font: 17px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  main { max-width: 34rem; padding: 2rem 1.25rem; }
-  h1 { font-size: 2rem; margin: 0 0 .75rem; letter-spacing: -.01em; }
-  p { margin: 0 0 1rem; color: #b6c2cf; }
-  .tag { display: inline-block; font-size: .8rem; padding: .15rem .6rem; border: 1px solid #3d444d; border-radius: 999px; color: #9aa7b4; }
-  a { color: #f0a020; }
-</style>
+<link rel="stylesheet" href="/app/style.css">
 </head>
 <body>
-<main>
-  <h1>LazSwap</h1>
-  <p>Peer-to-peer swaps between XBT, BTC and XMR. Post a listing, or take one. The coins move straight between the two traders on chain, and no one holds them in between.</p>
-  <p><span class="tag">In development</span></p>
-  <p>Part of <a href="https://pool.lazarus-xbt.xyz/">Lazarus</a>. Source: <a href="https://github.com/AwokenLazarus/LazSwap">github.com/AwokenLazarus/LazSwap</a>.</p>
+<header class="top">
+  <div class="wrap bar">
+    <a class="brand" href="/">LazSwap</a>
+    <span class="tag">Beta · test amounts only</span>
+    <nav id="tabs">
+      <button data-tab="board" class="on">Listings</button>
+      <button data-tab="sell">Sell</button>
+      <button data-tab="mine">My swaps <span id="mine-count"></span></button>
+      <button data-tab="how">How it works</button>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <p id="status" class="status" role="status">Loading…</p>
+
+  <section id="tab-board">
+    <h1>Listings</h1>
+    <p class="lead">People selling XBT or BTC. Take one, pay from your own wallet, and receive the other coin at your own address. Swaps between users are free.</p>
+    <div id="board"></div>
+    <div id="take" hidden></div>
+  </section>
+
+  <section id="tab-sell" hidden>
+    <h1>Sell</h1>
+    <p class="lead">Post a listing and fund it. When a buyer pays, come back once for about a minute; after that you are paid automatically.</p>
+    <form id="sell-form" autocomplete="off">
+      <label>I am selling
+        <select name="sell"><option value="xbt">XBT</option><option value="btc">BTC</option></select>
+      </label>
+      <label>Amount to sell <input name="amount" inputmode="decimal" placeholder="0.05" required></label>
+      <label>Amount I want for it, in the other coin <input name="want" inputmode="decimal" placeholder="0.0002" required></label>
+      <label>Pay me at (address for the coin I receive) <input name="receive" placeholder="bc1…" required spellcheck="false"></label>
+      <label>Refund address (for the coin I am selling) <input name="refund" placeholder="bc1…" required spellcheck="false"></label>
+      <p class="hint">XBT and BTC addresses look the same. Use an address from a wallet on the right chain for each. Only addresses starting with bc1 are accepted.</p>
+      <button type="submit" class="primary">Post listing</button>
+      <p id="sell-out" class="out"></p>
+    </form>
+  </section>
+
+  <section id="tab-mine" hidden>
+    <h1>My swaps</h1>
+    <p class="lead">Everything here lives in this browser only. Save a backup before you send coins: without it, clearing this browser's data loses access to a swap in progress.</p>
+    <p><button id="export">Save backup of all swaps</button> <label class="filebtn">Restore from backup <input type="file" id="import" accept="application/json"></label></p>
+    <div id="mine"></div>
+  </section>
+
+  <section id="tab-how" hidden>
+    <h1>How it works</h1>
+    <ol class="how">
+      <li><b>A seller posts a listing</b> and sends the coins to a deposit address whose key exists only in the seller's browser.</li>
+      <li><b>A buyer takes it</b> and pays from any wallet into a lock that only the two of them can open together, or the buyer alone after two days.</li>
+      <li><b>The seller comes back once.</b> The page checks the buyer's payment on chain, locks the seller's coins the same way, and signs.</li>
+      <li><b>The buyer's page collects</b> the seller's coins. Doing so reveals what releases the buyer's payment to the seller, which LazSwap then delivers.</li>
+      <li><b>If either side stops,</b> each gets their own coins back after a waiting time. Refunds are signed in advance and sent automatically.</li>
+    </ol>
+    <p>LazSwap never holds a key or a coin. It keeps the board, passes messages, and publishes transactions that the two parties signed and that can only pay their own addresses.</p>
+    <h2>Before you use it</h2>
+    <ul class="how">
+      <li>This is a beta. Use small amounts.</li>
+      <li>Send exactly the amount shown, from a wallet you control. A payment of another size cannot be used and comes back only after the waiting time.</li>
+      <li>If your coins are older than the split between XBT and BTC and you have never moved them, split them first: a payment made with such coins can be repeated on the other chain.</li>
+      <li>A buyer whose seller never answers waits two days for the refund.</li>
+      <li>Keep the backup file. It is the only copy of your swap outside this browser.</li>
+    </ul>
+    <p>Source: <a href="https://github.com/AwokenLazarus/LazSwap" rel="noopener">github.com/AwokenLazarus/LazSwap</a>. Part of <a href="https://pool.lazarus-xbt.xyz/" rel="noopener">Lazarus</a>.</p>
+  </section>
 </main>
+<script type="module" src="/app/ui.mjs"></script>
 </body>
 </html>

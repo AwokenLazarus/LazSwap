@@ -2,3 +2,8 @@
 basicswap/
 __pycache__/
 web/lazswap.wasm
+site/app/lazswap.mjs
+site/app/chain.mjs
+site/app/flow.mjs
+site/app/lazswap.wasm
+site/app-hashes.txt
