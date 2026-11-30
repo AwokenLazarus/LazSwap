@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Two regtest chains for the taker's swap tests: the SHA-256 fork on RPC port 19443 and XBT on
 # 19543 (BLAKE2b from block 150), each with a funded wallet. Data in memory, gone on reboot.
+# The time-lock tests push the clocks forward by weeks, so the XBT node runs with its software
+# expiry off.
 #   scripts/regtest-nodes.sh start | stop
 set -euo pipefail
 BIN=${LAZSWAP_BIN:-$HOME/.basicswap/bin}
@@ -21,7 +23,7 @@ node() { # name daemon cli rpcport p2pport extra...
 case ${1:-} in
   start)
     node btc "$BIN/bitcoin/bitcoind" "$BIN/bitcoin/bitcoin-cli" 19443 19444
-    node xbt "$BIN/xbt/xbtd" "$BIN/xbt/xbt-cli" 19543 19544 -testactivationheight=blake2b@150
+    node xbt "$BIN/xbt/xbtd" "$BIN/xbt/xbt-cli" 19543 19544 -testactivationheight=blake2b@150 -softwareexpiry=0
     ;;
   stop)
     "$BIN/bitcoin/bitcoin-cli" -regtest -datadir="$DIR/btc" $AUTH -rpcport=19443 stop || true

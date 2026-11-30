@@ -1,2 +1,7 @@
 target/
 Cargo.lock
+mutants.out*/
+fuzz/target/
+fuzz/corpus/
+fuzz/artifacts/
+fuzz/Cargo.lock

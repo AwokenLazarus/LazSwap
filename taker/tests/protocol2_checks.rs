@@ -1,0 +1,350 @@
+//! The public checks (what the server runs), the judging of spends by their signatures, the
+//! listing's proof, and every limit at its exact edge. Mutation testing showed these were only
+//! exercised from JavaScript; here they are pinned down in Rust.
+
+use bitcoin::absolute::LockTime;
+use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use lazswap_taker::protocol::FeeTerms;
+use lazswap_taker::protocol2::*;
+use lazswap_taker::sign::{self, Chain};
+use lazswap_taker::swap2;
+use lazswap_taker::wallet::Utxo;
+
+const NOW: u32 = 1_800_000_000;
+
+fn script(n: u8) -> ScriptBuf {
+    sign::p2wpkh_script(&sign::pubkey(&[n; 32]).unwrap())
+}
+
+fn paying(spk: ScriptBuf, sats: u64) -> Transaction {
+    Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn { previous_output: OutPoint::null(), ..Default::default() }],
+        output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey: spk }],
+    }
+}
+
+fn terms() -> Terms {
+    Terms { chain_a: Chain::Btc, chain_b: Chain::Xbt, amount_a: 300_000, amount_b: 80_000_000, fee_rate_a: 2000, fee_rate_b: 2000, service_fee: None }
+}
+
+struct World {
+    seller: Seller,
+    listing: Listing,
+    taker: Taker,
+    lock_a_tx: Transaction,
+    take: Take,
+    refund_a: Transaction,
+    visit: SellerVisit,
+    claim_b: Transaction,
+}
+
+fn utxos() -> [Utxo; 1] {
+    [Utxo { txid: paying(script(9), 1).compute_txid(), vout: 0, value: 80_010_000 }]
+}
+
+fn world() -> World {
+    let seller = Seller::new(terms(), [1; 32], script(2), script(3)).unwrap();
+    let listing = seller.listing().unwrap();
+    let taker = Taker::new(terms(), [4; 32], [5; 32], listing.clone(), script(6), script(7), NOW).unwrap();
+    let lock_a_tx = paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000);
+    let (take, refund_a) = taker.take(&lock_a_tx).unwrap();
+    let visit = seller.clone().lock(&take, &[8u8; 32], &utxos(), NOW).unwrap();
+    let claim_b = taker.claim(&visit.locked, NOW).unwrap();
+    World { seller, listing, taker, lock_a_tx, take, refund_a, visit, claim_b }
+}
+
+#[test]
+fn check_take_accepts_the_real_one_and_refuses_each_change() {
+    let w = world();
+    let spk = check_take(&terms(), &w.listing, &w.take, NOW).unwrap();
+    assert_eq!(spk, w.taker.lock_a_script().unwrap().to_p2wsh(), "it returns the lock's output script");
+    assert_eq!(w.taker.refund_time(), w.take.refund_a_time);
+    assert_eq!(w.take.refund_a_time, NOW + TAKER_LOCK_SECS);
+    let refused = |change: &dyn Fn(&mut Take)| {
+        let mut t = w.take.clone();
+        change(&mut t);
+        check_take(&terms(), &w.listing, &t, NOW).is_err()
+    };
+    assert!(refused(&|t| t.lock_a_tx.output[0].value = Amount::from_sat(299_999)));
+    assert!(refused(&|t| t.lock_a_tx.output[0].script_pubkey = script(9)));
+    assert!(refused(&|t| t.kt = sign::pubkey(&[9; 32]).unwrap()));
+    assert!(refused(&|t| t.kt = [2; 33]), "not a point");
+    assert!(refused(&|t| t.y = [2; 33]));
+    assert!(refused(&|t| t.y = sign::pubkey(&[9; 32]).unwrap()), "the signature is for another point");
+    assert!(refused(&|t| t.claim_a_esig.0[70] ^= 1));
+    assert!(refused(&|t| t.recv_b = ScriptBuf::from(vec![0x51])));
+    assert!(refused(&|t| t.refund_a_time += 1), "another lock script than the one paid");
+    // The time limits, at their edges: the lock must have at least SELLER_MIN_LEFT left, and
+    // may not run more than CLOCK_SLACK past the agreed length.
+    let at = |now: u32| check_take(&terms(), &w.listing, &w.take, now);
+    assert!(at(w.take.refund_a_time - SELLER_MIN_LEFT_SECS).is_ok());
+    assert_eq!(at(w.take.refund_a_time - SELLER_MIN_LEFT_SECS + 1).unwrap_err(), Error::TooLate("the taker's lock runs out too soon"));
+    assert!(at(w.take.refund_a_time - TAKER_LOCK_SECS - CLOCK_SLACK_SECS).is_ok());
+    assert_eq!(at(w.take.refund_a_time - TAKER_LOCK_SECS - CLOCK_SLACK_SECS - 1).unwrap_err(), Error::Refused("the taker's lock runs longer than agreed"));
+    assert!(at(400_000_000).is_err(), "a block height is not a time");
+    // Other terms, another listing.
+    assert!(check_take(&Terms { amount_a: 300_001, ..terms() }, &w.listing, &w.take, NOW).is_err());
+    let other = Seller::new(terms(), [11; 32], script(2), script(3)).unwrap().listing().unwrap();
+    assert!(check_take(&terms(), &other, &w.take, NOW).is_err());
+    assert!(check_take(&terms(), &Listing { recv_a: script(9), ..w.listing.clone() }, &w.take, NOW).is_err(), "the payout was signed for another address");
+    assert!(check_take(&terms(), &Listing { recv_a: ScriptBuf::new(), ..w.listing.clone() }, &w.take, NOW).is_err());
+    assert!(check_take(&terms(), &Listing { ks: [2; 33], ..w.listing.clone() }, &w.take, NOW).is_err());
+    assert!(check_take(&Terms { fee_rate_a: 0, ..terms() }, &w.listing, &w.take, NOW).is_err(), "terms are validated");
+}
+
+#[test]
+fn the_sellers_own_checks_have_the_same_edges() {
+    let w = world();
+    let lock = |now: u32| w.seller.clone().lock(&w.take, &[8u8; 32], &utxos(), now);
+    assert!(lock(w.take.refund_a_time - SELLER_MIN_LEFT_SECS).is_ok());
+    assert!(matches!(lock(w.take.refund_a_time - SELLER_MIN_LEFT_SECS + 1), Err(Error::TooLate(_))));
+    assert!(lock(w.take.refund_a_time - TAKER_LOCK_SECS - CLOCK_SLACK_SECS).is_ok());
+    assert!(matches!(lock(w.take.refund_a_time - TAKER_LOCK_SECS - CLOCK_SLACK_SECS - 1), Err(Error::Refused(_))));
+    // Lock B runs for exactly SELLER_LOCK from the seller's clock, and pays exactly amount_b.
+    let v = lock(NOW + 777).unwrap();
+    assert_eq!(v.locked.refund_b_time, NOW + 777 + SELLER_LOCK_SECS);
+    assert_eq!(v.refund_b_tx.lock_time.to_consensus_u32(), v.locked.refund_b_time);
+    let script_b = w.taker.lock_b_script(v.locked.refund_b_time).unwrap();
+    assert_eq!(swap2::locked(&v.lock_b_tx, &script_b).unwrap().1, 80_000_000);
+    assert_eq!(v.finisher.lock_b_script, script_b);
+    assert_eq!(v.finisher.lock_a_value, 300_000);
+    // The taker's claim, at the edge of its margin.
+    let claim = |now: u32| w.taker.claim(&w.visit.locked, now);
+    assert!(claim(w.visit.locked.refund_b_time - CLAIM_MARGIN_SECS).is_ok());
+    assert!(matches!(claim(w.visit.locked.refund_b_time - CLAIM_MARGIN_SECS + 1), Err(Error::TooLate(_))));
+    let mut height = w.visit.locked.clone();
+    height.refund_b_time = 900_000;
+    assert!(matches!(w.taker.claim(&height, NOW), Err(Error::TooLate(_))), "a block height is not a time");
+}
+
+#[test]
+fn check_locked_accepts_the_real_one_and_refuses_each_change() {
+    let w = world();
+    let ok = |locked: &Locked, f: &Finisher, refund: &Transaction| check_locked(&terms(), &w.listing, &w.take, locked, f, refund);
+    let spk = ok(&w.visit.locked, &w.visit.finisher, &w.visit.refund_b_tx).unwrap();
+    assert_eq!(spk, w.taker.lock_b_script(w.visit.locked.refund_b_time).unwrap().to_p2wsh());
+
+    // Every field of the finisher is held to what the swap implies.
+    let f_refused = |change: &dyn Fn(&mut Finisher)| {
+        let mut f = w.visit.finisher.clone();
+        change(&mut f);
+        ok(&w.visit.locked, &f, &w.visit.refund_b_tx).is_err()
+    };
+    assert!(f_refused(&|f| f.chain_a = Chain::Xbt));
+    assert!(f_refused(&|f| f.chain_b = Chain::Btc));
+    assert!(f_refused(&|f| f.y = sign::pubkey(&[9; 32]).unwrap()));
+    assert!(f_refused(&|f| f.kt = sign::pubkey(&[9; 32]).unwrap()));
+    assert!(f_refused(&|f| f.ks = sign::pubkey(&[9; 32]).unwrap()));
+    assert!(f_refused(&|f| f.lock_a_script = script(9)));
+    assert!(f_refused(&|f| f.lock_a_value += 1));
+    assert!(f_refused(&|f| f.claim_a_tx.output[0].value = Amount::from_sat(1)));
+    assert!(f_refused(&|f| f.claim_a_tx.output[0].script_pubkey = script(9)));
+    assert!(f_refused(&|f| f.claim_a_esig.0[70] ^= 1));
+    assert!(f_refused(&|f| f.lock_b_tx.output[0].value = Amount::from_sat(1)));
+    assert!(f_refused(&|f| f.lock_b_script = script(9)));
+    assert!(f_refused(&|f| f.claim_b_esig.0[70] ^= 1));
+    assert!(f_refused(&|f| { let n = f.claim_a_sig_s.len(); f.claim_a_sig_s[n - 5] ^= 1 }));
+    assert!(f_refused(&|f| f.claim_a_sig_s = w.refund_a.input[0].witness.nth(0).unwrap().to_vec()), "a valid signature, on something else");
+
+    // The lock and the signature for the taker.
+    let l_refused = |change: &dyn Fn(&mut Locked)| {
+        let mut l = w.visit.locked.clone();
+        change(&mut l);
+        ok(&l, &w.visit.finisher, &w.visit.refund_b_tx).is_err()
+    };
+    assert!(l_refused(&|l| l.lock_b_tx.output[0].value = Amount::from_sat(79_999_999)));
+    assert!(l_refused(&|l| l.claim_b_esig.0[40] ^= 1));
+    assert!(l_refused(&|l| l.refund_b_time += 1), "another script than the one paid");
+    assert!(l_refused(&|l| l.refund_b_time = 900_000));
+
+    // Lock B must run out at least 18 hours before lock A: at the edge and one second past it.
+    let gap = SELLER_MIN_LEFT_SECS - SELLER_LOCK_SECS;
+    let visit_at = |now: u32| w.seller.clone().lock(&w.take, &[8u8; 32], &utxos(), now).unwrap();
+    let edge = visit_at(w.take.refund_a_time - SELLER_MIN_LEFT_SECS);
+    assert_eq!(edge.locked.refund_b_time + gap, w.take.refund_a_time);
+    assert!(ok(&edge.locked, &edge.finisher, &edge.refund_b_tx).is_ok());
+    // A seller that set its lock one second later than the rule allows (the taker's time is
+    // moved one second earlier here, which is the same thing seen from the check).
+    let mut tight = w.take.clone();
+    tight.refund_a_time -= 1;
+    assert!(check_locked(&terms(), &w.listing, &tight, &edge.locked, &edge.finisher, &edge.refund_b_tx).is_err());
+
+    // The refund: this lock's, at this time, signed by the seller, not valid early.
+    let script_b = w.taker.lock_b_script(w.visit.locked.refund_b_time).unwrap();
+    let r_refused = |change: &dyn Fn(&mut Transaction)| {
+        let mut r = w.visit.refund_b_tx.clone();
+        change(&mut r);
+        ok(&w.visit.locked, &w.visit.finisher, &r).is_err()
+    };
+    assert!(r_refused(&|r| r.input[0].previous_output.vout += 1));
+    assert!(r_refused(&|r| r.lock_time = LockTime::from_consensus(w.visit.locked.refund_b_time - 1)), "valid a second early");
+    assert!(r_refused(&|r| r.lock_time = LockTime::from_consensus(w.visit.locked.refund_b_time + 1)));
+    assert!(r_refused(&|r| r.input[0].sequence = Sequence::MAX), "a final sequence switches the lock time off");
+    assert!(r_refused(&|r| r.input[0].witness = Witness::new()));
+    assert!(r_refused(&|r| r.output[0].value = Amount::from_sat(1)), "the signature no longer covers it");
+    assert!(r_refused(&|r| r.input.push(TxIn::default())));
+    assert!(ok(&w.visit.locked, &w.visit.finisher, &w.refund_a).is_err(), "the taker's refund is not the seller's");
+    // A refund signed by someone else's key.
+    let mut forged = swap2::refund_tx(&w.visit.lock_b_tx, &script_b, w.visit.locked.refund_b_time, script(3), 2000).unwrap();
+    let hash = Chain::Xbt.sighash_p2wsh(&forged, &script_b, 80_000_000).unwrap();
+    forged.input[0].witness = swap2::refund_witness(&Chain::Xbt.sign(&[9; 32], &hash).unwrap(), &script_b);
+    assert_eq!(ok(&w.visit.locked, &w.visit.finisher, &forged).unwrap_err(), Error::Refused("the refund's signature"));
+    assert!(check_locked(&Terms { fee_rate_b: 0, ..terms() }, &w.listing, &w.take, &w.visit.locked, &w.visit.finisher, &w.visit.refund_b_tx).is_err(), "terms are validated");
+}
+
+#[test]
+fn a_spend_is_judged_by_its_signatures() {
+    let w = world();
+    let (kt, ks) = (w.take.kt, w.listing.ks);
+    let script_b = w.taker.lock_b_script(w.visit.locked.refund_b_time).unwrap();
+    let judge = |seen: &Transaction| classify_spend(Chain::Xbt, &w.visit.lock_b_tx, &script_b, &kt, &ks, &ks, seen);
+    assert_eq!(judge(&w.claim_b), Ok(SpendKind::Claim));
+    assert_eq!(judge(&w.visit.refund_b_tx), Ok(SpendKind::Refund));
+    // Lock A: the payout is a claim, the taker's refund a refund, each only against its own lock and chain.
+    let script_a = w.taker.lock_a_script().unwrap();
+    let payout = w.visit.finisher.finish(&w.claim_b).unwrap();
+    let judge_a = |seen: &Transaction| classify_spend(Chain::Btc, &w.lock_a_tx, &script_a, &kt, &ks, &kt, seen);
+    assert_eq!(judge_a(&payout), Ok(SpendKind::Claim));
+    assert_eq!(judge_a(&w.refund_a), Ok(SpendKind::Refund));
+    assert!(judge(&payout).is_err() && judge_a(&w.claim_b).is_err(), "a spend of the other lock");
+    assert!(classify_spend(Chain::Btc, &w.visit.lock_b_tx, &script_b, &kt, &ks, &ks, &w.claim_b).is_err(), "signed for the other chain");
+    assert!(classify_spend(Chain::Xbt, &w.visit.lock_b_tx, &script_b, &kt, &ks, &kt, &w.visit.refund_b_tx).is_err(), "a refund is the owner's alone");
+
+    let changed = |from: &Transaction, change: &dyn Fn(&mut Transaction)| {
+        let mut t = from.clone();
+        change(&mut t);
+        judge(&t)
+    };
+    let items = |t: &Transaction| t.input[0].witness.iter().map(|i| i.to_vec()).collect::<Vec<_>>();
+    let with = |t: &mut Transaction, items: Vec<Vec<u8>>| t.input[0].witness = Witness::from_slice(&items);
+    // Bytes that name the outpoint and are signed by nobody, or by the wrong keys.
+    assert!(changed(&w.claim_b, &|t| t.input[0].witness = Witness::new()).is_err());
+    assert!(changed(&w.claim_b, &|t| t.output[0].value = Amount::from_sat(1)).is_err(), "outputs the signatures do not cover");
+    assert!(changed(&w.claim_b, &|t| { let mut i = items(t); i.swap(1, 2); with(t, i) }).is_err(), "signatures in the wrong places");
+    assert!(changed(&w.claim_b, &|t| { let mut i = items(t); i[1] = i[2].clone(); with(t, i) }).is_err(), "the seller's signature twice");
+    assert!(changed(&w.claim_b, &|t| { let mut i = items(t); i[2] = i[1].clone(); with(t, i) }).is_err(), "the taker's signature twice");
+    assert!(changed(&w.claim_b, &|t| { let mut i = items(t); i[4] = vec![0x51]; with(t, i) }).is_err(), "another script");
+    assert!(changed(&w.claim_b, &|t| { let mut i = items(t); i.remove(3); with(t, i) }).is_err(), "four items are neither shape");
+    assert!(changed(&w.claim_b, &|t| { let mut i = items(t); i.push(vec![]); i.swap(4, 5); with(t, i) }).is_err(), "six items are neither shape");
+    assert!(changed(&w.claim_b, &|t| t.input.push(TxIn::default())).is_err(), "a second input");
+    assert!(changed(&w.claim_b, &|t| t.input[0].previous_output.vout += 1).is_err());
+    assert!(changed(&w.visit.refund_b_tx, &|t| { let mut i = items(t); i[0] = items(&w.claim_b)[1].clone(); with(t, i) }).is_err(), "a refund signed by the taker");
+    assert!(changed(&w.visit.refund_b_tx, &|t| { let mut i = items(t); i[2] = vec![0x51]; with(t, i) }).is_err());
+    // A lock that is not in the transaction named.
+    assert!(classify_spend(Chain::Xbt, &w.lock_a_tx, &script_b, &kt, &ks, &ks, &w.claim_b).is_err());
+}
+
+#[test]
+fn a_listing_is_proven_by_its_deposit_key() {
+    let w = world();
+    let deposit = [8u8; 32];
+    let (pubkey, proof) = prove_listing(&w.listing, &deposit).unwrap();
+    assert_eq!(pubkey, sign::pubkey(&deposit).unwrap());
+    assert_eq!(check_listing(&w.listing, &pubkey, &proof).unwrap(), sign::p2wpkh_script(&pubkey), "the deposit address is the key's");
+    let (other_key, other_proof) = prove_listing(&w.listing, &[9; 32]).unwrap();
+    assert!(check_listing(&w.listing, &other_key, &proof).is_err(), "another key");
+    assert!(check_listing(&w.listing, &pubkey, &other_proof).is_err(), "another key's proof");
+    assert!(check_listing(&w.listing, &pubkey, &[]).is_err());
+    assert!(check_listing(&w.listing, &pubkey, &[1]).is_err());
+    assert!(check_listing(&w.listing, &[0; 33], &proof).is_err() && check_listing(&w.listing, &[1; 33], &proof).is_err());
+    // The proof covers the seller's key and its address: a copied proof does not fit another listing.
+    assert!(check_listing(&Listing { ks: sign::pubkey(&[9; 32]).unwrap(), ..w.listing.clone() }, &pubkey, &proof).is_err());
+    assert!(check_listing(&Listing { recv_a: script(9), ..w.listing.clone() }, &pubkey, &proof).is_err());
+    assert!(check_listing(&Listing { recv_a: ScriptBuf::from(vec![0x51]), ..w.listing.clone() }, &pubkey, &proof).is_err());
+    assert!(check_listing(&Listing { ks: [2; 33], ..w.listing.clone() }, &pubkey, &proof).is_err());
+    // Two proofs by one key for two listings differ.
+    let other = Listing { recv_a: script(9), ..w.listing.clone() };
+    assert_ne!(prove_listing(&other, &deposit).unwrap().1, proof);
+}
+
+#[test]
+fn terms_are_held_to_their_limits_exactly() {
+    let ok = |change: &dyn Fn(&mut Terms)| {
+        let mut t = terms();
+        change(&mut t);
+        t.validate().is_ok()
+    };
+    assert!(ok(&|_| {}));
+    assert!(ok(&|t| t.amount_a = MIN_AMOUNT) && !ok(&|t| t.amount_a = MIN_AMOUNT - 1));
+    assert!(ok(&|t| t.amount_b = MIN_AMOUNT) && !ok(&|t| t.amount_b = MIN_AMOUNT - 1));
+    let all = 21_000_000 * 100_000_000u64;
+    assert!(ok(&|t| t.amount_a = all) && !ok(&|t| t.amount_a = all + 1));
+    assert!(ok(&|t| t.amount_b = all) && !ok(&|t| t.amount_b = all + 1));
+    for edge in [*FEE_RATE_RANGE.start(), *FEE_RATE_RANGE.end()] {
+        assert!(ok(&|t| t.fee_rate_a = edge) && ok(&|t| t.fee_rate_b = edge));
+    }
+    assert!(!ok(&|t| t.fee_rate_a = FEE_RATE_RANGE.start() - 1) && !ok(&|t| t.fee_rate_b = FEE_RATE_RANGE.start() - 1));
+    assert!(!ok(&|t| t.fee_rate_a = FEE_RATE_RANGE.end() + 1) && !ok(&|t| t.fee_rate_b = FEE_RATE_RANGE.end() + 1));
+    assert!(!ok(&|t| t.chain_b = Chain::Btc) && !ok(&|t| t.chain_a = Chain::Xbt));
+    // The service fee: at most a tenth of coin A, at least 546 sats, to a witness program.
+    let fee = |ppm, min_sats, script: ScriptBuf| move |t: &mut Terms| t.service_fee = Some(FeeTerms { ppm, min_sats, script: script.clone() });
+    assert!(ok(&fee(100_000, 546, script(1))), "exactly a tenth");
+    assert!(ok(&fee(0, 30_000, script(1))) && !ok(&fee(0, 30_001, script(1))), "the minimum cannot lift it past a tenth");
+    assert!(ok(&fee(0, 546, script(1))) && !ok(&fee(0, 545, script(1))));
+    assert!(!ok(&fee(100_001, 546, script(1))));
+    assert!(!ok(&fee(10_000, 546, ScriptBuf::from(vec![0x6a]))));
+    // With a fee, the payout carries it as a second output of exactly that size.
+    let mut with_fee = terms();
+    with_fee.service_fee = Some(FeeTerms { ppm: 10_000, min_sats: 546, script: script(1) });
+    let seller = Seller::new(with_fee.clone(), [1; 32], script(2), script(3)).unwrap();
+    let taker = Taker::new(with_fee, [4; 32], [5; 32], seller.listing().unwrap(), script(6), script(7), NOW).unwrap();
+    let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000)).unwrap();
+    let visit = seller.clone().lock(&take, &[8u8; 32], &utxos(), NOW).unwrap();
+    let out = &visit.finisher.claim_a_tx.output;
+    assert_eq!((out.len(), out[1].value.to_sat(), out[1].script_pubkey.clone()), (2, 3_000, script(1)));
+    assert_eq!(out[0].script_pubkey, script(2));
+}
+
+/// A seller that does not follow the rules for its own lock: any refund time it likes. Built
+/// from the public pieces, as a hostile seller's own code would.
+fn rogue_visit(w: &World, refund_b_time: u32) -> (Locked, Finisher, Transaction) {
+    let ks_secret = [1u8; 32];
+    let script_b = swap2::lock_script(&w.take.kt, &w.listing.ks, &w.listing.ks, refund_b_time);
+    let lock_b_tx = paying(script_b.to_p2wsh(), 80_000_000);
+    let claim = swap2::claim_tx(&lock_b_tx, &script_b, w.take.recv_b.clone(), 2000, None).unwrap();
+    let claim_hash = Chain::Xbt.sighash_p2wsh(&claim, &script_b, 80_000_000).unwrap();
+    let esig = Esig(lazswap_taker::ecdsa_adaptor::encrypt(&ks_secret, &w.take.y, &claim_hash, None).unwrap());
+    let mut refund = swap2::refund_tx(&lock_b_tx, &script_b, refund_b_time, script(3), 2000).unwrap();
+    let hash = Chain::Xbt.sighash_p2wsh(&refund, &script_b, 80_000_000).unwrap();
+    refund.input[0].witness = swap2::refund_witness(&Chain::Xbt.sign(&ks_secret, &hash).unwrap(), &script_b);
+    let mut locked = w.visit.locked.clone();
+    locked.lock_b_tx = lock_b_tx.clone();
+    locked.refund_b_time = refund_b_time;
+    locked.claim_b_esig = esig.clone();
+    let mut finisher = w.visit.finisher.clone();
+    finisher.lock_b_tx = lock_b_tx;
+    finisher.lock_b_script = script_b;
+    finisher.claim_b_esig = esig;
+    (locked, finisher, refund)
+}
+
+#[test]
+fn a_sellers_lock_that_runs_too_close_to_the_takers_is_refused() {
+    let w = world();
+    let check = |tb: u32| {
+        let (locked, finisher, refund) = rogue_visit(&w, tb);
+        check_locked(&terms(), &w.listing, &w.take, &locked, &finisher, &refund)
+    };
+    let gap = SELLER_MIN_LEFT_SECS - SELLER_LOCK_SECS;
+    assert_eq!(gap, 18 * 3600);
+    let edge = w.take.refund_a_time - gap;
+    assert!(check(edge).is_ok(), "{:?}", check(edge));
+    assert_eq!(check(edge + 1).unwrap_err(), Error::Refused("the seller's lock runs out too close to the taker's"));
+    assert!(check(w.take.refund_a_time - 2).is_err());
+    // A lock by block height would pass the comparison of numbers; it is not a time.
+    assert!(check(900_000).is_err());
+    // The taker's own page holds the same line.
+    let (locked, _, _) = rogue_visit(&w, 900_000);
+    assert!(w.taker.claim(&locked, NOW).is_err());
+}
+
+#[test]
+fn the_windows_are_the_ones_the_specification_states() {
+    assert_eq!(TAKER_LOCK_SECS, 48 * 3600);
+    assert_eq!(SELLER_MIN_LEFT_SECS, 30 * 3600);
+    assert_eq!(SELLER_LOCK_SECS, 12 * 3600);
+    assert_eq!(CLAIM_MARGIN_SECS, 3 * 3600);
+    assert_eq!(CLOCK_SLACK_SECS, 2 * 3600);
+}

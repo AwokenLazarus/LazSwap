@@ -1,0 +1,9 @@
+cargo-mutants 27.1.0, 2026-11-30
+pass 1 (unit tests): 393 mutants tested in 3m: 26 missed, 307 caught, 60 unviable
+pass 2 (26 survivors, with the real-node tests): 26 mutants tested: 21 missed, 5 caught
+pass 3 (21 survivors, after tightening tests/fees.rs): 21 mutants tested: 17 missed, 4 caught
+total: 393 mutants, 60 unviable, 316 caught, 17 missed
+
+fuzz api_call: Done 30486808 runs in 1201 second(s) cov: 10345 ft: 24537 corp: 4811/4317Kb; crashes: 0
+fuzz swap_messages: Done 623841 runs in 1201 second(s) cov: 3728 ft: 8272 corp: 887/9178b; crashes: 0
+fuzz adaptor_bytes: Done 1509795 runs in 1201 second(s) cov: 498 ft: 1079 corp: 53/15447b; crashes: 0

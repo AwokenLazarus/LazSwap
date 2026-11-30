@@ -1,0 +1,17 @@
+src/ecdsa_adaptor.rs:127:35: replace || with && in encrypt
+src/protocol2.rs:338:26: replace || with && in Seller::lock
+src/protocol2.rs:388:23: replace match guard only.previous_output == outpoint with true in Finisher::finish
+src/protocol2.rs:417:22: replace || with && in check_take
+src/protocol2.rs:460:19: replace match guard only.previous_output == outpoint with true in check_locked
+src/protocol2.rs:463:73: replace || with && in check_locked
+src/protocol2.rs:489:19: replace match guard only.previous_output == outpoint with true in classify_spend
+src/sighash.rs:21:44: replace | with ^
+src/sighash.rs:46:9: replace <impl std::fmt::Display for Error>::fmt -> std::fmt::Result with Ok(Default::default())
+src/sign.rs:76:42: replace || with && in Chain::sighash_input
+src/sign.rs:184:5: replace key_proof_hash -> [u8; 32] with [0; 32]
+src/sign.rs:184:5: replace key_proof_hash -> [u8; 32] with [1; 32]
+src/sign.rs:203:5: replace check_pubkey -> Result<(), Error> with Ok(())
+src/swap2.rs:57:69: replace + with - in vsize
+src/swap2.rs:57:93: replace * with / in vsize
+src/swap2.rs:57:86: replace > with == in vsize
+src/swap2.rs:57:86: replace > with >= in vsize

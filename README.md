@@ -71,3 +71,7 @@ with its test vectors; the site does not use it. XBT support for BasicSwap itsel
 [AwokenLazarus/basicswap](https://github.com/AwokenLazarus/basicswap), branch `xbt`.
 
 MIT licence.
+
+## Evidence
+
+`docs/assurance.md` says what has been shown about the swap and what has not: the specification, the model, the signature vectors, hostile schedules on real nodes, and the mutation and fuzzing scores.
