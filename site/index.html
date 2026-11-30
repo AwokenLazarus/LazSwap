@@ -6,28 +6,38 @@
 <title>LazSwap</title>
 <meta name="description" content="Swap XBT and BTC directly with another person. No account, no fee, and no one holds your coins.">
 <meta name="robots" content="noindex">
+<meta name="theme-color" content="#1a1611">
 <link rel="stylesheet" href="/app/style.css">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-48.png" sizes="48x48" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 </head>
 <body>
-<header class="top">
-  <div class="wrap bar">
-    <a class="brand" href="/">LazSwap</a>
-    <span class="tag">Beta · test amounts only</span>
-    <nav id="tabs">
+<div class="site-mast">
+<header class="site-header">
+  <div class="topbar wrap">
+    <a class="wordmark" href="/">Laz<em>Swap</em></a>
+    <nav class="nav" id="tabs" aria-label="Sections">
       <button data-tab="board" class="on">Listings</button>
       <button data-tab="sell">Sell</button>
       <button data-tab="mine">My swaps <span id="mine-count"></span></button>
       <button data-tab="how">How it works</button>
+      <span class="nav-out">
+        <a href="https://pool.lazarus-xbt.xyz/" rel="noopener">Pool</a>
+        <a href="https://mempool.lazarus-xbt.xyz/" rel="noopener">Explorer</a>
+      </span>
     </nav>
+    <div class="topbar-side"><span class="tag">Beta · test amounts only</span></div>
   </div>
 </header>
+</div>
 <main class="wrap">
   <p id="status" class="status" role="status">Loading…</p>
 
   <section id="tab-board">
     <h1>Listings</h1>
     <p class="lead">People selling XBT or BTC. Take one, pay from your own wallet, and receive the other coin at your own address. Swaps between users are free.</p>
-    <div id="board"></div>
+    <div id="board"><p class="lead">Loading the listings…</p></div>
     <div id="take" hidden></div>
   </section>
 
@@ -57,12 +67,12 @@
 
   <section id="tab-how" hidden>
     <h1>How it works</h1>
-    <ol class="how">
-      <li><b>A seller posts a listing</b> and sends the coins to a deposit address whose key exists only in the seller's browser.</li>
-      <li><b>A buyer takes it</b> and pays from any wallet into a lock that only the two of them can open together, or the buyer alone after two days.</li>
-      <li><b>The seller comes back once.</b> The page checks the buyer's payment on chain, locks the seller's coins the same way, and signs.</li>
-      <li><b>The buyer's page collects</b> the seller's coins. Doing so reveals what releases the buyer's payment to the seller, which LazSwap then delivers.</li>
-      <li><b>If either side stops,</b> each gets their own coins back after a waiting time. Refunds are signed in advance; LazSwap's server sends them, and so does your own page whenever it is open.</li>
+    <ol class="steps">
+      <li><b>A seller posts a listing</b>and sends the coins to a deposit address whose key exists only in the seller's browser.</li>
+      <li><b>A buyer takes it</b>and pays from any wallet into a lock that only the two of them can open together, or the buyer alone after two days.</li>
+      <li><b>The seller comes back once.</b>The page checks the buyer's payment on chain, locks the seller's coins the same way, and signs.</li>
+      <li><b>The buyer's page collects</b>the seller's coins. Doing so reveals what releases the buyer's payment to the seller, which LazSwap then delivers.</li>
+      <li><b>If either side stops,</b>each gets their own coins back after a waiting time. Refunds are signed in advance; LazSwap's server sends them, and so does your own page whenever it is open.</li>
     </ol>
     <p>LazSwap never holds a key or a coin. It keeps the board, passes messages, and publishes transactions that the two parties signed and that can only pay their own addresses.</p>
     <h2>Before you use it</h2>
@@ -74,9 +84,26 @@
       <li>Keep the backup file the page saves for you. It is the only copy of your swap outside this browser, and some browsers clear a site's storage after a week without a visit.</li>
       <li>LazSwap's server cannot take your coins, but your swap relies on something being awake inside its time windows: the server, or your own page. Do not leave a swap unattended for longer than the page says.</li>
     </ul>
-    <p>Source: <a href="https://github.com/AwokenLazarus/LazSwap" rel="noopener">github.com/AwokenLazarus/LazSwap</a>. Part of <a href="https://pool.lazarus-xbt.xyz/" rel="noopener">Lazarus</a>.</p>
   </section>
 </main>
+<footer class="site-footer">
+  <div class="wrap footer-grid">
+    <div class="footer-brand">
+      <a class="wordmark small" href="/">Laz<em>Swap</em></a>
+      <p>Swap XBT and BTC directly with another person. No account, no fee between users, and no one in the middle holds your coins.</p>
+    </div>
+    <div class="footer-col">
+      <p class="category">Lazarus</p>
+      <a href="https://pool.lazarus-xbt.xyz/" rel="noopener">Lazarus Pool</a>
+      <a href="https://mempool.lazarus-xbt.xyz/" rel="noopener">Block explorer</a>
+    </div>
+    <div class="footer-col">
+      <p class="category">LazSwap</p>
+      <a href="https://github.com/AwokenLazarus/LazSwap" rel="noopener">Source code</a>
+      <a href="/#check">Connection check</a>
+    </div>
+  </div>
+</footer>
 <script type="module" src="/app/ui.mjs"></script>
 </body>
 </html>

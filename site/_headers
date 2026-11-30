@@ -1,5 +1,5 @@
 /*
-  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://mempool.lazarus-xbt.xyz https://mempool.guide https://mempool.kilombino.com https://mempool.space https://blockstream.info https://mempool.emzy.de; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' https://mempool.lazarus-xbt.xyz https://mempool.guide https://mempool.kilombino.com https://mempool.space https://blockstream.info https://mempool.emzy.de; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Strict-Transport-Security: max-age=31536000
   Referrer-Policy: no-referrer
@@ -8,3 +8,5 @@
   Cross-Origin-Opener-Policy: same-origin
 /app/*
   Cache-Control: no-cache
+/app/fonts/*
+  Cache-Control: public, max-age=31536000, immutable
