@@ -14,7 +14,8 @@ use k256::{ProjectivePoint, Scalar};
 use crate::adaptor;
 use crate::sighash::{unified_sighash, ScriptType, SWAP_HASH_TYPE};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Chain {
     /// The SHA-256 fork.
     Btc,
@@ -56,21 +57,31 @@ impl Chain {
 
     /// The same for a P2WPKH output of `pubkey`.
     pub fn sighash_p2wpkh(self, tx: &Transaction, pubkey: &[u8; 33], value: u64) -> Result<[u8; 32], Error> {
+        self.sighash_p2wpkh_input(tx, 0, pubkey, &[TxOut { value: Amount::from_sat(value), script_pubkey: p2wpkh_script(pubkey) }])
+    }
+
+    /// What a signature for input `input` of `tx` signs when that input spends a P2WPKH output
+    /// of `pubkey`. `spent` is the output each input of `tx` spends, in order.
+    pub fn sighash_p2wpkh_input(self, tx: &Transaction, input: usize, pubkey: &[u8; 33], spent: &[TxOut]) -> Result<[u8; 32], Error> {
         let pkh = hash160::Hash::hash(pubkey).to_byte_array();
         let script_code = ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::from_byte_array(pkh));
-        self.sighash(tx, &script_code, TxOut { value: Amount::from_sat(value), script_pubkey: p2wpkh_script(pubkey) })
+        self.sighash_input(tx, input, &script_code, spent)
     }
 
     fn sighash(self, tx: &Transaction, script_code: &Script, spent: TxOut) -> Result<[u8; 32], Error> {
-        if tx.input.len() != 1 {
+        self.sighash_input(tx, 0, script_code, &[spent])
+    }
+
+    fn sighash_input(self, tx: &Transaction, input: usize, script_code: &Script, spent: &[TxOut]) -> Result<[u8; 32], Error> {
+        if tx.input.len() != spent.len() || input >= spent.len() {
             return Err(Error::Sighash);
         }
         match self {
             Chain::Btc => SighashCache::new(tx)
-                .p2wsh_signature_hash(0, script_code, spent.value, EcdsaSighashType::All)
+                .p2wsh_signature_hash(input, script_code, spent[input].value, EcdsaSighashType::All)
                 .map(|h| h.to_byte_array())
                 .map_err(|_| Error::Sighash),
-            Chain::Xbt => unified_sighash(script_code.as_bytes(), tx, 0, SWAP_HASH_TYPE, ScriptType::WitnessV0, &[spent]).map_err(|_| Error::Sighash),
+            Chain::Xbt => unified_sighash(script_code.as_bytes(), tx, input, SWAP_HASH_TYPE, ScriptType::WitnessV0, spent).map_err(|_| Error::Sighash),
         }
     }
 

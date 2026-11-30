@@ -22,13 +22,14 @@
 
 use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::{ScriptBuf, Transaction, Witness};
+use serde::{Deserialize, Serialize};
 
 use crate::adaptor::{self, CIPHERTEXT_LEN};
 use crate::messages::{self, SwapAccept, SwapInit, SwapRelease, SwapSigs};
 use crate::sign::{self, Chain};
 use crate::swap_tx::{self, ServiceFee};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terms {
     pub chain_a: Chain,
     pub chain_b: Chain,
@@ -45,7 +46,7 @@ pub struct Terms {
 }
 
 /// The service's cut of coin A: `ppm` millionths, at least `min_sats`, paid to `script`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeeTerms {
     pub ppm: u64,
     pub min_sats: u64,
@@ -119,15 +120,18 @@ fn without_witness(tx: &Transaction) -> Transaction {
 }
 
 /// Coin A's lock and the transactions that hang off it, the same for both parties.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct CoinA {
+    #[serde(with = "crate::hexser")]
     kal: [u8; 33],
     lock_script: ScriptBuf,
     lock_tx: Transaction,
     refund_tx: Transaction,
     refund_script: ScriptBuf,
     refund_spend_tx: Transaction,
+    #[serde(with = "crate::hexser")]
     refund_hash: [u8; 32],
+    #[serde(with = "crate::hexser")]
     refund_spend_hash: [u8; 32],
 }
 
@@ -192,28 +196,56 @@ fn check_b_lock(terms: &Terms, b_lock_tx: &Transaction, kbsl: &[u8; 33], kbsf: &
     }
 }
 
+/// An encrypted signature.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Esig(#[serde(with = "crate::hexser")] [u8; CIPHERTEXT_LEN]);
+
+/// The follower's signatures on the refund path, as the leader holds them.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RefundSigs {
+    #[serde(with = "crate::hexser")]
+    sig: Vec<u8>,
+    spend_esig: Esig,
+}
+
+/// What the follower holds of the leader's.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LeaderPart {
+    #[serde(with = "crate::hexser")]
+    kbs: [u8; 33],
+    #[serde(with = "crate::hexser")]
+    refund_sig: Vec<u8>,
+    /// The encrypted refund spend signature the follower gave.
+    refund_spend_esig: Esig,
+}
+
 /// The seller of coin A.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Leader {
     terms: Terms,
+    #[serde(with = "crate::hexser")]
     ka: [u8; 32],
+    #[serde(with = "crate::hexser")]
     kbs: [u8; 32],
     /// Where the leader is paid coin B.
     dest_b: ScriptBuf,
     /// Where coin A returns if the swap is called off.
+    #[serde(with = "crate::hexser")]
     refund_to: [u8; 20],
     peer: Option<Peer>,
     a: Option<CoinA>,
     /// The lock as the wallet signed it, for publishing.
     signed_lock_tx: Option<Transaction>,
     /// The follower's signatures on the refund path.
-    refund: Option<(Vec<u8>, [u8; CIPHERTEXT_LEN])>,
-    spend_esig: Option<[u8; CIPHERTEXT_LEN]>,
+    refund: Option<RefundSigs>,
+    spend_esig: Option<Esig>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Peer {
+    #[serde(with = "crate::hexser")]
     ka: [u8; 33],
+    #[serde(with = "crate::hexser")]
     kbs: [u8; 33],
     dest_a: ScriptBuf,
 }
@@ -262,7 +294,7 @@ impl Leader {
         self.terms.chain_a.verify(&peer.ka, &a.refund_hash, &m.refund_sig).map_err(|_| Error::Refused("refund signature"))?;
         let esig: [u8; CIPHERTEXT_LEN] = fixed(&m.refund_spend_esig, "refund_spend_esig")?;
         adaptor::enc_verify(&peer.ka, &sign::pubkey(&self.kbs)?, &a.refund_spend_hash, &esig).map_err(|_| Error::Refused("refund spend signature"))?;
-        self.refund = Some((m.refund_sig, esig));
+        self.refund = Some(RefundSigs { sig: m.refund_sig, spend_esig: Esig(esig) });
         Ok(self.signed_lock_tx.clone().ok_or(Error::TooEarly)?)
     }
 
@@ -274,7 +306,7 @@ impl Leader {
         check_b_lock(&self.terms, b_lock_tx, &sign::pubkey(&self.kbs)?, &peer.kbs)?;
         let (_, hash) = a.spend(&self.terms, &peer.dest_a)?;
         let esig = adaptor::enc_sign(&self.ka, &peer.kbs, &hash)?;
-        self.spend_esig = Some(esig);
+        self.spend_esig = Some(Esig(esig));
         Ok(SwapRelease { spend_esig: esig.to_vec() }.to_bytes())
     }
 
@@ -282,7 +314,7 @@ impl Leader {
     /// leader.
     pub fn on_spend(&self, seen: &Transaction, b_lock_tx: &Transaction) -> Result<Transaction, Error> {
         let (a, peer) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.peer.as_ref().ok_or(Error::TooEarly)?);
-        let esig = self.spend_esig.as_ref().ok_or(Error::TooEarly)?;
+        let esig = &self.spend_esig.as_ref().ok_or(Error::TooEarly)?.0;
         let witness = spending_witness(seen, &a.lock_tx, &a.lock_script)?;
         let sig = witness.nth(1).ok_or(Error::Refused("no signature"))?;
         let share = self.terms.chain_a.recover(&peer.kbs, esig, sig)?;
@@ -291,15 +323,15 @@ impl Leader {
 
     /// Coin A's refund, valid `lock1` after its lock confirms.
     pub fn refund_tx(&self) -> Result<Transaction, Error> {
-        let (a, (sig_f, _)) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.refund.as_ref().ok_or(Error::TooEarly)?);
-        Ok(a.signed_refund(&self.terms.chain_a.sign(&self.ka, &a.refund_hash)?, sig_f))
+        let (a, refund) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.refund.as_ref().ok_or(Error::TooEarly)?);
+        Ok(a.signed_refund(&self.terms.chain_a.sign(&self.ka, &a.refund_hash)?, &refund.sig))
     }
 
     /// Returns the refunded coin to the leader, valid one block after the refund. Publishing it
     /// gives the follower the key to coin B, so the leader gives up any claim to that.
     pub fn refund_spend_tx(&self) -> Result<Transaction, Error> {
-        let (a, (_, esig)) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.refund.as_ref().ok_or(Error::TooEarly)?);
-        let sig_f = self.terms.chain_a.decrypt(&self.kbs, esig)?;
+        let (a, refund) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.refund.as_ref().ok_or(Error::TooEarly)?);
+        let sig_f = self.terms.chain_a.decrypt(&self.kbs, &refund.spend_esig.0)?;
         let sig_l = self.terms.chain_a.sign(&self.ka, &a.refund_spend_hash)?;
         let mut tx = a.refund_spend_tx.clone();
         tx.input[0].witness = sign::refund_spend_witness(&sig_l, &sig_f, &a.refund_script);
@@ -308,10 +340,12 @@ impl Leader {
 }
 
 /// The buyer of coin A.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Follower {
     terms: Terms,
+    #[serde(with = "crate::hexser")]
     ka: [u8; 32],
+    #[serde(with = "crate::hexser")]
     kbs: [u8; 32],
     /// Where the follower is paid coin A.
     dest_a: ScriptBuf,
@@ -320,7 +354,7 @@ pub struct Follower {
     a: Option<CoinA>,
     /// The leader's coin B share, its refund signature and the encrypted refund spend signature
     /// the follower gave.
-    leader: Option<([u8; 33], Vec<u8>, [u8; CIPHERTEXT_LEN])>,
+    leader: Option<LeaderPart>,
 }
 
 impl Follower {
@@ -343,7 +377,7 @@ impl Follower {
         let esig = adaptor::enc_sign(&self.ka, &kbsl, &a.refund_spend_hash)?;
         let reply = SwapSigs { refund_sig: self.terms.chain_a.sign(&self.ka, &a.refund_hash)?, refund_spend_esig: esig.to_vec() };
         self.a = Some(a);
-        self.leader = Some((kbsl, m.refund_sig, esig));
+        self.leader = Some(LeaderPart { kbs: kbsl, refund_sig: m.refund_sig, refund_spend_esig: Esig(esig) });
         Ok(reply.to_bytes())
     }
 
@@ -355,8 +389,8 @@ impl Follower {
 
     /// The script coin B's lock must pay `amount_b` to.
     pub fn b_lock_script(&self) -> Result<ScriptBuf, Error> {
-        let (kbsl, ..) = self.leader.as_ref().ok_or(Error::TooEarly)?;
-        Ok(sign::p2wpkh_script(&sign::sum_pubkeys(kbsl, &sign::pubkey(&self.kbs)?)?))
+        let leader = self.leader.as_ref().ok_or(Error::TooEarly)?;
+        Ok(sign::p2wpkh_script(&sign::sum_pubkeys(&leader.kbs, &sign::pubkey(&self.kbs)?)?))
     }
 
     /// Takes the leader's release. Returns coin A's payout, signed, to publish.
@@ -376,17 +410,17 @@ impl Follower {
     /// Coin A's refund, which either party may publish `lock1` after the lock confirms. The
     /// follower does so when the leader has gone quiet with coin B locked.
     pub fn refund_tx(&self) -> Result<Transaction, Error> {
-        let (a, (_, sig_l, _)) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.leader.as_ref().ok_or(Error::TooEarly)?);
-        Ok(a.signed_refund(sig_l, &self.terms.chain_a.sign(&self.ka, &a.refund_hash)?))
+        let (a, leader) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.leader.as_ref().ok_or(Error::TooEarly)?);
+        Ok(a.signed_refund(&leader.refund_sig, &self.terms.chain_a.sign(&self.ka, &a.refund_hash)?))
     }
 
     /// Takes the leader's spend of the refund as seen on chain. Returns the transaction that
     /// brings coin B back to the follower.
     pub fn on_refund_spend(&self, seen: &Transaction, b_lock_tx: &Transaction) -> Result<Transaction, Error> {
-        let (a, (kbsl, _, esig)) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.leader.as_ref().ok_or(Error::TooEarly)?);
+        let (a, leader) = (self.a.as_ref().ok_or(Error::TooEarly)?, self.leader.as_ref().ok_or(Error::TooEarly)?);
         let witness = spending_witness(seen, &a.refund_tx, &a.refund_script)?;
         let sig = witness.nth(2).ok_or(Error::Refused("no signature"))?;
-        let share = self.terms.chain_a.recover(kbsl, esig, sig)?;
+        let share = self.terms.chain_a.recover(&leader.kbs, &leader.refund_spend_esig.0, sig)?;
         take_b(&self.terms, b_lock_tx, &self.kbs, &share, &self.refund_b)
     }
 

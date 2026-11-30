@@ -11,6 +11,7 @@ use lazswap_taker::messages::{SwapAccept, SwapInit, SwapRelease, SwapSigs};
 use lazswap_taker::protocol::{Error, FeeTerms, Follower, Leader, Terms};
 use lazswap_taker::sign::{self, Chain};
 use lazswap_taker::swap_tx;
+use lazswap_taker::wallet::{self, Utxo};
 use serde_json::{json, Value};
 
 const AUTH: &str = "Basic bGF6c3dhcDpyZWd0ZXN0";
@@ -45,14 +46,26 @@ impl Node {
         self.rpc("generatetoaddress", json!([blocks, to]));
     }
 
-    /// A signed, unpublished transaction from the node's wallet paying `sats` to `spk`.
+    /// A signed, unpublished transaction paying `sats` to `spk`, made as the page makes it:
+    /// someone's wallet (the node's) pays a deposit address, and the address's key pays on.
     fn fund(&self, spk: &Script, sats: u64) -> Transaction {
-        let address = Address::from_script(spk, Network::Regtest).unwrap().to_string();
-        let raw = self.rpc("createrawtransaction", json!([[], [{address: sats as f64 / 1e8}]]));
-        let funded = self.rpc("fundrawtransaction", json!([raw]));
-        let signed = self.rpc("signrawtransactionwithwallet", json!([funded["hex"]]));
-        assert_eq!(signed["complete"], true);
-        deserialize(&hex::decode(signed["hex"].as_str().unwrap()).unwrap()).unwrap()
+        let deposit_key = key("deposit");
+        let deposit_spk = sign::p2wpkh_script(&sign::pubkey(&deposit_key).unwrap());
+        let address = Address::from_script(&deposit_spk, Network::Regtest).unwrap().to_string();
+        // In two payments, one short of the fee and a top-up, so that two coins are spent.
+        let mut utxos = Vec::new();
+        for part in [sats, wallet::deposit_for(sats, FEE_RATE) - sats + 5000] {
+            let txid = self.rpc("sendtoaddress", json!([address, part as f64 / 1e8]));
+            let raw = self.rpc("getrawtransaction", json!([txid]));
+            let tx: Transaction = deserialize(&hex::decode(raw.as_str().unwrap()).unwrap()).unwrap();
+            utxos.push(Utxo { txid: tx.compute_txid(), vout: lock_vout(&tx, &deposit_spk), value: part });
+        }
+        self.mine(1);
+        assert!(matches!(wallet::pay(self.chain, &deposit_key, &utxos[..1], spk.to_owned(), sats, FEE_RATE, script("change")), Err(wallet::Error::Short(_))));
+        let tx = wallet::pay(self.chain, &deposit_key, &utxos, spk.to_owned(), sats, FEE_RATE, script("change")).unwrap();
+        assert_eq!(tx.output.len(), 2, "change above dust is returned");
+        assert!(self.refuses(&tx).is_none(), "{:?}", self.refuses(&tx));
+        tx
     }
 
     fn send(&self, tx: &Transaction) {
@@ -125,6 +138,11 @@ fn swap(a: &Node, b: &Node, outcome: Outcome) {
     let accept = leader.accept(a.fund(&lock_spk, terms.amount_a)).unwrap();
     let sigs = follower.on_accept(&accept).unwrap();
     let lock_tx = leader.on_sigs(&sigs).unwrap();
+    // Each party's state is saved and loaded back, as a page does across a reload.
+    let leader_saved = serde_json::to_string(&leader).unwrap();
+    let mut leader: Leader = serde_json::from_str(&leader_saved).unwrap();
+    let follower: Follower = serde_json::from_str(&serde_json::to_string(&follower).unwrap()).unwrap();
+    assert!(leader_saved.contains("\"chain_a\":\""), "{leader_saved}");
     a.send(&lock_tx);
     a.mine(1);
 
