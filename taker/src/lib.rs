@@ -1,5 +1,6 @@
 //! The taker's side of a LazSwap atomic swap.
 //!
+//! - [`api`]: all of it behind one JSON function, which is what the web page calls.
 //! - [`protocol`]: a swap as two parties run it, message by message.
 //! - [`messages`]: the messages the two parties exchange, in BasicSwap's wire format.
 //! - [`sighash`]: the message an XBT signature signs.
@@ -9,6 +10,7 @@
 //! - [`adaptor`]: the encrypted signatures the two parties trade, as BasicSwap makes them.
 
 pub mod adaptor;
+pub mod api;
 mod hexser;
 pub mod messages;
 pub mod protocol;

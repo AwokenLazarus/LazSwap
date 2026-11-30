@@ -6,6 +6,9 @@ license = "MIT"
 description = "The taker's side of a LazSwap atomic swap, for the browser and for wallets"
 rust-version = "1.75"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 bitcoin = { version = "0.32", default-features = false, features = ["std", "serde"] }
 serde = { version = "1", features = ["derive"] }

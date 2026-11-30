@@ -1,0 +1,196 @@
+//! Everything the page needs, as one function from a JSON request to a JSON reply.
+//!
+//! The page keeps each swap as an opaque `state` string, hands it in with every step and stores
+//! the one that comes back. All bytes are hex. A reply is `{"ok": {...}}` or `{"error": "..."}`.
+//! The steps are those of [`crate::protocol`]; the caller does the networking and reads the
+//! chains.
+
+use std::str::FromStr;
+
+use bitcoin::consensus::{deserialize, serialize};
+use bitcoin::{Address, Network, ScriptBuf, Transaction};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+
+use crate::protocol::{Follower, Leader, Terms};
+use crate::sign::{self, Chain};
+use crate::wallet::{self, Utxo};
+
+type Reply = Result<Value, String>;
+
+fn err(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+
+fn field<T: DeserializeOwned>(req: &Value, name: &str) -> Result<T, String> {
+    serde_json::from_value(req.get(name).cloned().unwrap_or(Value::Null)).map_err(|e| format!("{name}: {e}"))
+}
+
+fn bytes(req: &Value, name: &str) -> Result<Vec<u8>, String> {
+    hex::decode(field::<String>(req, name)?).map_err(|e| format!("{name}: {e}"))
+}
+
+fn fixed<const N: usize>(req: &Value, name: &str) -> Result<[u8; N], String> {
+    bytes(req, name)?.try_into().map_err(|_| format!("{name}: must be {N} bytes"))
+}
+
+fn tx(req: &Value, name: &str) -> Result<Transaction, String> {
+    deserialize(&bytes(req, name)?).map_err(|e| format!("{name}: {e}"))
+}
+
+fn state<T: DeserializeOwned>(req: &Value) -> Result<T, String> {
+    serde_json::from_str(&field::<String>(req, "state")?).map_err(|e| format!("state: {e}"))
+}
+
+fn save(state: &impl serde::Serialize) -> Result<String, String> {
+    serde_json::to_string(state).map_err(err)
+}
+
+fn tx_out(tx: &Transaction) -> Value {
+    json!({"hex": hex::encode(serialize(tx)), "txid": tx.compute_txid().to_string()})
+}
+
+fn network(req: &Value) -> Result<Network, String> {
+    match field::<Option<String>>(req, "network")?.as_deref() {
+        None | Some("main") => Ok(Network::Bitcoin),
+        Some("regtest") => Ok(Network::Regtest),
+        Some(other) => Err(format!("network: {other}")),
+    }
+}
+
+fn address_of(script: &ScriptBuf, network: Network) -> Result<String, String> {
+    Address::from_script(script, network).map(|a| a.to_string()).map_err(err)
+}
+
+/// One request. See the module's tests for each operation's fields.
+pub fn call(request: &str) -> String {
+    let reply = serde_json::from_str::<Value>(request).map_err(err).and_then(|req| dispatch(&req));
+    match reply {
+        Ok(v) => json!({"ok": v}),
+        Err(e) => json!({"error": e}),
+    }
+    .to_string()
+}
+
+fn dispatch(req: &Value) -> Reply {
+    let op: String = field(req, "op")?;
+    match op.as_str() {
+        // A key's public half and the address coins are sent to. Both chains share the format.
+        "key" => {
+            let pubkey = sign::pubkey(&fixed(req, "key")?).map_err(err)?;
+            let script = sign::p2wpkh_script(&pubkey);
+            Ok(json!({"pubkey": hex::encode(pubkey), "script": hex::encode(script.as_bytes()), "address": address_of(&script, network(req)?)?}))
+        }
+        // An address the user typed, as the script it pays. Segwit addresses only.
+        "address" => {
+            let text: String = field(req, "address")?;
+            let address = Address::from_str(&text).map_err(err)?.require_network(network(req)?).map_err(err)?;
+            let script = address.script_pubkey();
+            if !script.is_witness_program() {
+                return Err("not a segwit address (bc1...)".into());
+            }
+            Ok(json!({"script": hex::encode(script.as_bytes()), "p2wpkh": script.is_p2wpkh()}))
+        }
+        "script_address" => Ok(json!({"address": address_of(&ScriptBuf::from(bytes(req, "script")?), network(req)?)?})),
+        "deposit_for" => Ok(json!({"sats": wallet::deposit_for(field(req, "amount")?, field(req, "fee_rate")?)})),
+        // Pays `amount` to `dest` from the coins at a key's address; the rest goes to `change`.
+        "pay" => {
+            let utxos: Vec<Utxo> = field(req, "utxos")?;
+            let paid = wallet::pay(field::<Chain>(req, "chain")?, &fixed(req, "key")?, &utxos, ScriptBuf::from(bytes(req, "dest")?), field(req, "amount")?, field(req, "fee_rate")?, ScriptBuf::from(bytes(req, "change")?));
+            Ok(tx_out(&paid.map_err(err)?))
+        }
+
+        "follower_new" => {
+            let terms: Terms = field(req, "terms")?;
+            let (f, msg) = Follower::new(terms, fixed(req, "ka")?, fixed(req, "kbs")?, ScriptBuf::from(bytes(req, "dest_a")?), ScriptBuf::from(bytes(req, "refund_b")?)).map_err(err)?;
+            Ok(json!({"state": save(&f)?, "msg": hex::encode(msg)}))
+        }
+        "follower_on_accept" => {
+            let mut f: Follower = state(req)?;
+            let msg = f.on_accept(&bytes(req, "msg")?).map_err(err)?;
+            let lock = f.a_lock_tx().map_err(err)?;
+            Ok(json!({"state": save(&f)?, "msg": hex::encode(msg), "a_lock_txid": lock.compute_txid().to_string(),
+                "b_lock_script": hex::encode(f.b_lock_script().map_err(err)?.as_bytes())}))
+        }
+        "follower_on_release" => {
+            let f: Follower = state(req)?;
+            Ok(json!({"spend_tx": tx_out(&f.on_release(&bytes(req, "msg")?).map_err(err)?)}))
+        }
+        // The follower's ways out: the refund either party may publish, and the swipe.
+        "follower_refund" => {
+            let f: Follower = state(req)?;
+            Ok(json!({"refund_tx": tx_out(&f.refund_tx().map_err(err)?), "swipe_tx": f.swipe_tx().ok().as_ref().map(tx_out)}))
+        }
+        "follower_on_refund_spend" => {
+            let f: Follower = state(req)?;
+            Ok(json!({"tx": tx_out(&f.on_refund_spend(&tx(req, "seen")?, &tx(req, "b_lock_tx")?).map_err(err)?)}))
+        }
+
+        "leader_new" => {
+            let terms: Terms = field(req, "terms")?;
+            let l = Leader::new(terms, fixed(req, "ka")?, fixed(req, "kbs")?, ScriptBuf::from(bytes(req, "dest_b")?), fixed(req, "refund_to")?);
+            Ok(json!({"state": save(&l)?}))
+        }
+        "leader_on_init" => {
+            let mut l: Leader = state(req)?;
+            let script = l.on_init(&bytes(req, "msg")?).map_err(err)?;
+            Ok(json!({"state": save(&l)?, "lock_script": hex::encode(script.as_bytes())}))
+        }
+        "leader_accept" => {
+            let mut l: Leader = state(req)?;
+            let msg = l.accept(tx(req, "lock_tx")?).map_err(err)?;
+            Ok(json!({"state": save(&l)?, "msg": hex::encode(msg)}))
+        }
+        "leader_on_sigs" => {
+            let mut l: Leader = state(req)?;
+            let lock = l.on_sigs(&bytes(req, "msg")?).map_err(err)?;
+            Ok(json!({"state": save(&l)?, "lock_tx": tx_out(&lock)}))
+        }
+        "leader_release" => {
+            let mut l: Leader = state(req)?;
+            let msg = l.release(&tx(req, "b_lock_tx")?).map_err(err)?;
+            Ok(json!({"state": save(&l)?, "msg": hex::encode(msg)}))
+        }
+        "leader_on_spend" => {
+            let l: Leader = state(req)?;
+            Ok(json!({"tx": tx_out(&l.on_spend(&tx(req, "seen")?, &tx(req, "b_lock_tx")?).map_err(err)?)}))
+        }
+        "leader_refund" => {
+            let l: Leader = state(req)?;
+            Ok(json!({"refund_tx": tx_out(&l.refund_tx().map_err(err)?), "refund_spend_tx": tx_out(&l.refund_spend_tx().map_err(err)?)}))
+        }
+        other => Err(format!("unknown op: {other}")),
+    }
+}
+
+/// The same function for a WebAssembly host, which passes the request as bytes in the module's
+/// memory: `lazswap_alloc` a buffer, write the request, `lazswap_call` it, read the reply from
+/// the returned pointer and length (packed as `ptr << 32 | len`), then `lazswap_free` both.
+#[cfg(target_arch = "wasm32")]
+mod wasm {
+    #[no_mangle]
+    pub extern "C" fn lazswap_alloc(len: usize) -> *mut u8 {
+        let mut buf = Vec::<u8>::with_capacity(len.max(1));
+        let ptr = buf.as_mut_ptr();
+        std::mem::forget(buf);
+        ptr
+    }
+
+    /// # Safety
+    /// `ptr` and `len` are a buffer from `lazswap_alloc` or a reply from `lazswap_call`.
+    #[no_mangle]
+    pub unsafe extern "C" fn lazswap_free(ptr: *mut u8, len: usize) {
+        drop(Vec::from_raw_parts(ptr, 0, len.max(1)));
+    }
+
+    /// # Safety
+    /// `ptr` and `len` are a buffer from `lazswap_alloc` holding `len` written bytes.
+    #[no_mangle]
+    pub unsafe extern "C" fn lazswap_call(ptr: *const u8, len: usize) -> u64 {
+        let request = String::from_utf8_lossy(std::slice::from_raw_parts(ptr, len));
+        let reply = super::call(&request).into_bytes().into_boxed_slice();
+        let len = reply.len();
+        let packed = ((Box::into_raw(reply) as *mut u8 as u64) << 32) | len as u64;
+        packed
+    }
+}
