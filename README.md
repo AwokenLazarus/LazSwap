@@ -1,55 +1,73 @@
 # LazSwap
 
-Layer 1 atomic swaps for Bitcoin (XBT): XBT/BTC and XBT/XMR, with no custodian.
+Swap XBT and BTC directly with another person, on chain, from a web page:
+[swap.lazarus-xbt.xyz](https://swap.lazarus-xbt.xyz/). No account, no fee between users, and
+nobody in the middle holds a key or a coin.
 
-Each side locks coins in a transaction on its own chain. Both then redeem, or both are
-refunded after a timeout. Nobody holds anyone else's coins at any point, and no Lightning
-channel is involved, so a swap is as large as the two parties want it to be.
+**Status: beta, small amounts only.** The swap has passed on two regtest chains and is being
+tested on mainnet. XMR is planned, not built.
 
-**Status: regtest only. Do not use with real coins yet.**
+## How a swap goes
 
-## How it is built
+1. **A seller posts a listing** and sends the coins to a deposit address whose key exists only
+   in the seller's browser.
+2. **A buyer takes it** and pays, from any wallet, into a lock that the two of them can open
+   together, or the buyer alone after two days.
+3. **The seller comes back once**, for about a minute. The page checks the buyer's payment on
+   chain, locks the seller's coins the same way, signs, and the seller can leave.
+4. **The buyer's page collects** the seller's coins. Collecting reveals the secret that releases
+   the buyer's payment to the seller, and the site delivers it.
+5. **If either side stops**, each gets their own coins back after a waiting time. Refunds are
+   signed in advance.
 
-LazSwap is [BasicSwap](https://github.com/basicswap/basicswap) with XBT added as a coin.
-The swap engine, protocols and wallet handling are BasicSwap's; they are not copied here.
+The site keeps the listings board, passes messages between the two parties, and runs a
+watchtower that publishes transactions the parties signed. Every one of those pays an address
+fixed by the party that signed it, so the site can withhold but cannot redirect.
+
+## What is here
 
 | Part | Where |
-|------|-------|
-| BasicSwap with the XBT coin module | fork: [AwokenLazarus/basicswap](https://github.com/AwokenLazarus/basicswap), branch `xbt` |
-| The commit this repo is tested against | [`basicswap.pin`](basicswap.pin) |
-| Scripts to run the regtest swaps and audit them | [`scripts/`](scripts) |
-| The taker's side as a Rust library, for the web page (started) | [`taker/`](taker) |
-| Design notes: replay protection, the service fee, what is tested | [`docs/design.md`](docs/design.md) |
-| Plan for the web page a swap is made from | [`docs/web-taker.md`](docs/web-taker.md) |
+|---|---|
+| The swap: scripts, transactions, both parties, adaptor signatures, XBT's signature hash | [`taker/`](taker) (Rust, also built to WebAssembly) |
+| What the page does for a user, step by step; reading chains through several explorers | [`web/`](web) |
+| The page | [`site/`](site) |
+| The server: board, mailbox, watchtower (a Cloudflare Worker) | [`server/`](server) |
+| Regtest chains, builds, the mainnet test driver | [`scripts/`](scripts) |
+| Design notes | [`docs/`](docs) |
 
-XBT is Bitcoin on BLAKE2b proof of work (Bitcoin Knots 29.4.1 and later, from block 961,640).
-BTC here means the coin of the SHA-256 fork. The two share their history up to that block,
-which is the one thing a swap between them has to be careful about: see the design notes.
+## Safety properties, and their limits
 
-## What works on regtest
+- **On XBT every swap signature uses the unified signature hash** (`SIGHASH_UNIFIED`), which
+  the SHA-256 fork rejects, so a swap transaction cannot be replayed there. A user who pays
+  from coins that exist on both chains can still have *that payment* repeated on the other
+  chain: split such coins first. The page warns when it sees this.
+- **A chain fact counts only when two independent block explorers agree on it.**
+- **Each party checks the other's messages before it signs**: amounts, scripts, signatures,
+  time locks, the terms themselves. Attacks found in review are kept as tests
+  (`taker/tests/protocol2_attacks.rs`).
+- **The page loads no third-party code**, and its Content-Security-Policy allows connections
+  only to the site and the named explorers. The page's code is still the trust point: whoever
+  can change what the site serves can take keys held in a browser. `scripts/build-site.sh`
+  prints the hash of every file a browser loads.
+- **Liveness matters inside the time windows.** After a buyer collects, the seller's payout
+  must confirm before the buyer's refund time (at least 18 hours later). The watchtower does
+  this; the seller's safety file lets anyone do it.
+- **Fees on signed transactions are fixed** when a swap starts, at twice the going rate.
 
-- XBT to XMR and XMR to XBT
-- XBT to BTC and BTC to XBT
-- Refunds for both pairs, for whichever side walks away
-- Every signature a swap puts on the XBT chain is replay protected (`SIGHASH_UNIFIED`)
-- A service fee (1% in the tests) paid on-chain by a completed swap, and by none that is refunded
+## Running the tests
 
-## Run the tests
-
-You need a Linux machine with Python 3.12 and about 8 GB of memory.
-
-```bash
-git clone https://github.com/AwokenLazarus/LazSwap && cd LazSwap
-scripts/setup.sh          # clones the pinned fork, installs it, downloads and verifies the nodes
-scripts/regtest.sh        # runs the XBT swap and refund tests
-scripts/sigaudit.sh       # counts signature types on the XBT regtest chain the tests left
+```sh
+cd taker && cargo test                      # unit tests, vectors, attacks
+scripts/regtest-nodes.sh start              # two regtest chains (needs the node binaries)
+LAZSWAP_BTC_RPC=http://127.0.0.1:19443 LAZSWAP_XBT_RPC=http://127.0.0.1:19543 \
+  cargo test -- --test-threads=1            # adds whole swaps on the chains
+scripts/build-wasm.sh                       # needs clang and the wasm32 target
+node --test server/test/api.test.mjs        # server and watchtower
+LAZSWAP_BTC_RPC=… LAZSWAP_XBT_RPC=… node web/test/flow-regtest.mjs   # both users, end to end
 ```
 
-## Your own node
+`taker/` also holds an earlier swap in BasicSwap's shape (`protocol.rs`, `swap_tx.rs`), kept
+with its test vectors; the site does not use it. XBT support for BasicSwap itself is in
+[AwokenLazarus/basicswap](https://github.com/AwokenLazarus/basicswap), branch `xbt`.
 
-A swap talks to nodes you run: your Bitcoin Knots node for XBT, and your own BTC or Monero
-node for the other side. There is no hosted node and there will not be one.
-
-## Licence
-
-MIT. BasicSwap is MIT, copyright its authors.
+MIT licence.
