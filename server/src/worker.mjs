@@ -54,7 +54,11 @@ export default {
 
   async scheduled(_event, env, ctx) {
     ctx.waitUntil((async () => {
-      const report = await watch(await environment(env));
+      const e = await environment(env);
+      let report;
+      try { report = await watch(e); } catch (err) { report = { errors: [`watch: ${String(err?.message || err).slice(0, 200)}`] }; }
+      // Kept for /api/health, so that a stopped or failing watchtower is seen from outside.
+      await e.store.put("meta", "watch", "last", { updated: e.now(), report });
       if (report.errors.length || report.locked || report.refunds) console.log("watch", JSON.stringify(report));
     })());
   },

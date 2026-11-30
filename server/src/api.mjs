@@ -199,6 +199,11 @@ async function reject(env, id, body) {
 
 export async function handle(env, method, path, body, ip = "local", query = {}) {
   const parts = path.replace(/^\/api\//, "").split("/").filter(Boolean);
+  if (parts.length === 1 && parts[0] === "health" && method === "GET") {
+    const last = await env.store.get("meta", "watch");
+    const now = env.now();
+    return { now, watch_age: last ? now - last.updated : null, watch: last?.report || null };
+  }
   if (parts[0] !== "listings") throw new HttpError(404, "not found");
   if (parts.length === 1 && method === "GET") {
     await limit(env, `read/${ip}`, 600, 3600);
