@@ -187,3 +187,26 @@ test("bad requests are turned away", async () => {
   await handle(env, "POST", "/api/listings", good, "9.9.9.9");
   await assert.rejects(handle(env, "POST", "/api/listings", good, "9.9.9.9"), (e) => e.status === 429);
 });
+
+test("a listing is held for the taker who reserved it", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  const other = { ...request, auth_hash: await sha("o".repeat(40)) };
+  const held = await handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: request.auth_hash });
+  assert.ok(held.reserved_until > env.clock);
+  assert.equal((await handle(env, "GET", "/api/listings")).listings[0].status, "reserved");
+  await assert.rejects(handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: other.auth_hash }), /reserved/);
+  await assert.rejects(handle(env, "POST", `/api/listings/${id}/take`, other), /reserved/, "another taker cannot jump the hold");
+  // The hold runs out: the listing shows as open again and someone else may reserve it.
+  env.clock = held.reserved_until + 1;
+  await watch(env);
+  assert.equal((await handle(env, "GET", "/api/listings")).listings[0].status, "open");
+  await handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: other.auth_hash });
+  await assert.rejects(handle(env, "POST", `/api/listings/${id}/take`, request), /reserved/);
+  env.clock += 46 * 60;
+  // A lapsed hold does not stop a taker who has paid.
+  await handle(env, "POST", `/api/listings/${id}/take`, request);
+  assert.equal((await env.store.get("listing", id)).status, "taken");
+});

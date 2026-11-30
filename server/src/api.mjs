@@ -8,6 +8,8 @@
 
 const MAX_BODY = 64 * 1024;
 const LISTING_TTL = 30 * 24 * 3600;
+// How long a taker has, after reserving a listing, to pay and hand in its take.
+export const RESERVE_SECS = 45 * 60;
 const HEX = /^[0-9a-f]*$/;
 const PAIRS = [["btc", "xbt"], ["xbt", "btc"]];
 
@@ -108,13 +110,31 @@ async function cancel(env, id, body) {
   return {};
 }
 
+// A taker says it is about to pay. The listing is held for it for a while, so that two takers
+// do not both pay for one listing (the second would wait two days for a refund).
+async function reserve(env, id, body, ip) {
+  await limit(env, `reserve/${ip}`, 6, 3600);
+  const l = await getListing(env, id);
+  const now = env.now();
+  if (l.status === "reserved" && l.reserved_until <= now) l.status = "open";
+  if (l.status !== "open") throw new HttpError(409, `the listing is ${l.status}`);
+  l.reserved_by = hex(body.auth_hash, 32, "auth_hash");
+  l.reserved_until = now + RESERVE_SECS;
+  await save(env, l, "reserved");
+  return { reserved_until: l.reserved_until };
+}
+
 // A taker has paid its lock and hands in its message for the seller. The server checks only
 // what keeps the board honest: that the payment exists on chain. The seller's page checks
 // everything before it signs.
 async function take(env, id, body, ip) {
   await limit(env, `take/${ip}`, 20, 3600);
   const l = await getListing(env, id);
-  if (l.status !== "open") throw new HttpError(409, `the listing is ${l.status}`);
+  const taker = hex(body.auth_hash, 32, "auth_hash");
+  // The one who reserved may take, also a little after the hold ran out if nobody else came.
+  const mine = l.status === "reserved" && l.reserved_by === taker;
+  const lapsed = l.status === "reserved" && l.reserved_until <= env.now();
+  if (!(l.status === "open" || mine || lapsed)) throw new HttpError(409, `the listing is ${l.status}`);
   const t = body.take;
   if (!t || typeof t !== "object") throw bad("take");
   hex(t.kt, 33, "take.kt"); hex(t.y, 33, "take.y"); hex(t.claim_a_esig, 196, "take.claim_a_esig"); hexUpTo(t.recv_b, 34, "take.recv_b");
@@ -123,7 +143,7 @@ async function take(env, id, body, ip) {
   const refund = hexUpTo(body.refund_a_tx, 1000, "refund_a_tx");
   const seen = await env.chains[l.terms.chain_a].tx(lockTxid);
   if (!seen) throw new HttpError(409, "the payment is not on chain yet");
-  l.swap = { taken: env.now(), taker_auth: hex(body.auth_hash, 32, "auth_hash"), take: t, lock_a_txid: lockTxid, lock_a_script: hexUpTo(body.lock_a_script, 34, "lock_a_script"),
+  l.swap = { taken: env.now(), taker_auth: taker, take: t, lock_a_txid: lockTxid, lock_a_script: hexUpTo(body.lock_a_script, 34, "lock_a_script"),
     refund_a_tx: refund, refund_a_time: t.refund_a_time, locked: null, finisher: null, refund_b_tx: null, log: [] };
   await save(env, l, "taken");
   await notifySeller(env, l);
@@ -183,7 +203,8 @@ export async function handle(env, method, path, body, ip = "local", query = {}) 
   if (parts.length === 1 && method === "GET") {
     await limit(env, `read/${ip}`, 600, 3600);
     const now = env.now();
-    return { listings: (await env.store.list("listing", ["open"])).filter((l) => l.expires > now).map(publicListing) };
+    const shown = (await env.store.list("listing", ["open", "reserved"])).filter((l) => l.expires > now);
+    return { listings: shown.map((l) => ({ ...publicListing(l), status: l.status === "reserved" && l.reserved_until > now ? "reserved" : "open" })) };
   }
   if (parts.length === 1 && method === "POST") return createListing(env, body, ip);
   const id = parts[1];
@@ -191,6 +212,7 @@ export async function handle(env, method, path, body, ip = "local", query = {}) 
   if (parts.length === 3 && method === "GET" && parts[2] === "swap") return swapView(env, id, query.token);
   if (parts.length === 3 && method === "POST") {
     if (parts[2] === "cancel") return cancel(env, id, body);
+    if (parts[2] === "reserve") return reserve(env, id, body, ip);
     if (parts[2] === "take") return take(env, id, body, ip);
     if (parts[2] === "locked") return locked(env, id, body);
     if (parts[2] === "reject") return reject(env, id, body);

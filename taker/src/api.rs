@@ -143,6 +143,11 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let taker: protocol2::Taker = state(req)?;
                 Ok(json!({"refund_a_tx": tx_out(&taker.refund(&tx(req, "lock_a_tx")?).map_err(err)?)}))
             }
+            // When the taker's refund becomes valid.
+            "taker_take_time" => {
+                let taker: protocol2::Taker = state(req)?;
+                Ok(json!({"refund_a_time": taker.refund_time()}))
+            }
             "taker_claim" => {
                 let taker: protocol2::Taker = state(req)?;
                 let locked: protocol2::Locked = field(req, "locked")?;
@@ -158,7 +163,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
     })())
 }
 
-const KNOWN2: [&str; 9] = ["terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_refund", "taker_claim", "finish"];
+const KNOWN2: [&str; 10] = ["terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_claim", "finish"];
 
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {
@@ -199,6 +204,8 @@ fn dispatch(req: &Value) -> Reply {
             let (vout, out) = tx.output.iter().enumerate().find(|(_, o)| o.script_pubkey == spk).ok_or("no output pays that script")?;
             Ok(json!({"vout": vout, "value": out.value.to_sat(), "txid": tx.compute_txid().to_string()}))
         }
+        // A transaction as it travels inside a message (JSON): its id and its bytes.
+        "tx_of" => Ok(tx_out(&field::<Transaction>(req, "tx")?)),
         "txid" => Ok(json!({"txid": tx(req, "tx")?.compute_txid().to_string()})),
         // Whether a transaction spends a given output.
         "spends" => {

@@ -85,6 +85,11 @@ export async function watch(env) {
     if (over) { r.updated = now; await env.store.put("refund", r.id, "done", r); report.refunds++; }
   }
 
+  // Reservations that ran out: the listing opens again.
+  for (const l of await env.store.list("listing", ["reserved"])) {
+    if (l.reserved_until <= now) { l.status = "open"; l.updated = now; await env.store.put("listing", l.id, "open", l); }
+  }
+
   // Open listings: funded or not, and expiry.
   for (const l of await env.store.list("listing", ["open"])) {
     if (l.expires <= now) { l.updated = now; await env.store.put("listing", l.id, "expired", l); continue; }

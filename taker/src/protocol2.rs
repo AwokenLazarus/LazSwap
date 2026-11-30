@@ -237,6 +237,11 @@ impl Taker {
         Ok(Taker { terms, kt, y, listing, recv_b, refund_a, refund_a_time })
     }
 
+    /// When the taker's refund becomes valid.
+    pub fn refund_time(&self) -> u32 {
+        self.refund_a_time
+    }
+
     /// The script to pay `amount_a` to, as a P2WSH output, from any wallet.
     pub fn lock_a_script(&self) -> Result<ScriptBuf, Error> {
         Ok(swap2::lock_script(&sign::pubkey(&self.kt)?, &self.listing.ks, &sign::pubkey(&self.kt)?, self.refund_a_time))
