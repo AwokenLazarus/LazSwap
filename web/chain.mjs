@@ -9,7 +9,8 @@ export const EXPLORERS = {
 
 export class Chain {
   // `bases` are explorer origins; `fetchFn` is fetch (injected for tests).
-  constructor(bases, { quorum = Math.min(2, bases.length), fetchFn = fetch, timeoutMs = 15000 } = {}) {
+  constructor(bases, { quorum = Math.min(2, bases.length), fetchFn = (...args) => fetch(...args), timeoutMs = 15000 } = {}) {
+    // (A browser's fetch must not be called as a method of another object, hence the wrapper.)
     Object.assign(this, { bases, quorum, fetchFn, timeoutMs });
   }
 
