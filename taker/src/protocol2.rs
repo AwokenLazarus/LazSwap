@@ -1,0 +1,328 @@
+//! The website's swap as its parties run it: a taker, a seller who visits once, and a finisher
+//! that needs no secrets. The transactions are those of [`crate::swap2`].
+//!
+//! Times are Unix seconds. A lock's refund time is compared by its chain against the median
+//! time of recent blocks, which runs about an hour behind the clock, so a refund is never
+//! early. The callers read the chains: a lock passed in here must already be confirmed.
+
+use bitcoin::{ScriptBuf, Transaction};
+use serde::{Deserialize, Serialize};
+
+use crate::adaptor::{self, CIPHERTEXT_LEN};
+use crate::protocol::FeeTerms;
+use crate::sign::{self, Chain};
+use crate::swap2;
+use crate::swap_tx::ServiceFee;
+use crate::wallet::{self, Utxo};
+
+/// How long the taker's coin stays locked if the seller never answers.
+pub const TAKER_LOCK_SECS: u32 = 24 * 3600;
+/// The seller does not join a swap whose taker lock has less than this left.
+pub const SELLER_MIN_LEFT_SECS: u32 = 12 * 3600;
+/// How long the taker has to collect once the seller has locked.
+pub const SELLER_LOCK_SECS: u32 = 6 * 3600;
+/// The taker does not collect with less than this left: its claim shows the secret, and a
+/// claim that loses the race against the seller's refund would give the secret away for
+/// nothing.
+pub const CLAIM_MARGIN_SECS: u32 = 3600;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Terms {
+    /// The taker's coin and the seller's.
+    pub chain_a: Chain,
+    pub chain_b: Chain,
+    pub amount_a: u64,
+    pub amount_b: u64,
+    pub fee_rate_a: u64,
+    pub fee_rate_b: u64,
+    /// Taken from the taker's coin as it is paid to the seller.
+    pub service_fee: Option<FeeTerms>,
+}
+
+impl Terms {
+    fn service_fee(&self) -> Result<Option<ServiceFee>, Error> {
+        self.service_fee.as_ref().map(|f| ServiceFee::of(self.amount_a, f.ppm, f.min_sats, f.script.clone())).transpose().map_err(Error::Tx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// What the other party sent does not check out.
+    Refused(&'static str),
+    /// Too little time is left to act safely.
+    TooLate(&'static str),
+    Sign(sign::Error),
+    Tx(swap2::Error),
+    Wallet(wallet::Error),
+}
+
+impl From<sign::Error> for Error {
+    fn from(e: sign::Error) -> Self {
+        Error::Sign(e)
+    }
+}
+impl From<adaptor::Error> for Error {
+    fn from(e: adaptor::Error) -> Self {
+        Error::Sign(sign::Error::Adaptor(e))
+    }
+}
+impl From<swap2::Error> for Error {
+    fn from(e: swap2::Error) -> Self {
+        Error::Tx(e)
+    }
+}
+impl From<wallet::Error> for Error {
+    fn from(e: wallet::Error) -> Self {
+        Error::Wallet(e)
+    }
+}
+
+/// An encrypted signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Esig(#[serde(with = "crate::hexser")] pub [u8; CIPHERTEXT_LEN]);
+
+/// What a seller publishes with a listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    #[serde(with = "crate::hexser")]
+    pub ks: [u8; 33],
+    /// Where the seller is paid the taker's coin.
+    pub recv_a: ScriptBuf,
+}
+
+/// Taker to seller, once the taker's lock is on chain.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Take {
+    #[serde(with = "crate::hexser")]
+    pub kt: [u8; 33],
+    /// The point the encrypted signatures are locked to. Its secret is the taker's.
+    #[serde(with = "crate::hexser")]
+    pub y: [u8; 33],
+    /// Where the taker is paid the seller's coin.
+    pub recv_b: ScriptBuf,
+    pub refund_a_time: u32,
+    pub lock_a_tx: Transaction,
+    /// The taker's signature on the payout of lock A to the seller.
+    pub claim_a_esig: Esig,
+}
+
+/// Seller to taker, once the seller's lock is published.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Locked {
+    pub refund_b_time: u32,
+    pub lock_b_tx: Transaction,
+    /// The seller's signature on the payout of lock B to the taker.
+    pub claim_b_esig: Esig,
+}
+
+/// All it takes to pay the seller once the taker has collected. Holds no secret, and the one
+/// transaction it can make pays the seller.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finisher {
+    pub chain_a: Chain,
+    pub chain_b: Chain,
+    #[serde(with = "crate::hexser")]
+    pub y: [u8; 33],
+    pub lock_a_script: ScriptBuf,
+    pub claim_a_tx: Transaction,
+    pub claim_a_esig: Esig,
+    #[serde(with = "crate::hexser")]
+    pub claim_a_sig_s: Vec<u8>,
+    pub lock_b_tx: Transaction,
+    pub lock_b_script: ScriptBuf,
+    pub claim_b_esig: Esig,
+}
+
+fn pay_to(script: &ScriptBuf, what: &'static str) -> Result<(), Error> {
+    if script.is_witness_program() {
+        Ok(())
+    } else {
+        Err(Error::Refused(what))
+    }
+}
+
+/// Lock A, its payout to the seller and what a signature on that signs.
+fn coin_a(terms: &Terms, kt: &[u8; 33], listing: &Listing, refund_a_time: u32, lock_a_tx: &Transaction) -> Result<(ScriptBuf, Transaction, [u8; 32]), Error> {
+    let script = swap2::lock_script(kt, &listing.ks, kt, refund_a_time);
+    let (_, value) = swap2::locked(lock_a_tx, &script).map_err(|_| Error::Refused("no lock A in that transaction"))?;
+    if value != terms.amount_a {
+        return Err(Error::Refused("lock A does not hold the agreed amount"));
+    }
+    let claim = swap2::claim_tx(lock_a_tx, &script, listing.recv_a.clone(), terms.fee_rate_a, terms.service_fee()?.as_ref())?;
+    let hash = terms.chain_a.sighash_p2wsh(&claim, &script, value)?;
+    Ok((script, claim, hash))
+}
+
+/// Lock B, its payout to the taker and what a signature on that signs.
+fn coin_b(terms: &Terms, kt: &[u8; 33], ks: &[u8; 33], recv_b: &ScriptBuf, refund_b_time: u32, lock_b_tx: &Transaction) -> Result<(ScriptBuf, Transaction, [u8; 32]), Error> {
+    let script = swap2::lock_script(kt, ks, ks, refund_b_time);
+    let (_, value) = swap2::locked(lock_b_tx, &script).map_err(|_| Error::Refused("no lock B in that transaction"))?;
+    if value != terms.amount_b {
+        return Err(Error::Refused("lock B does not hold the agreed amount"));
+    }
+    let claim = swap2::claim_tx(lock_b_tx, &script, recv_b.clone(), terms.fee_rate_b, None)?;
+    let hash = terms.chain_b.sighash_p2wsh(&claim, &script, value)?;
+    Ok((script, claim, hash))
+}
+
+fn is_time(t: u32) -> bool {
+    // A lock time below this is a block height.
+    t >= 500_000_000
+}
+
+/// The party that takes a listing. Goes first, and holds the secret.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Taker {
+    terms: Terms,
+    #[serde(with = "crate::hexser")]
+    kt: [u8; 32],
+    #[serde(with = "crate::hexser")]
+    y: [u8; 32],
+    listing: Listing,
+    recv_b: ScriptBuf,
+    /// Where lock A returns if the seller never answers.
+    refund_a: ScriptBuf,
+    refund_a_time: u32,
+}
+
+impl Taker {
+    /// `now` is the time of chain A's latest block.
+    pub fn new(terms: Terms, kt: [u8; 32], y: [u8; 32], listing: Listing, recv_b: ScriptBuf, refund_a: ScriptBuf, now: u32) -> Result<Self, Error> {
+        sign::check_pubkey(&listing.ks).map_err(|_| Error::Refused("the seller's key"))?;
+        pay_to(&listing.recv_a, "the seller's address")?;
+        pay_to(&recv_b, "the receiving address")?;
+        pay_to(&refund_a, "the refund address")?;
+        sign::pubkey(&y)?;
+        Ok(Taker { terms, kt, y, listing, recv_b, refund_a, refund_a_time: now + TAKER_LOCK_SECS })
+    }
+
+    /// The script to pay `amount_a` to, as a P2WSH output, from any wallet.
+    pub fn lock_a_script(&self) -> Result<ScriptBuf, Error> {
+        Ok(swap2::lock_script(&sign::pubkey(&self.kt)?, &self.listing.ks, &sign::pubkey(&self.kt)?, self.refund_a_time))
+    }
+
+    /// Takes the payment to lock A as seen on chain. Returns the message for the seller and
+    /// the taker's refund, signed, valid from the refund time.
+    pub fn take(&self, lock_a_tx: &Transaction) -> Result<(Take, Transaction), Error> {
+        let kt = sign::pubkey(&self.kt)?;
+        let (script, _, hash) = coin_a(&self.terms, &kt, &self.listing, self.refund_a_time, lock_a_tx)?;
+        let esig = adaptor::enc_sign(&self.kt, &sign::pubkey(&self.y)?, &hash)?;
+        let mut refund = swap2::refund_tx(lock_a_tx, &script, self.refund_a_time, self.refund_a.clone(), self.terms.fee_rate_a)?;
+        let refund_hash = self.terms.chain_a.sighash_p2wsh(&refund, &script, self.terms.amount_a)?;
+        refund.input[0].witness = swap2::refund_witness(&self.terms.chain_a.sign(&self.kt, &refund_hash)?, &script);
+        let take = Take { kt, y: sign::pubkey(&self.y)?, recv_b: self.recv_b.clone(), refund_a_time: self.refund_a_time, lock_a_tx: lock_a_tx.clone(), claim_a_esig: Esig(esig) };
+        Ok((take, refund))
+    }
+
+    /// Takes the seller's lock, which the caller has seen confirmed. Returns the transaction
+    /// that pays it to the taker. `now` is the clock's time.
+    pub fn claim(&self, locked: &Locked, now: u32) -> Result<Transaction, Error> {
+        if !is_time(locked.refund_b_time) || locked.refund_b_time < now.saturating_add(CLAIM_MARGIN_SECS) {
+            return Err(Error::TooLate("too close to the seller's refund to collect safely"));
+        }
+        let kt = sign::pubkey(&self.kt)?;
+        let (script, mut claim, hash) = coin_b(&self.terms, &kt, &self.listing.ks, &self.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
+        adaptor::enc_verify(&self.listing.ks, &sign::pubkey(&self.y)?, &hash, &locked.claim_b_esig.0).map_err(|_| Error::Refused("the seller's signature"))?;
+        let sig_s = self.terms.chain_b.decrypt(&self.y, &locked.claim_b_esig.0)?;
+        let sig_t = self.terms.chain_b.sign(&self.kt, &hash)?;
+        claim.input[0].witness = swap2::claim_witness(&sig_t, &sig_s, &script);
+        Ok(claim)
+    }
+}
+
+/// What a seller's visit produces.
+#[derive(Clone, Debug)]
+pub struct SellerVisit {
+    /// To publish now.
+    pub lock_b_tx: Transaction,
+    /// For the taker.
+    pub locked: Locked,
+    /// For whoever will finish the swap: the site, and the seller's own safety file.
+    pub finisher: Finisher,
+    /// The seller's way back if the taker never collects, valid from the refund time.
+    pub refund_b_tx: Transaction,
+}
+
+/// The party that lists. Its swap key is made when it lists; its coins wait at a deposit
+/// address of its own.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Seller {
+    terms: Terms,
+    #[serde(with = "crate::hexser")]
+    ks: [u8; 32],
+    recv_a: ScriptBuf,
+    /// Where lock B returns if the taker never collects.
+    refund_b: ScriptBuf,
+}
+
+impl Seller {
+    pub fn new(terms: Terms, ks: [u8; 32], recv_a: ScriptBuf, refund_b: ScriptBuf) -> Result<Self, Error> {
+        pay_to(&recv_a, "the receiving address")?;
+        pay_to(&refund_b, "the refund address")?;
+        sign::pubkey(&ks)?;
+        Ok(Seller { terms, ks, recv_a, refund_b })
+    }
+
+    pub fn listing(&self) -> Result<Listing, Error> {
+        Ok(Listing { ks: sign::pubkey(&self.ks)?, recv_a: self.recv_a.clone() })
+    }
+
+    /// The seller's one visit. `take.lock_a_tx` must be confirmed on chain A, which the caller
+    /// has checked. Pays lock B from `utxos` at `deposit_key`'s address, with the change back
+    /// to the refund address. `now` is the clock's time.
+    pub fn lock(&self, take: &Take, deposit_key: &[u8; 32], utxos: &[Utxo], now: u32) -> Result<SellerVisit, Error> {
+        if !is_time(take.refund_a_time) || take.refund_a_time < now.saturating_add(SELLER_MIN_LEFT_SECS) {
+            return Err(Error::TooLate("the taker's lock runs out too soon"));
+        }
+        sign::check_pubkey(&take.kt).map_err(|_| Error::Refused("the taker's key"))?;
+        sign::check_pubkey(&take.y).map_err(|_| Error::Refused("the taker's point"))?;
+        pay_to(&take.recv_b, "the taker's address")?;
+        let ks = sign::pubkey(&self.ks)?;
+        let listing = self.listing()?;
+        let (lock_a_script, claim_a_tx, claim_a_hash) = coin_a(&self.terms, &take.kt, &listing, take.refund_a_time, &take.lock_a_tx)?;
+        adaptor::enc_verify(&take.kt, &take.y, &claim_a_hash, &take.claim_a_esig.0).map_err(|_| Error::Refused("the taker's signature"))?;
+
+        let refund_b_time = now + SELLER_LOCK_SECS;
+        let lock_b_script = swap2::lock_script(&take.kt, &ks, &ks, refund_b_time);
+        let lock_b_tx = wallet::pay(self.terms.chain_b, deposit_key, utxos, lock_b_script.to_p2wsh(), self.terms.amount_b, self.terms.fee_rate_b, self.refund_b.clone())?;
+        let (_, _, claim_b_hash) = coin_b(&self.terms, &take.kt, &ks, &take.recv_b, refund_b_time, &lock_b_tx)?;
+        let claim_b_esig = Esig(adaptor::enc_sign(&self.ks, &take.y, &claim_b_hash)?);
+
+        let mut refund_b_tx = swap2::refund_tx(&lock_b_tx, &lock_b_script, refund_b_time, self.refund_b.clone(), self.terms.fee_rate_b)?;
+        let refund_hash = self.terms.chain_b.sighash_p2wsh(&refund_b_tx, &lock_b_script, self.terms.amount_b)?;
+        refund_b_tx.input[0].witness = swap2::refund_witness(&self.terms.chain_b.sign(&self.ks, &refund_hash)?, &lock_b_script);
+
+        let finisher = Finisher {
+            chain_a: self.terms.chain_a,
+            chain_b: self.terms.chain_b,
+            y: take.y,
+            lock_a_script,
+            claim_a_tx,
+            claim_a_esig: take.claim_a_esig.clone(),
+            claim_a_sig_s: self.terms.chain_a.sign(&self.ks, &claim_a_hash)?,
+            lock_b_tx: lock_b_tx.clone(),
+            lock_b_script,
+            claim_b_esig: claim_b_esig.clone(),
+        };
+        Ok(SellerVisit { locked: Locked { refund_b_time, lock_b_tx: lock_b_tx.clone(), claim_b_esig }, lock_b_tx, finisher, refund_b_tx })
+    }
+}
+
+impl Finisher {
+    /// Takes the taker's claim of lock B as seen on chain or in a mempool. Returns the
+    /// transaction that pays lock A to the seller.
+    pub fn finish(&self, seen_claim_b: &Transaction) -> Result<Transaction, Error> {
+        let (outpoint, _) = swap2::locked(&self.lock_b_tx, &self.lock_b_script)?;
+        let witness = match seen_claim_b.input.as_slice() {
+            [only] if only.previous_output == outpoint => &only.witness,
+            _ => return Err(Error::Refused("not a spend of lock B")),
+        };
+        // The seller's signature is the second of the two, and only a claim carries five items.
+        let sig_s = witness.nth(2).filter(|_| witness.len() == 5).ok_or(Error::Refused("not a claim of lock B"))?;
+        let y = self.chain_b.recover(&self.y, &self.claim_b_esig.0, sig_s)?;
+        let sig_t = self.chain_a.decrypt(&y, &self.claim_a_esig.0)?;
+        let mut tx = self.claim_a_tx.clone();
+        tx.input[0].witness = swap2::claim_witness(&sig_t, &self.claim_a_sig_s, &self.lock_a_script);
+        Ok(tx)
+    }
+}
