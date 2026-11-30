@@ -44,7 +44,7 @@ pub enum Error {
     Degenerate,
 }
 
-fn point(bytes: &[u8]) -> Result<ProjectivePoint, Error> {
+pub(crate) fn point(bytes: &[u8]) -> Result<ProjectivePoint, Error> {
     if bytes.len() != 33 || (bytes[0] != 2 && bytes[0] != 3) {
         return Err(Error::InvalidPoint);
     }
@@ -54,13 +54,13 @@ fn point(bytes: &[u8]) -> Result<ProjectivePoint, Error> {
         .ok_or(Error::InvalidPoint)
 }
 
-fn ser(p: &ProjectivePoint) -> Result<[u8; 33], Error> {
+pub(crate) fn ser(p: &ProjectivePoint) -> Result<[u8; 33], Error> {
     let encoded = p.to_affine().to_encoded_point(true);
     encoded.as_bytes().try_into().map_err(|_| Error::Degenerate) // the identity encodes as 1 byte
 }
 
 /// A secret-key-like scalar: in range and not zero.
-fn seckey(bytes: &[u8]) -> Result<Scalar, Error> {
+pub(crate) fn seckey(bytes: &[u8]) -> Result<Scalar, Error> {
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| Error::InvalidScalar)?;
     match Option::<Scalar>::from(Scalar::from_repr(FieldBytes::from(bytes))) {
         Some(s) if !bool::from(s.is_zero()) => Ok(s),
@@ -68,7 +68,7 @@ fn seckey(bytes: &[u8]) -> Result<Scalar, Error> {
     }
 }
 
-fn reduce(bytes: &[u8; 32]) -> Scalar {
+pub(crate) fn reduce(bytes: &[u8; 32]) -> Scalar {
     <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*bytes))
 }
 
@@ -231,7 +231,7 @@ fn der_int(out: &mut Vec<u8>, v: &Scalar) {
     out.extend_from_slice(&bytes[start..]);
 }
 
-fn der(r: &Scalar, s: &Scalar) -> Vec<u8> {
+pub(crate) fn der(r: &Scalar, s: &Scalar) -> Vec<u8> {
     let mut body = Vec::with_capacity(70);
     der_int(&mut body, r);
     der_int(&mut body, s);
@@ -265,7 +265,7 @@ fn parse_der_int(rest: &[u8]) -> Result<(Scalar, &[u8]), Error> {
     Ok((seckey(&bytes).map_err(|_| bad)?, rest))
 }
 
-fn parse_der(sig: &[u8]) -> Result<(Scalar, Scalar), Error> {
+pub(crate) fn parse_der(sig: &[u8]) -> Result<(Scalar, Scalar), Error> {
     let bad = Error::InvalidSignature;
     if sig.len() < 8 || sig.len() > 72 || sig[0] != 0x30 || usize::from(sig[1]) != sig.len() - 2 {
         return Err(bad);

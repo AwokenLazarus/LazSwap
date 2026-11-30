@@ -188,3 +188,34 @@ pub fn lock_spend_tx(lock_tx: &Transaction, lock_script: &Script, dest: ScriptBu
     set_value(&mut tx, locked, mining_fee + service_fee.map_or(0, |f| f.value))?;
     Ok(tx)
 }
+
+/// The follower takes the refunded coin for itself, once `csv` has passed without the leader
+/// spending the refund. `csv` is the value in the refund script.
+pub fn lock_refund_swipe_tx(lock_refund_tx: &Transaction, refund_script: &Script, csv: u32, dest: &[u8; 20], fee_rate: u64) -> Result<Transaction, Error> {
+    let (mut tx, locked) = spend_of(lock_refund_tx, refund_script, Sequence(csv))?;
+    tx.output.push(TxOut { value: Amount::from_sat(locked), script_pubkey: p2wpkh(dest) });
+    let fee = fee_for(fee_rate, vsize(&tx, witness_len(&[72, 0, refund_script.len()])));
+    set_value(&mut tx, locked, fee)?;
+    Ok(tx)
+}
+
+/// Spends coin B's lock, a plain P2WPKH output of the key the two parties share, to `dest`.
+/// `lock_tx` is the transaction holding that output and `spk` its script.
+pub fn b_lock_spend_tx(lock_tx: &Transaction, spk: &Script, dest: ScriptBuf, fee_rate: u64) -> Result<Transaction, Error> {
+    let n = lock_tx.output.iter().position(|o| o.script_pubkey.as_script() == spk).ok_or(Error::OutputNotFound)?;
+    let locked = lock_tx.output[n].value.to_sat();
+    let mut tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn {
+            previous_output: OutPoint { txid: lock_tx.compute_txid(), vout: n as u32 },
+            script_sig: ScriptBuf::new(),
+            sequence: Sequence::ZERO,
+            witness: Witness::new(),
+        }],
+        output: vec![TxOut { value: Amount::from_sat(locked), script_pubkey: dest }],
+    };
+    let fee = fee_for(fee_rate, vsize(&tx, 109));
+    set_value(&mut tx, locked, fee)?;
+    Ok(tx)
+}
