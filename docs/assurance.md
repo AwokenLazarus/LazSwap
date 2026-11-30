@@ -57,7 +57,8 @@ implemented in `secp256k1-zkp` (162 bytes).
   the `secp256k1-zkp` test source, and the same set in the DLC specification).
 - 48 signatures made by `secp256k1-zkp` itself (commit a2c9ab3, compiled for the purpose by
   `scripts/zkp_encrypt_vectors.c`) are reproduced byte for byte by this code.
-- A forgery that the old unbound format accepts is refused (`taker/tests/protocol2_attacks.rs`).
+- A forged signature, built the way that worked against the first format's proof, is refused
+  (`taker/tests/protocol2_attacks.rs`). The first format has since been deleted from the code.
 
 Confidence that the code computes the published scheme: high. That the scheme is secure rests
 on its papers and prior review, not on this work. Not shown: side-channel resistance.
@@ -74,7 +75,8 @@ BLAKE2b active), each schedule in both directions. Transaction ids are in
 | Block stamped 7,300 s ahead | refused (`time-too-new`) | timestamps cannot run more than 2 h ahead |
 | Six blocks stamped 7,191 s ahead | accepted; seller's refund then valid about 2 h early | the buyer's 3 h margin is needed and is enough |
 | Payout unconfirmed until the buyer's refund time, then a higher-fee refund | both nodes replaced the payout with the refund | U2 is real: a payout that does not confirm in 18 h can be taken back |
-| Seller's wallet spends the unconfirmed payout at a higher fee | parent and child confirmed together | the seller has a remedy for a low fee |
+| Payout stuck; the same payout at 3 times, then 10 times the fee is published | each replaced the one below; the last confirmed; the buyer's refund then had `missing-inputs` | the fee ladder works on both nodes |
+| Seller's wallet spends the unconfirmed payout at a higher fee | parent and child confirmed together | the seller has a second remedy |
 | Unconfirmed payment to the buyer's lock, double-spent | replaced; the lock no longer exists | the seller must wait for confirmations, as the page does |
 | Reorg three blocks deep after a swap that waited one confirmation | buyer keeps coin B and gets coin A back; payout has `missing-inputs` | U3 is real: the confirmation counts are the defence |
 | Nobody attacks | claim and payout confirm; both refunds refused | the harness starts from a working swap |
@@ -84,28 +86,35 @@ pressure. Eviction from a full mempool and transaction pinning were not exercise
 
 ## 5. How good the tests are
 
-**Mutation testing** (`cargo-mutants` 27.1.0) on `swap2.rs`, `protocol2.rs`,
-`ecdsa_adaptor.rs`, `sign.rs`, `sighash.rs`, `wallet.rs`: 393 mutations, 60 do not compile,
-**316 of 333 caught (94.9%)**. The first run caught 192 (57.7%): the public checks the server
-runs, the judging of spends, and all fee arithmetic were exercised only from JavaScript or only
-by a node accepting the result. `taker/tests/protocol2_checks.rs` and `taker/tests/fees.rs`
-were written to close that.
+**Mutation testing** (`cargo-mutants` 27.1.0) on every file of the swap core but the JSON
+wrapper (`swap2.rs`, `protocol2.rs`, `ecdsa_adaptor.rs`, `sign.rs`, `sighash.rs`, `wallet.rs`,
+`curve.rs`): 473 mutations, 66 do not compile, **387 of 407 caught (95.1%)**.
 
-The 17 survivors:
+The first run, before this work, caught 192 of 333 (57.7%): the public checks the server runs,
+the judging of spends, and all fee arithmetic were exercised only from JavaScript or only by a
+node accepting the result. `taker/tests/protocol2_checks.rs`, `taker/tests/fees.rs` and
+`taker/tests/signatures.rs` were written to close that. Deleting the first protocol also
+deleted the only tests of signature encoding, which mutation testing showed at once (91.2%);
+`signatures.rs` replaced them.
+
+The 20 survivors (`docs/measurements/mutation-survivors.txt`):
 
 | Where | Mutation | Why it survives |
 |---|---|---|
-| `ecdsa_adaptor.rs:127` | zero check weakened | fires with probability about 2⁻²⁵⁶; unreachable by any test |
-| `protocol2.rs:388, 460, 489` | "is this the lock's outpoint" guard removed | the signature check that follows covers the outpoint; the guard is redundant |
-| `protocol2.rs:338, 417` | "is this a time, not a height" weakened | the next line (lock no longer than agreed) refuses the same inputs |
-| `protocol2.rs:463` | "refund sequence is not final" weakened | a seller who signs such a refund can only harm its own refund |
-| `sign.rs:76` | input-count guard weakened | callers always pass matching lists |
-| `sign.rs:203` | point check removed | every caller's next step parses the point again |
-| `sign.rs:184` (2), `sighash.rs:46`, `sighash.rs:21` | old key-proof hash; an error's text; `\|` to `^` on disjoint bits | unused by this protocol; cosmetic; equivalent |
-| `swap2.rs:57` (4) | size of witness items over 252 bytes | no witness item in the swap is that long |
+| `ecdsa_adaptor.rs` `encrypt` | zero check weakened | fires with probability about 2⁻²⁵⁶; unreachable by any test |
+| `protocol2.rs` `Finisher::secret`, `check_locked`, `classify_spend` | "is this the lock's outpoint" guard removed | the signature check that follows covers the outpoint; the guard is redundant |
+| `protocol2.rs` `Seller::lock`, `check_take` | "is this a time, not a height" weakened | the next line (lock no longer than agreed) refuses the same inputs |
+| `protocol2.rs` `check_locked` | "refund sequence is not final" weakened | a seller who signs such a refund can only harm its own refund |
+| `protocol2.rs` `bumps_a` | "more than a tenth" to "a tenth or more" | differs only when a fee is exactly a tenth of the coin |
+| `sign.rs` `sighash_input` | input-count guard weakened | callers always pass matching lists |
+| `sign.rs` `check_pubkey` | point check removed | every caller's next step parses the point again |
+| `curve.rs` `point` | prefix check weakened | the curve library refuses the same bytes |
+| `curve.rs` `parse_der_int` (3) | length guards weakened | the outer length check has already refused such input |
+| `sighash.rs` (2) | an error's text; `\|` to `^` on disjoint bits | cosmetic; equivalent |
+| `swap2.rs` `vsize` (4) | size of witness items over 252 bytes | no witness item in the swap is that long |
 
-None of the survivors is a check whose absence loses a coin. Three are redundant guards,
-which is a judgement, not a proof.
+None of the survivors is a check whose absence loses a coin. Eight are guards made redundant
+by another check, which is a judgement, not a proof.
 
 **Fuzzing** (libFuzzer through `cargo-fuzz`, 20 minutes each, overflow checks on):
 
@@ -116,7 +125,8 @@ which is a judgement, not a proof.
 | `adaptor_bytes`: arbitrary bytes as signature, keys and message | 1,509,795 | no crash; nothing random verified |
 
 Twenty minutes is short. The second target runs at about 500 executions a second and has
-certainly not saturated.
+certainly not saturated. The fuzzing was run before the fee ladder was added and has not been
+repeated on it.
 
 **Not measured:** the JavaScript that drives the swap in the browser and on the server
 (`web/flow.mjs`, `web/chain.mjs`, `server/src/watch.mjs`). It has tests, but no mutation score
@@ -126,9 +136,12 @@ and no fuzzing. Assumptions U3, U4, U5, U6 and U8 are enforced there.
 
 1. **That the code implements the model.** The model is of the protocol; the link to the code
    is tests, not proof.
-2. **U2, fees.** The fee of the payout and of the claim is fixed when the listing is made, up
-   to 48 hours before use. If fees rise past it for 18 hours, the seller's remedy is manual.
-   This is the weakest assumption and real nodes confirmed its consequence.
+2. **U2, fees.** Fees are fixed when the listing is made, up to 48 hours before use. The
+   seller's payout is now signed at the agreed rate and at 3 and 10 times it, and whoever
+   finishes the swap moves up when it does not confirm. If fees stay above 10 times the agreed
+   rate for 18 hours, the seller's remedy is manual. The buyer's claim still has a single fee
+   and a 3-hour window; if it does not confirm the buyer has shown the secret for nothing.
+   This remains the weakest assumption.
 3. **U1 on XBT.** The property needs XBT to produce blocks at something like its normal rate
    for the whole swap. With a small hashrate that is an assumption about the network, and a
    majority miner is outside the property by definition.
@@ -151,15 +164,19 @@ and no fuzzing. Assumptions U3, U4, U5, U6 and U8 are enforced there.
   cannot be reproduced on a test chain.
 - **Time.** Swaps completing and unwinding on mainnet over weeks, across a fee spike.
 
-## 8. Design notes, raised before any patch
+## 8. Design changes made after this review
 
-- **Simpler.** The crate still carries the first protocol (`protocol.rs`, `swap_tx.rs`,
-  `messages.rs`, `adaptor.rs`: the BasicSwap-shaped one, with the weaker signature format). The
-  site does not use it. Those four files are about 1,300 of the crate's 3,000 lines; deleting
-  them (keeping the few curve helpers in `adaptor.rs` that the new code shares) would remove a
-  large part of what an auditor must read, and two of the surviving mutations.
-- **Not simpler, but it would shrink U2.** The buyer could sign the seller's payout at several
-  fee rates up front, so the watchtower can publish a higher-fee version if the first does not
-  confirm. No custody changes. It adds signatures and a rule for which version to publish.
+Both were raised before patching and approved by the owner.
 
-Neither has been done.
+- **The first protocol was deleted** (`protocol.rs`, `swap_tx.rs`, `messages.rs`, and the old
+  signature format in `adaptor.rs`; the curve helpers that remain are `curve.rs`). The crate
+  went from about 3,000 lines to about 1,800.
+- **Fee ladder for the seller's payout**, described in `docs/protocol.md`. The buyer signs
+  the payout at each fee when taking; the seller and the server check every one; a missing,
+  extra or wrong one refuses the take. A fault in a higher step never holds back the payout at
+  the agreed fee. Cost to the seller: the higher fee comes out of the payout, at most a tenth
+  of the coin, and whoever holds the finisher (the server, or anyone it is leaked to) can
+  choose the highest step at once. That is a bounded loss to miners, not a theft.
+
+Not done: the same ladder for the buyer's claim. The seller would sign it, so it is possible;
+the window is only 3 hours, so a ladder there would have to step in minutes.

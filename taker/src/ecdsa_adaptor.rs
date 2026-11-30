@@ -2,7 +2,7 @@
 //! `secp256k1-zkp` (`src/modules/ecdsa_adaptor`), byte for byte: the same 162-byte format, the
 //! same proof, the same nonce derivation. This is the construction the website's swap uses.
 //!
-//! It replaces a variant of BasicSwap's `ecdsaotves` (module [`crate::adaptor`]), whose proof
+//! It replaces a variant of BasicSwap's `ecdsaotves` (module [`crate::curve`]), whose proof
 //! does not cover the encryption key. That is sound where the verifier picks the encryption
 //! key, as in BasicSwap, and unsound in this swap, where the taker both signs and picks it.
 //! Here the proof's challenge covers the encryption key, so the question does not arise.
@@ -25,8 +25,8 @@ use k256::elliptic_curve::scalar::IsHigh;
 use k256::elliptic_curve::PrimeField;
 use k256::{FieldBytes, ProjectivePoint, Scalar};
 
-use crate::adaptor::{invert, point, reduce, seckey, ser, x_scalar};
-pub use crate::adaptor::Error;
+use crate::curve::{invert, point, reduce, seckey, ser, x_scalar};
+pub use crate::curve::Error;
 
 pub const ADAPTOR_SIG_LEN: usize = 162;
 
@@ -176,7 +176,7 @@ pub fn decrypt(decrypt_key: &[u8; 32], sig: &[u8; ADAPTOR_SIG_LEN]) -> Result<([
 /// The same, as a DER signature.
 pub fn decrypt_der(decrypt_key: &[u8; 32], sig: &[u8; ADAPTOR_SIG_LEN]) -> Result<Vec<u8>, Error> {
     let (r, s) = decrypt(decrypt_key, sig)?;
-    Ok(crate::adaptor::der(&seckey(&r)?, &seckey(&s)?))
+    Ok(crate::curve::der(&seckey(&r)?, &seckey(&s)?))
 }
 
 /// The encryption key's secret, from the adaptor signature and the signature decrypted from it.
@@ -201,6 +201,6 @@ pub fn recover(sig_r: &[u8; 32], sig_s: &[u8; 32], sig: &[u8; ADAPTOR_SIG_LEN], 
 
 /// The same, from a DER signature.
 pub fn recover_der(der: &[u8], sig: &[u8; ADAPTOR_SIG_LEN], encrypt_pubkey: &[u8; 33]) -> Result<[u8; 32], Error> {
-    let (r, s) = crate::adaptor::parse_der(der)?;
+    let (r, s) = crate::curve::parse_der(der)?;
     recover(&r.to_bytes().into(), &s.to_bytes().into(), sig, encrypt_pubkey)
 }

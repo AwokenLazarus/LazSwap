@@ -19,6 +19,9 @@ for (const [name, port] of [["btc", 18100], ["xbt", 18200]]) {
   // Two explorers over the same node: enough to exercise the agreement logic.
   nodes[name] = [await explorer(url, AUTH, port), await explorer(url, AUTH, port + 1)];
 }
+// Each explorer reads the whole chain the first time it is asked about an address. Other tests
+// leave thousands of blocks behind, so that is done here, before anything with a timeout asks.
+await Promise.all(Object.values(nodes).flat().map((e) => fetch(`${e.base}/api/address/bcrt1qwarmup/utxo`).then((r) => r.text())));
 const rpc = (chain, method, params) => nodes[chain][0].rpc(method, params);
 const mine = async (chain, n = 1) => rpc(chain, "generatetoaddress", [n, await rpc(chain, "getnewaddress")]);
 const verifySpend = verifier(swap);

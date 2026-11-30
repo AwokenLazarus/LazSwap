@@ -158,3 +158,27 @@ export async function lockSpends(chain, swap, lock) {
   }
   return out;
 }
+
+// The seller's payout exists at several fees (the agreed one, then higher). A payout that has
+// waited this long unconfirmed is replaced by the next one up, and with less than
+// BUMP_ALL_BEFORE left before the buyer's refund time the highest goes out at once.
+export const BUMP_AFTER = 2 * 3600;
+export const BUMP_ALL_BEFORE = 6 * 3600;
+
+export function ladderStep(steps, waited, left) {
+  if (left < BUMP_ALL_BEFORE) return steps - 1;
+  return Math.max(0, Math.min(steps - 1, Math.floor(waited / BUMP_AFTER)));
+}
+
+// Sees to the seller's payout. `ladder` is what the swap code's "finish" returns as
+// claim_a_txs. If one of them is confirmed, reports it and sends nothing. Otherwise sends the
+// step that is due and reports that one.
+export async function payOut(chain, ladder, { firstSent, now, refundTime }) {
+  const seen = await Promise.all(ladder.map((t) => chain.tx(t.txid).catch(() => null)));
+  let best = -1;
+  seen.forEach((t, n) => { if (t?.confirmations > 0 && (best < 0 || t.confirmations > seen[best].confirmations)) best = n; });
+  if (best >= 0) return { txid: ladder[best].txid, confirmations: seen[best].confirmations, step: best, sent: null };
+  const step = ladderStep(ladder.length, now - firstSent, refundTime - now);
+  const sent = await chain.broadcast(ladder[step].hex);
+  return { txid: ladder[step].txid, confirmations: 0, step, sent };
+}

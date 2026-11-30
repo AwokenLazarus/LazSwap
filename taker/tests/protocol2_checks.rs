@@ -4,7 +4,7 @@
 
 use bitcoin::absolute::LockTime;
 use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
-use lazswap_taker::protocol::FeeTerms;
+use lazswap_taker::protocol2::FeeTerms;
 use lazswap_taker::protocol2::*;
 use lazswap_taker::sign::{self, Chain};
 use lazswap_taker::swap2;
@@ -347,4 +347,84 @@ fn the_windows_are_the_ones_the_specification_states() {
     assert_eq!(SELLER_LOCK_SECS, 12 * 3600);
     assert_eq!(CLAIM_MARGIN_SECS, 3 * 3600);
     assert_eq!(CLOCK_SLACK_SECS, 2 * 3600);
+}
+
+#[test]
+fn the_payout_is_signed_at_every_fee_of_the_ladder() {
+    let w = world();
+    // 300,000 sats at 2 sat/vB: both higher steps fit under a tenth of the coin.
+    assert_eq!(w.take.claim_a_bumps.len(), PAYOUT_BUMPS.len());
+    assert_eq!(w.visit.finisher.bumps.len(), PAYOUT_BUMPS.len());
+    let all = w.visit.finisher.finish_all(&w.claim_b).unwrap();
+    assert_eq!(all.len(), 1 + PAYOUT_BUMPS.len());
+    assert_eq!(all[0], w.visit.finisher.finish(&w.claim_b).unwrap());
+    let script_a = w.taker.lock_a_script().unwrap();
+    let base_fee = 300_000 - all[0].output[0].value.to_sat();
+    for (n, tx) in all.iter().enumerate() {
+        // Each is a full payout of lock A to the seller's address and nowhere else, with both
+        // signatures, and pays the agreed rate times its step.
+        assert_eq!(tx.input[0].previous_output, all[0].input[0].previous_output);
+        assert_eq!((tx.output.len(), tx.output[0].script_pubkey.clone()), (1, script(2)));
+        assert_eq!(classify_spend(Chain::Btc, &w.lock_a_tx, &script_a, &w.take.kt, &w.listing.ks, &w.take.kt, tx), Ok(SpendKind::Claim));
+        let times = if n == 0 { 1 } else { PAYOUT_BUMPS[n - 1] };
+        let fee = 300_000 - tx.output[0].value.to_sat();
+        assert!(fee >= (tx.vsize() as u64 * 2000 * times).div_ceil(1000) && fee <= base_fee * times + times, "step {n}: {fee}");
+        assert!(fee <= 30_000);
+    }
+
+    // A step whose fee would pass a tenth of the coin is left out, by both sides alike.
+    let small = Terms { amount_a: 20_000, ..terms() };
+    let seller = Seller::new(small.clone(), [1; 32], script(2), script(3)).unwrap();
+    let taker = Taker::new(small.clone(), [4; 32], [5; 32], seller.listing().unwrap(), script(6), script(7), NOW).unwrap();
+    let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), 20_000)).unwrap();
+    assert_eq!(take.claim_a_bumps.len(), 1, "three times fits; ten times is over 2,000 sats");
+    assert!(check_take(&small, &seller.listing().unwrap(), &take, NOW).is_ok());
+    // And a rate past the range is left out.
+    let dear = Terms { fee_rate_a: 400_000, amount_a: 50_000_000, ..terms() };
+    let seller = Seller::new(dear.clone(), [1; 32], script(2), script(3)).unwrap();
+    let taker = Taker::new(dear, [4; 32], [5; 32], seller.listing().unwrap(), script(6), script(7), NOW).unwrap();
+    let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), 50_000_000)).unwrap();
+    assert_eq!(take.claim_a_bumps.len(), 0, "1,200,000 and 4,000,000 are both over the range");
+}
+
+#[test]
+fn a_ladder_that_is_short_long_or_wrong_is_refused() {
+    let w = world();
+    let take_refused = |change: &dyn Fn(&mut Take)| {
+        let mut t = w.take.clone();
+        change(&mut t);
+        let server = check_take(&terms(), &w.listing, &t, NOW).unwrap_err();
+        let seller = w.seller.clone().lock(&t, &[8u8; 32], &utxos(), NOW).unwrap_err();
+        assert_eq!(server, seller);
+        server
+    };
+    let wrong = Error::Refused("the taker's signatures for higher fees");
+    assert_eq!(take_refused(&|t| { t.claim_a_bumps.pop(); }), wrong);
+    assert_eq!(take_refused(&|t| t.claim_a_bumps.clear()), wrong, "a take without the ladder");
+    assert_eq!(take_refused(&|t| t.claim_a_bumps.push(t.claim_a_esig.clone())), wrong);
+    assert_eq!(take_refused(&|t| t.claim_a_bumps.swap(0, 1)), wrong, "each signature is for its own step");
+    assert_eq!(take_refused(&|t| t.claim_a_bumps[1] = t.claim_a_esig.clone()), wrong);
+    assert_eq!(take_refused(&|t| t.claim_a_bumps[0].0[100] ^= 1), wrong);
+
+    let finisher_refused = |change: &dyn Fn(&mut Finisher)| {
+        let mut f = w.visit.finisher.clone();
+        change(&mut f);
+        check_locked(&terms(), &w.listing, &w.take, &w.visit.locked, &f, &w.visit.refund_b_tx).is_err()
+    };
+    assert!(finisher_refused(&|f| { f.bumps.pop(); }));
+    assert!(finisher_refused(&|f| f.bumps.clear()));
+    assert!(finisher_refused(&|f| f.bumps.push(f.bumps[0].clone())));
+    assert!(finisher_refused(&|f| f.bumps.swap(0, 1)));
+    assert!(finisher_refused(&|f| f.bumps[0].claim_a_tx.output[0].script_pubkey = script(9)), "a payout to someone else");
+    assert!(finisher_refused(&|f| f.bumps[1].claim_a_tx.output[0].value = Amount::from_sat(1)), "a payout that burns the coin");
+    assert!(finisher_refused(&|f| f.bumps[0].claim_a_esig.0[70] ^= 1));
+    assert!(finisher_refused(&|f| f.bumps[0].claim_a_sig_s = f.claim_a_sig_s.clone()), "the seller's signature on another step");
+    assert!(finisher_refused(&|f| f.bumps[1].claim_a_sig_s = f.bumps[0].claim_a_sig_s.clone()));
+    // A finisher whose higher step is damaged still pays at the agreed fee, and at the steps
+    // that are whole: a fault in an extra never holds the payout back.
+    let mut damaged = w.visit.finisher.clone();
+    damaged.bumps[0].claim_a_sig_s[10] ^= 1;
+    let whole = w.visit.finisher.finish_all(&w.claim_b).unwrap();
+    assert_eq!(damaged.finish(&w.claim_b).unwrap(), whole[0]);
+    assert_eq!(damaged.finish_all(&w.claim_b).unwrap(), vec![whole[0].clone(), whole[2].clone()]);
 }

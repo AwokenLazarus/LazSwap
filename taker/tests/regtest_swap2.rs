@@ -6,10 +6,9 @@
 use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::{Address, Network, Script, ScriptBuf, Transaction};
-use lazswap_taker::protocol::FeeTerms;
+use lazswap_taker::protocol2::FeeTerms;
 use lazswap_taker::protocol2::{Error, Finisher, Locked, Seller, Take, Taker, Terms, CLAIM_MARGIN_SECS};
 use lazswap_taker::sign::{self, Chain};
-use lazswap_taker::swap_tx;
 use lazswap_taker::wallet::Utxo;
 use serde_json::{json, Value};
 
@@ -122,7 +121,7 @@ enum Outcome {
 
 /// The taker buys `amount_b` on chain B with `amount_a` on chain A.
 fn swap(a: &Node, b: &Node, outcome: Outcome) {
-    let fee_script = swap_tx::p2wpkh(&[0x11; 20]);
+    let fee_script = sign::p2wpkh_script(&sign::pubkey(&[0x11; 32]).unwrap());
     let terms = Terms { chain_a: a.chain, chain_b: b.chain, amount_a: 30_000_000, amount_b: 80_000_000, fee_rate_a: FEE_RATE, fee_rate_b: FEE_RATE,
         service_fee: Some(FeeTerms { ppm: 10_000, min_sats: 546, script: fee_script.clone() }) };
     let (seller_recv, seller_refund, taker_recv, taker_refund) = (script("seller recv"), script("seller refund"), script("taker recv"), script("taker refund"));

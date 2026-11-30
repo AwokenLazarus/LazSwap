@@ -261,7 +261,43 @@ fn u2_a_stuck_payout_can_be_outbid_after_ta() {
     });
 }
 
-/// U2, the remedy. A payout that pays too little to be mined can be pulled in by the seller's
+/// U2, the first remedy: the ladder. The payout at the agreed fee is published and not mined.
+/// Whoever holds the finisher publishes the same payout at the next fee; the node replaces
+/// the first with it, and again with the last. Each pays the seller's address; one confirms.
+#[test]
+fn u2_a_stuck_payout_is_replaced_up_the_ladder() {
+    both_ways(|a, b| {
+        let s = setup(a, b, 1);
+        let claim_b = s.taker.claim(&s.visit.locked, a.time()).unwrap();
+        b.send(&claim_b);
+        b.mine(1);
+        let ladder = s.visit.finisher.finish_all(&claim_b).unwrap();
+        assert_eq!(ladder.len(), 3);
+        let mut ids: Vec<String> = Vec::new();
+        for (n, payout) in ladder.iter().enumerate() {
+            if n > 0 {
+                // The step below is still unconfirmed; a lower step can no longer be sent.
+                assert_eq!(a.confirmations(&ids[n - 1]), 0);
+            }
+            assert_eq!(a.refuses(payout), None, "step {n}");
+            ids.push(a.send(payout));
+            if n > 0 {
+                assert!(!a.known(&ids[n - 1]), "step {} was replaced", n - 1);
+                assert!(a.refuses(&ladder[n - 1]).is_some(), "the lower step cannot replace the higher");
+            }
+        }
+        a.mine(1);
+        let fees: Vec<u64> = ladder.iter().map(|t| s.terms.amount_a - t.output[0].value.to_sat()).collect();
+        println!("U2 ladder {:?}: payout {} ({} sats fee) replaced by {} ({} sats) replaced by {} ({} sats), which confirmed ({} conf)",
+            a.chain, ids[0], fees[0], ids[1], fees[1], ids[2], fees[2], a.confirmations(&ids[2]));
+        assert_eq!(a.confirmations(&ids[2]), 1);
+        // The taker's refund has nothing left to spend, at any fee.
+        a.clock(s.take.refund_a_time + 1, 12);
+        assert!(a.refuses(&s.refund_a_tx).is_some());
+    });
+}
+
+/// U2, the second remedy. A payout that pays too little to be mined can be pulled in by the seller's
 /// own wallet spending its output with a higher fee. The node takes the pair.
 #[test]
 fn u2_the_seller_can_bump_its_payout_with_a_child() {

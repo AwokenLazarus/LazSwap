@@ -123,3 +123,56 @@ test("the fee rate is the median of a quorum", async () => {
   delete esplora["/v1/fees/recommended"];
   assert.equal(await chain({ [A]: at(3), [B]: esplora }).feeRate(), 3000);
 });
+
+// The fee ladder: which step of the seller's payout goes out, and when.
+import { ladderStep, payOut, BUMP_AFTER, BUMP_ALL_BEFORE } from "../chain.mjs";
+
+test("the payout moves up a step for every two hours unconfirmed, and to the top near the deadline", () => {
+  const far = 40 * 3600;
+  assert.equal(ladderStep(3, 0, far), 0);
+  assert.equal(ladderStep(3, BUMP_AFTER - 1, far), 0);
+  assert.equal(ladderStep(3, BUMP_AFTER, far), 1);
+  assert.equal(ladderStep(3, 2 * BUMP_AFTER - 1, far), 1);
+  assert.equal(ladderStep(3, 2 * BUMP_AFTER, far), 2);
+  assert.equal(ladderStep(3, 50 * BUMP_AFTER, far), 2, "never past the top");
+  assert.equal(ladderStep(3, 0, BUMP_ALL_BEFORE), 0);
+  assert.equal(ladderStep(3, 0, BUMP_ALL_BEFORE - 1), 2, "little time left: the highest at once");
+  assert.equal(ladderStep(3, 0, -5), 2, "past the deadline it is still worth sending");
+  assert.equal(ladderStep(1, 9 * BUMP_AFTER, 0), 0, "a ladder of one has one step");
+  assert.equal(ladderStep(3, -100, far), 0, "a clock that went backwards");
+});
+
+test("payOut sends the step that is due, and nothing once a step has confirmed", async () => {
+  const ladder = [{ txid: "t0", hex: "h0" }, { txid: "t1", hex: "h1" }, { txid: "t2", hex: "h2" }];
+  const chain = (seen) => {
+    const sent = [];
+    return { sent, tx: async (id) => { if (seen[id] === "down") throw new Error("no quorum"); return seen[id] ?? null; }, broadcast: async (hex) => { sent.push(hex); return { accepted: 2, errors: [] }; } };
+  };
+  const at = (waited, left = 40 * 3600) => ({ firstSent: 1000, now: 1000 + waited, refundTime: 1000 + waited + left });
+
+  let c = chain({});
+  assert.deepEqual(await payOut(c, ladder, at(0)), { txid: "t0", confirmations: 0, step: 0, sent: { accepted: 2, errors: [] } });
+  assert.deepEqual(c.sent, ["h0"]);
+
+  c = chain({ t0: { confirmations: 0 } });
+  assert.equal((await payOut(c, ladder, at(BUMP_AFTER))).txid, "t1");
+  assert.deepEqual(c.sent, ["h1"], "an unconfirmed payout is replaced after the wait");
+
+  c = chain({ t0: { confirmations: 0 } });
+  assert.equal((await payOut(c, ladder, at(60, 3600))).step, 2);
+  assert.deepEqual(c.sent, ["h2"]);
+
+  // One confirmed: reported, whichever step it was, and nothing is sent against it.
+  c = chain({ t1: { confirmations: 1 } });
+  assert.deepEqual(await payOut(c, ladder, at(9 * BUMP_AFTER)), { txid: "t1", confirmations: 1, step: 1, sent: null });
+  assert.deepEqual(c.sent, []);
+
+  // Explorers that cannot be read do not stop the payout from being sent.
+  c = chain({ t0: "down", t1: "down", t2: "down" });
+  assert.equal((await payOut(c, ladder, at(0))).txid, "t0");
+  assert.deepEqual(c.sent, ["h0"]);
+
+  // An old finisher with no higher steps is a ladder of one.
+  c = chain({});
+  assert.equal((await payOut(c, ladder.slice(0, 1), at(20 * BUMP_AFTER, 60))).txid, "t0");
+});

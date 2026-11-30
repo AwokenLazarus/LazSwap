@@ -2,9 +2,8 @@
 //!
 //! The page keeps each swap as an opaque `state` string, hands it in with every step and stores
 //! the one that comes back. All bytes are hex. A reply is `{"ok": {...}}` or `{"error": "..."}`.
-//! The website's swap is the `seller_*`, `taker_*` and `finish` operations, the steps of
-//! [`crate::protocol2`]; the `leader_*` and `follower_*` ones are the older BasicSwap-shaped
-//! swap of [`crate::protocol`]. The caller does the networking and reads the chains.
+//! The swap is the `seller_*`, `taker_*` and `finish` operations, the steps of
+//! [`crate::protocol2`]. The caller does the networking and reads the chains.
 
 use std::str::FromStr;
 
@@ -13,7 +12,6 @@ use bitcoin::{Address, Network, ScriptBuf, Transaction};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
-use crate::protocol::{Follower, Leader, Terms};
 use crate::protocol2;
 use crate::sign::{self, Chain};
 use crate::wallet::{self, Utxo};
@@ -185,7 +183,10 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             // Pays the seller from the taker's claim. Needs no secret: anyone may run it.
             "finish" => {
                 let finisher: protocol2::Finisher = field(req, "finisher")?;
-                Ok(json!({"claim_a_tx": tx_out(&finisher.finish(&tx(req, "seen")?).map_err(err)?)}))
+                // `claim_a_tx` is the payout at the agreed fee; `claim_a_txs` is that one followed
+                // by the same payout at each higher fee, for replacing one that does not confirm.
+                let all = finisher.finish_all(&tx(req, "seen")?).map_err(err)?;
+                Ok(json!({"claim_a_tx": tx_out(&all[0]), "claim_a_txs": all.iter().map(tx_out).collect::<Vec<_>>()}))
             }
             other => Err(format!("unknown op: {other}")),
         }
@@ -267,66 +268,6 @@ fn dispatch(req: &Value) -> Reply {
             let utxos: Vec<Utxo> = field(req, "utxos")?;
             let paid = wallet::pay(field::<Chain>(req, "chain")?, &fixed(req, "key")?, &utxos, ScriptBuf::from(bytes(req, "dest")?), field(req, "amount")?, field(req, "fee_rate")?, ScriptBuf::from(bytes(req, "change")?));
             Ok(tx_out(&paid.map_err(err)?))
-        }
-
-        "follower_new" => {
-            let terms: Terms = field(req, "terms")?;
-            let (f, msg) = Follower::new(terms, fixed(req, "ka")?, fixed(req, "kbs")?, ScriptBuf::from(bytes(req, "dest_a")?), ScriptBuf::from(bytes(req, "refund_b")?)).map_err(err)?;
-            Ok(json!({"state": save(&f)?, "msg": hex::encode(msg)}))
-        }
-        "follower_on_accept" => {
-            let mut f: Follower = state(req)?;
-            let msg = f.on_accept(&bytes(req, "msg")?).map_err(err)?;
-            let lock = f.a_lock_tx().map_err(err)?;
-            Ok(json!({"state": save(&f)?, "msg": hex::encode(msg), "a_lock_txid": lock.compute_txid().to_string(),
-                "b_lock_script": hex::encode(f.b_lock_script().map_err(err)?.as_bytes())}))
-        }
-        "follower_on_release" => {
-            let f: Follower = state(req)?;
-            Ok(json!({"spend_tx": tx_out(&f.on_release(&bytes(req, "msg")?).map_err(err)?)}))
-        }
-        // The follower's ways out: the refund either party may publish, and the swipe.
-        "follower_refund" => {
-            let f: Follower = state(req)?;
-            Ok(json!({"refund_tx": tx_out(&f.refund_tx().map_err(err)?), "swipe_tx": f.swipe_tx().ok().as_ref().map(tx_out)}))
-        }
-        "follower_on_refund_spend" => {
-            let f: Follower = state(req)?;
-            Ok(json!({"tx": tx_out(&f.on_refund_spend(&tx(req, "seen")?, &tx(req, "b_lock_tx")?).map_err(err)?)}))
-        }
-
-        "leader_new" => {
-            let terms: Terms = field(req, "terms")?;
-            let l = Leader::new(terms, fixed(req, "ka")?, fixed(req, "kbs")?, ScriptBuf::from(bytes(req, "dest_b")?), fixed(req, "refund_to")?);
-            Ok(json!({"state": save(&l)?}))
-        }
-        "leader_on_init" => {
-            let mut l: Leader = state(req)?;
-            let script = l.on_init(&bytes(req, "msg")?).map_err(err)?;
-            Ok(json!({"state": save(&l)?, "lock_script": hex::encode(script.as_bytes())}))
-        }
-        "leader_accept" => {
-            let mut l: Leader = state(req)?;
-            let msg = l.accept(tx(req, "lock_tx")?).map_err(err)?;
-            Ok(json!({"state": save(&l)?, "msg": hex::encode(msg)}))
-        }
-        "leader_on_sigs" => {
-            let mut l: Leader = state(req)?;
-            let lock = l.on_sigs(&bytes(req, "msg")?).map_err(err)?;
-            Ok(json!({"state": save(&l)?, "lock_tx": tx_out(&lock)}))
-        }
-        "leader_release" => {
-            let mut l: Leader = state(req)?;
-            let msg = l.release(&tx(req, "b_lock_tx")?).map_err(err)?;
-            Ok(json!({"state": save(&l)?, "msg": hex::encode(msg)}))
-        }
-        "leader_on_spend" => {
-            let l: Leader = state(req)?;
-            Ok(json!({"tx": tx_out(&l.on_spend(&tx(req, "seen")?, &tx(req, "b_lock_tx")?).map_err(err)?)}))
-        }
-        "leader_refund" => {
-            let l: Leader = state(req)?;
-            Ok(json!({"refund_tx": tx_out(&l.refund_tx().map_err(err)?), "refund_spend_tx": tx_out(&l.refund_spend_tx().map_err(err)?)}))
         }
         other => Err(format!("unknown op: {other}")),
     }

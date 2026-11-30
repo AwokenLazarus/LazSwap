@@ -12,7 +12,7 @@
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
 import { keepRefund } from "./api.mjs";
-import { lockSpends } from "../../web/chain.mjs";
+import { lockSpends, payOut } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
 const PER_RUN = 10;
@@ -41,13 +41,15 @@ async function watchLocked(env, l) {
   const spent = await lockSpends(b, env.swap, lockB(env, l));
   if (spent.claim) {
     // The taker has collected: the seller is owed lock A. Sent until it is buried.
-    const paid = env.swap({ op: "finish", finisher: s.finisher, seen: spent.claim.hex }).claim_a_tx;
+    // If it does not confirm, the same payout at a higher fee replaces it (see payOut).
+    const ladder = env.swap({ op: "finish", finisher: s.finisher, seen: spent.claim.hex }).claim_a_txs;
     s.claim_b_txid = spent.claim.txid;
+    s.payout_first_sent ||= env.now();
+    const paid = await payOut(a, ladder, { firstSent: s.payout_first_sent, now: env.now(), refundTime: s.refund_a_time });
     s.claim_a_txid = paid.txid;
-    const seenPaid = await a.tx(paid.txid).catch(() => null);
-    if (seenPaid?.confirmations >= BURIED) { l.outcome = "completed"; return "done"; }
-    const sent = await a.broadcast(paid.hex);
-    return note(l, env, `payout to the seller: ${seenPaid?.confirmations || 0} confirmations; sent to ${sent.accepted} explorers${sent.errors.length ? `; ${sent.errors[0]}` : ""}`);
+    if (paid.confirmations >= BURIED) { l.outcome = "completed"; return "done"; }
+    if (!paid.sent) return note(l, env, `payout to the seller: ${paid.confirmations} confirmations`);
+    return note(l, env, `payout to the seller: fee step ${paid.step + 1} of ${ladder.length} sent to ${paid.sent.accepted} explorers${paid.sent.errors.length ? `; ${paid.sent.errors[0]}` : ""}`);
   }
   if (spent.refund?.confirmations >= BURIED) { l.outcome = "seller refunded"; return "done"; }
   const lock = await b.tx(s.lock_b_txid).catch(() => null);

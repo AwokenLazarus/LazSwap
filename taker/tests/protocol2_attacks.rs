@@ -6,8 +6,8 @@ use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::point::AffineCoordinates;
 use k256::elliptic_curve::sec1::ToEncodedPoint;
 use k256::{FieldBytes, ProjectivePoint, Scalar, U256};
-use lazswap_taker::{adaptor, ecdsa_adaptor};
-use lazswap_taker::protocol::FeeTerms;
+use lazswap_taker::ecdsa_adaptor;
+use lazswap_taker::protocol2::FeeTerms;
 use lazswap_taker::protocol2::{Error, Esig, Finisher, Seller, Taker, Terms, TAKER_LOCK_SECS};
 use lazswap_taker::sign::{self, Chain};
 use lazswap_taker::swap2;
@@ -48,14 +48,13 @@ fn ser(p: ProjectivePoint) -> [u8; 33] {
     p.to_affine().to_encoded_point(true).as_bytes().try_into().unwrap()
 }
 
-/// The forgery of review finding 1, made for both formats. The signer picks R' = k·G and
-/// R = u·G unrelated, commits to proof nonces a·G and b·G, and only then solves for the
-/// encryption key Y that makes the proof's equations hold. Against BasicSwap's proof, whose
-/// challenge leaves Y out, this works. Against the standard proof it cannot: Y is in the
-/// challenge, so it must be fixed before the challenge is, and the solved-for Y is another one.
+/// A forged adaptor signature. The signer picks R' = k·G and R = u·G unrelated, commits to
+/// proof nonces a·G and b·G, and only then solves for the encryption key Y that makes the
+/// proof's equations hold. That works against a proof whose challenge leaves Y out (the
+/// format this code first used, since removed). Against the published proof it cannot: Y is
+/// in the challenge, so it must be fixed before the challenge is, and the solved-for Y is
+/// another one.
 struct Forgery {
-    basicswap: [u8; 196],
-    basicswap_key: [u8; 32],
     standard: [u8; 162],
     standard_keys: [[u8; 33]; 2],
 }
@@ -67,21 +66,6 @@ fn forge(d: [u8; 32], m: [u8; 32]) -> Forgery {
     let (r1, r2, k1, k2) = (g * k, g * u, g * a, g * b);
     let x: [u8; 32] = r2.to_affine().x().into();
     let s = k.invert().unwrap() * (m + red(x) * d);
-
-    // BasicSwap's layout: R1, R2, s, K1, K2, r with c = H(R1 R2 K1 K2), r = a - c·k.
-    let mut ct = [0u8; 196];
-    ct[..33].copy_from_slice(&ser(r1));
-    ct[33..66].copy_from_slice(&ser(r2));
-    ct[66..98].copy_from_slice(&s.to_bytes());
-    ct[98..131].copy_from_slice(&ser(k1));
-    ct[131..164].copy_from_slice(&ser(k2));
-    let mut pre = Vec::new();
-    pre.extend_from_slice(&ct[..66]);
-    pre.extend_from_slice(&ct[98..164]);
-    let c = red(sha256::Hash::hash(&pre).to_byte_array());
-    let r = a - c * k;
-    let y = (b - c * u) * r.invert().unwrap();
-    ct[164..].copy_from_slice(&r.to_bytes());
 
     // The standard layout: R (= "k·Y"), R' (= k·G), s', e, s with e = H_DLEQ(R' Y R a·G b·G).
     // The forger must put some Y0 into the hash, then needs s·Y = b·G + e·R, which gives Y1.
@@ -101,10 +85,10 @@ fn forge(d: [u8; 32], m: [u8; 32]) -> Forgery {
     std_sig[66..98].copy_from_slice(&s.to_bytes());
     std_sig[98..130].copy_from_slice(&e.to_bytes());
     std_sig[130..].copy_from_slice(&s_proof.to_bytes());
-    Forgery { basicswap: ct, basicswap_key: y.to_bytes().into(), standard: std_sig, standard_keys: [y0, y1] }
+    Forgery { standard: std_sig, standard_keys: [y0, y1] }
 }
 
-/// Review finding 1. A taker who chose its point Y to fit a made-up proof had the seller lock
+/// A taker who chose its point Y to fit a made-up proof had the seller lock
 /// coin B against a "signature" that decrypts to nothing, then collected B and refunded A.
 #[test]
 fn a_taker_cannot_forge_its_signature_on_the_sellers_payout() {
@@ -120,10 +104,7 @@ fn a_taker_cannot_forge_its_signature_on_the_sellers_payout() {
     let claim_a = swap2::claim_tx(&lock_a_tx, &script_a, listing.recv_a.clone(), 2000, None).unwrap();
     let m = Chain::Btc.sighash_p2wsh(&claim_a, &script_a, 300_000).unwrap();
     let f = forge(kt, m);
-    // The forgery is real against the old proof: BasicSwap's check accepts it, under a key the
-    // forger holds the secret of.
-    assert_eq!(adaptor::enc_verify(&kt_pub, &sign::pubkey(&f.basicswap_key).unwrap(), &m, &f.basicswap), Ok(()));
-    // The same move against the standard proof fails under either key the forger can offer.
+    // The move fails under either key the forger can offer.
     for y in f.standard_keys {
         assert!(ecdsa_adaptor::verify(&f.standard, &kt_pub, &m, &y).is_err());
         take.y = y;

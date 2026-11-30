@@ -2,30 +2,34 @@
 # cargo test --test regtest_attacks -- --nocapture --test-threads=1   (2026-11-30)
 
 [the_same_setup_completes_when_nobody_attacks]
-baseline Btc->Xbt: claim d7cdb51cbe88b4be80054477be390eedd4c2034bd1190fc28140f94d19c206d3 and payout 050aa87d5a1a95ae5f3f15e42e40bd3f5012dd2b03b1358b8fbfd89b132c150c confirmed
-baseline Xbt->Btc: claim 7d36bf74777364c622912eae6cbcb0dba898ea09beb9b412e9fc0487079b74d1 and payout 84b72de894518da8406ba73267aaed05fbb808e1e81e3edbf1634cdf03a8b1ab confirmed
+baseline Btc->Xbt: claim f0fd34348816f27f1375cda90317038f89e1c2c5dc2f7311515f8477fe23544b and payout 442c41d84b495aa847b93e3fac61381a59c9f5894da8cec4e9c088860aac478c confirmed
+baseline Xbt->Btc: claim bfbb85e6cec62b94befd07838afdae69908d45b053db6d9936c3b378f50b8532 and payout b9d305a30d702f32c468fe14c3f8ae0f4f7c6ac611157b694025f6fd91e2cbe6 confirmed
 
 [u1_a_stalled_chain_b_lets_the_taker_have_both]
-U1 Btc->Xbt: taker refunded A 9064797a8782c6e59c465290bfa876b35add6c07377baf4446d4053d56292cf8 (1 conf) AND claimed B daa84aec5b428a77225d7ef5f90f2f2cf852debef92a246bf44ceb9b79cf7ef0 (1 conf); seller's refund refused: non-final; seller's payout refused: missing-inputs
-U1 Xbt->Btc: taker refunded A b7a83e6bb90ef398f41f6632a964e83efb461ef1c5811f4ac434eec4c5107ea5 (1 conf) AND claimed B 9e9a5b8b366bdcd48f4c81e9354dbf439122e09c4ef13a83b84f0babc190d296 (1 conf); seller's refund refused: non-final; seller's payout refused: missing-inputs
+U1 Btc->Xbt: taker refunded A 77e253f04c53e194184060db8c372ef80e21bb02ebc871f9c59c723bd1fa550e (1 conf) AND claimed B 070e769b94beec93640b4d4783cc6b833a25550de94f872e7890d27561a622da (1 conf); seller's refund refused: non-final; seller's payout refused: missing-inputs
+U1 Xbt->Btc: taker refunded A 979cd1c5c948afd91251c07a3b061aefe8f21e3fb41bdf7c2f51aa547ee4581c (1 conf) AND claimed B 854fbae1dde1b88da595a0047b77a0497c54ede3bb2a9726be408c58b5914ab2 (1 conf); seller's refund refused: non-final; seller's payout refused: missing-inputs
 
 [u1_timestamps_can_run_two_hours_ahead_and_no_more]
-timestamps Xbt: a block stamped 7300 s ahead: time-too-new; six blocks stamped 7191 s ahead: "accepted"; the seller's refund is then ACCEPTED at real time tB - 7190 s (median 1807181674, tB 1807181673)
-timestamps Btc: a block stamped 7300 s ahead: time-too-new; six blocks stamped 7191 s ahead: "accepted"; the seller's refund is then ACCEPTED at real time tB - 7190 s (median 1807224885, tB 1807224884)
+timestamps Xbt: a block stamped 7300 s ahead: time-too-new; six blocks stamped 7191 s ahead: "accepted"; the seller's refund is then ACCEPTED at real time tB - 7190 s (median 1976896968, tB 1976896967)
+timestamps Btc: a block stamped 7300 s ahead: time-too-new; six blocks stamped 7191 s ahead: "accepted"; the seller's refund is then ACCEPTED at real time tB - 7190 s (median 1976940179, tB 1976940178)
 
 [u2_a_stuck_payout_can_be_outbid_after_ta]
-U2 Btc: payout 0c67cb3d1be955c1a1f832761b5e6ef6ce17ad319e59d58706f704282726c5bb unconfirmed at tA; taker's higher-fee refund: REPLACED the payout: refund aadb021a4980b071c678bbfdb1d6fd92d6e44a21bed2a8467930407d711703ba confirmed (1), payout known: false
-U2 Xbt: payout ea9155f31c69a41fd93f6d9e08c6217ec4fae7ec28247ffc70ad8867f15c2496 unconfirmed at tA; taker's higher-fee refund: REPLACED the payout: refund 67d899be5c8d45f7ea850c994947119d03746f37db6fa1f9bc9b4a624d91c587 confirmed (1), payout known: false
+U2 Btc: payout 6f272fa2f17b0006b07c62c940f231666ef3fa37f1767d583f9519d8ed575294 unconfirmed at tA; taker's higher-fee refund: REPLACED the payout: refund 49919cb69a0348dce27e5cc095c9e3a8d9a5990520f0305f6c71e828535dc6c4 confirmed (1), payout known: false
+U2 Xbt: payout 60e3b8658c43d0f91b5fe3000c54d2022ea45d1ddc093d843e65b3a697ed8970 unconfirmed at tA; taker's higher-fee refund: REPLACED the payout: refund f184854671fc548780eac9d558bf1b57d801b77be2ae246f2da5b0a4821abc30 confirmed (1), payout known: false
+
+[u2_a_stuck_payout_is_replaced_up_the_ladder]
+U2 ladder Btc: payout 97b853e9dc09ee09c610d67ffb3a3f8166a6630e6faad620e85f74e00e07765f (300 sats fee) replaced by 8b78c37417c98098927d3a01a1b6642691f1c22a78bc9b0efbddd79338bb7fe7 (900 sats) replaced by 2a48e3bcdadbb75200d6daa03aced4fb8e151655db57cb96863f434afb603323 (3000 sats), which confirmed (1 conf)
+U2 ladder Xbt: payout 7b6a26fbb668c856d1dea0937cd68e4132e3c34071f4cb7bc8c3d975b0a540ba (300 sats fee) replaced by e93745895897ff140940560b95113911dd021f66e773c13873594013a45bce7a (900 sats) replaced by e6cb2f7f735122ac0f1b0e1e5df0fe487048efd2d7519cb8a9315683f8d6246e (3000 sats), which confirmed (1 conf)
 
 [u2_the_seller_can_bump_its_payout_with_a_child]
-U2 remedy Btc: payout ad182e3270cffe6778b4d2ec15f9d7e8c1a8b3d76cf1d7c9c3e931e0b32f3634 (1 sat/vB) pulled in by child 98f666d0a67102651dabf5877bb2634b0760d404d2b0b0f90975100e3eab359e (60 sat/vB): 1 and 1 confirmations
-U2 remedy Xbt: payout cbf7283d951c469316084c17c6c60af8cf68c4625dd3ae5a015d75f7c5bdfc12 (1 sat/vB) pulled in by child a44af36ed98f14cd2ef69616c0b44c711543df24514d232d90b49f30968dfc71 (60 sat/vB): 1 and 1 confirmations
+U2 remedy Btc: payout 85d7c34efcc5a75b0eed7f36b18f363f5829edff48ddf9a356c9618689519598 (1 sat/vB) pulled in by child 7a9bb750885a86d23063c08b01831338f8082fbf052747b712c68821fd0f946a (60 sat/vB): 1 and 1 confirmations
+U2 remedy Xbt: payout 2c3064af4a290a1c13ccaeb94f6f38add5f7d6d2957a4be1b813e5be46c403e1 (1 sat/vB) pulled in by child 43dfe7d779e6dee2eae12299326b2d0a99713c6bd194174f0852deeccf7d93fa (60 sat/vB): 1 and 1 confirmations
 
 [u3_a_reorg_deeper_than_the_confirmations_undoes_lock_a]
-U3 reorg Btc: 3 blocks rewound; taker kept B (claim 9cfde78788e14ed693cd0887bda18a173e194c5307d287333d77a211212d8114, 1 conf) and took A back (c1812e4ff7d2d168738bbc16cea047ab8d47763750a6f79042d631902ce8445a, 3 conf); payout 2a8a0082928c1bddd47740670f57539b66a22e1d914e42690d4c6149f16222ea now: missing-inputs
-U3 reorg Xbt: 3 blocks rewound; taker kept B (claim 4c891a4441abed6f5ed432ca945ffb6eb0146ce0ec42b8587cf658f2b986c3c5, 1 conf) and took A back (b8bdfd3147b0a4c9e1d7ce0b3fdb1e649494e939c9da7c90f2a211faf48586ae, 3 conf); payout 71adcbdeb0a3eb50412117e1bf5fc81d161746573a424a83a4e11ea30089285f now: missing-inputs
+U3 reorg Btc: 3 blocks rewound; taker kept B (claim d5d6ecbf4401b435818786d5fb30f075f508770cd27fa5fbe13e58b744852c63, 1 conf) and took A back (0111596830510f925b1044155b29f8877ec06f967c0e21751f5843c4efe1f12a, 3 conf); payout 0b9b4f8e510657e5a7a77a79775404f985293c5eabddfec2f3c0d2649746e2f0 now: missing-inputs
+U3 reorg Xbt: 3 blocks rewound; taker kept B (claim 09bab1be78af61b360af3a145c9b8fb8c10b88ff504cb33e1051e535c24379a6, 1 conf) and took A back (947025bfe4c5dfe4e472f8b9355f90445ed4aad016da27b6f142cf196f18ea51, 3 conf); payout a7076737f9bf2be3b758f44885da18d0e2c5aad8de6331bbb6e85e8207f70b5b now: missing-inputs
 
 [u3_an_unconfirmed_payment_to_lock_a_can_be_replaced]
-U3 replacement Btc: unconfirmed payment to lock A 40c5df40cae3befe22dbdca0bcde8f11da21eff88bda1f48399c118584b34283 replaced by 77d57edbfa4499a342bb924fb91ff78743a25f82144307f3e0931d7be1de0500 (1 conf); lock A known to the node: false
-U3 replacement Xbt: unconfirmed payment to lock A 69067771d28f5d252d3ac76613cca3e07ecc4718d842e08c155eac72d708c819 replaced by 809f187421573b7b071a3af1fd174069e49ad8c4565d0fc20377c9e37339f07d (1 conf); lock A known to the node: false
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.40s
+U3 replacement Btc: unconfirmed payment to lock A feb82c5a8fdfd34f5732d43442324678dd92b279b77878ef2f868994643e68ad replaced by 693a12675c352b08c060a02a7e55179194459a0a30bd5d4f490473edc5702897 (1 conf); lock A known to the node: false
+U3 replacement Xbt: unconfirmed payment to lock A 8c984f5bde512c71b1419c8c8fa6e18203e26f94d3a439c37957effce41f53ea replaced by 7e05c8f383dcb7772017eea2f5ad26a97cf898ad736edc4eb7fa0ed3ce724463 (1 conf); lock A known to the node: false
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.71s

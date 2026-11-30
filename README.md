@@ -66,8 +66,7 @@ node --test server/test/api.test.mjs        # server and watchtower
 LAZSWAP_BTC_RPC=… LAZSWAP_XBT_RPC=… node web/test/flow-regtest.mjs   # both users, end to end
 ```
 
-`taker/` also holds an earlier swap in BasicSwap's shape (`protocol.rs`, `swap_tx.rs`), kept
-with its test vectors; the site does not use it. XBT support for BasicSwap itself is in
+An earlier swap in BasicSwap's shape was removed from `taker/`; it is in the git history. XBT support for BasicSwap itself is in
 [AwokenLazarus/basicswap](https://github.com/AwokenLazarus/basicswap), branch `xbt`.
 
 MIT licence.

@@ -13,7 +13,7 @@
 //   store   { get(key), set(key, value), keys() } kept on the user's device
 //   clock   () -> Unix seconds
 
-import { lockSpends } from "./chain.mjs";
+import { lockSpends, payOut } from "./chain.mjs";
 
 export const CONFIRMATIONS = { btc: 2, xbt: 3 };
 // A payout or a collection counts as final after this many confirmations.
@@ -219,12 +219,13 @@ export class Flow {
       const until = new Date(rec.pay_deadline * 1000 - 6 * 3600_000).toLocaleString();
       const spent = await lockSpends(b, this.swap, this.sellerLock(rec));
       if (spent.claim) {
-        const paid = this.swap({ op: "finish", finisher: rec.finisher, seen: spent.claim.hex }).claim_a_tx;
+        const ladder = this.swap({ op: "finish", finisher: rec.finisher, seen: spent.claim.hex }).claim_a_txs;
+        const now = await this.now();
+        rec.payout_first_sent ||= now;
+        const paid = await payOut(a, ladder, { firstSent: rec.payout_first_sent, now, refundTime: rec.pay_deadline });
         rec.payout_txid = paid.txid;
-        const seen = await a.tx(paid.txid).catch(() => null);
-        if (seen?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Done. You have been paid."));
-        await a.broadcast(paid.hex);
-        return this.save(this.note(rec, null, `The buyer has collected. Your payment is on its way (${seen?.confirmations || 0} of ${SETTLED} confirmations). Keep this page open, or look in again before ${until}.`));
+        if (paid.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Done. You have been paid."));
+        return this.save(this.note(rec, null, `The buyer has collected. Your payment is on its way (${paid.confirmations} of ${SETTLED} confirmations). Keep this page open, or look in again before ${until}.`));
       }
       if (spent.refund?.confirmations >= SETTLED) return this.save(this.note(rec, "refunded", "The buyer did not collect. Your coins are back at your refund address."));
       if ((await b.tip()).mediantime > rec.refund_time) {

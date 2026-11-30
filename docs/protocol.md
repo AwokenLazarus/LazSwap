@@ -28,7 +28,10 @@ where `t` is a Unix time compared by the chain with the median time of its last 
 | refund B | lock B, `ks` alone | S's refund address | chain B median time > `tB` |
 
 Claim B, payout A and both refunds have one input and fixed outputs and fees, set when they are
-signed. On XBT every signature uses hash type `0x21` (unified sighash); on the SHA-256 fork `0x01`.
+signed. **Payout A is signed more than once:** at the agreed fee rate, and again at 3 and 10
+times it (a step is left out if its rate is outside 1 to 1,000 sat/vB or its fee is more than a
+tenth of `a`). All versions spend lock A and pay S's address; a higher one pays S less and the
+miner more. At most one can confirm. On XBT every signature uses hash type `0x21` (unified sighash); on the SHA-256 fork `0x01`.
 
 ## Messages and steps
 
@@ -38,12 +41,14 @@ signed. On XBT every signature uses hash type `0x21` (unified sighash); on the S
    signature and that the deposit is funded and confirmed, sets `tA = now + 48 h`, and pays
    lock A from any wallet. When lock A has one confirmation T signs refund A, keeps it, and
    sends S: `kt`, `Y`, `tA`, lock A, T's address for coin B, and **σT**, an adaptor signature
-   by `kt` on payout A encrypted to `Y`.
+   by `kt` on payout A encrypted to `Y`, with one more such signature for each higher-fee
+   version of payout A.
 3. **S's visit.** S checks, on chain A from at least two explorers, that lock A pays the lock
    script built from (`kt`, `ks`, `tA`) exactly `a`, with `CA` confirmations; that
-   `now + 30 h ≤ tA ≤ now + 50 h`; and that σT verifies for payout A under (`kt`, `Y`). Then S
+   `now + 30 h ≤ tA ≤ now + 50 h`; and that σT verifies for payout A under (`kt`, `Y`), as does
+   each higher-fee signature for its version, with none missing and none extra. Then S
    sets `tB = now + 12 h`, signs and publishes lock B, signs refund B and its own plain
-   signature **πS** on payout A, and gives T **σS**, an adaptor signature by `ks` on claim B
+   signature **πS** on every version of payout A, and gives T **σS**, an adaptor signature by `ks` on claim B
    encrypted to `Y`. S hands (payout A, πS, σT, σS, `Y`) — the *finisher* — and refund B to the
    server, and keeps both.
 4. **T's claim.** T checks, on chain B, that lock B pays the lock script built from
@@ -52,6 +57,8 @@ signed. On XBT every signature uses hash type `0x21` (unified sighash); on the S
    keeps publishing it until it has two confirmations.
 5. **Finish.** Whoever holds the finisher and sees claim B (in a block or a mempool) extracts
    `y` from its signature, decrypts σT, and publishes payout A until it has two confirmations.
+   If payout A is still unconfirmed after 2 h, the next higher-fee version is published in its
+   place, and again 2 h later; with less than 6 h left before `tA` the highest goes out at once.
 6. **Refunds.** Once chain B's median time passes `tB` and lock B is unclaimed, refund B is
    published. Once chain A's median time passes `tA` and lock A is unspent, refund A is.
 
@@ -77,8 +84,10 @@ signed. On XBT every signature uses hash type `0x21` (unified sighash); on the S
   `tA` by chain A. If chain B stalls for 18 h while chain A does not, T can refund A and still
   claim B. Miners may also stamp blocks up to 2 h ahead; the 3 h margin in step 4 covers that.
 - **[U2] A transaction with a fee fixed up to 48 h earlier confirms within its window:** claim B
-  within the 3 h or more before `tB`, payout A within the 18 h or more before `tA`. Neither can
-  be fee-bumped by the page; the recipient's own wallet can bump it by spending its output.
+  within the 3 h or more before `tB`, payout A within the 18 h or more before `tA`. For payout
+  A the fee that must suffice is the highest version's, up to 10 times the agreed rate. Claim B
+  has one version. Beyond that, the recipient's own wallet can bump either by spending its
+  output.
 - **[U3] At least two of three explorers per chain tell the truth and answer,** and no reorg
   is deeper than `CA` / `CB`. A deeper reorg of lock A after S has locked, or of lock B after T
   has claimed, breaks the property.

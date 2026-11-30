@@ -1,0 +1,127 @@
+//! Signatures as the chains require them: strict DER, this chain's hash type byte on the end,
+//! and nothing else accepted. `InvalidSignature` means the bytes were refused before any
+//! arithmetic; `WrongSignature` means they were well formed and did not verify.
+
+use bitcoin::hashes::{sha256, Hash};
+use lazswap_taker::sign::{self, Chain, Error};
+
+const KEY: [u8; 32] = [7; 32];
+
+fn msg(n: u32) -> [u8; 32] {
+    sha256::Hash::hash(&n.to_le_bytes()).to_byte_array()
+}
+
+/// A signature from an encoding of r and an encoding of s (each with its 02 tag and length).
+fn sig(r: &[u8], s: &[u8], chain: Chain) -> Vec<u8> {
+    let mut out = vec![0x30, (r.len() + s.len()) as u8];
+    out.extend_from_slice(r);
+    out.extend_from_slice(s);
+    out.push(chain.hash_type());
+    out
+}
+
+fn int(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x02, bytes.len() as u8];
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn verdict(bytes: &[u8]) -> Error {
+    Chain::Btc.verify(&sign::pubkey(&KEY).unwrap(), &msg(0), bytes).unwrap_err()
+}
+
+#[test]
+fn a_signature_is_for_one_chain() {
+    let pubkey = sign::pubkey(&KEY).unwrap();
+    for (chain, other) in [(Chain::Btc, Chain::Xbt), (Chain::Xbt, Chain::Btc)] {
+        let s = chain.sign(&KEY, &msg(1)).unwrap();
+        assert_eq!(*s.last().unwrap(), chain.hash_type());
+        assert_eq!(chain.verify(&pubkey, &msg(1), &s), Ok(()));
+        assert_eq!(chain.verify(&pubkey, &msg(2), &s), Err(Error::WrongSignature));
+        assert_eq!(chain.verify(&sign::pubkey(&[8; 32]).unwrap(), &msg(1), &s), Err(Error::WrongSignature));
+        // The same signature offered to the other chain, or with the byte missing or changed.
+        assert_eq!(other.verify(&pubkey, &msg(1), &s), Err(Error::InvalidSignature));
+        assert_eq!(chain.verify(&pubkey, &msg(1), &s[..s.len() - 1]), Err(Error::InvalidSignature));
+        let mut any = s.clone();
+        *any.last_mut().unwrap() = 0x81;
+        assert_eq!(chain.verify(&pubkey, &msg(1), &any), Err(Error::InvalidSignature));
+        assert_eq!(chain.verify(&pubkey, &msg(1), &[]), Err(Error::InvalidSignature));
+    }
+    assert_eq!((Chain::Btc.hash_type(), Chain::Xbt.hash_type()), (0x01, 0x21));
+}
+
+#[test]
+fn what_this_code_signs_is_minimal_and_low_s() {
+    let pubkey = sign::pubkey(&KEY).unwrap();
+    let mut short = 0;
+    for n in 0..3000 {
+        let s = Chain::Xbt.sign(&KEY, &msg(n)).unwrap();
+        assert_eq!(Chain::Xbt.verify(&pubkey, &msg(n), &s), Ok(()), "{n}");
+        let (r_len, s_len) = (usize::from(s[3]), usize::from(s[5 + usize::from(s[3])]));
+        assert_eq!(s.len(), 6 + r_len + s_len + 1);
+        assert!(s_len <= 32, "s is in the lower half, so it never needs a pad byte");
+        // A value with leading zero bytes is written without them.
+        if r_len < 32 || s_len < 32 {
+            short += 1;
+        }
+        for at in [4, 6 + r_len] {
+            assert!(s[at] != 0 || s[at + 1] >= 0x80, "no padding that is not needed ({n})");
+        }
+    }
+    assert!(short > 5, "some of 3000 signatures have a short value: {short}");
+}
+
+#[test]
+fn only_strict_der_is_read() {
+    let one = int(&[1]);
+    // Well formed, and the smallest there is: read, then found not to verify.
+    assert_eq!(verdict(&sig(&one, &one, Chain::Btc)), Error::WrongSignature);
+    // The largest: two 33-byte values, each a pad byte and 32 bytes with the top bit set.
+    let mut big = vec![0u8, 0x80];
+    big.extend_from_slice(&[0; 30]);
+    big.push(1);
+    assert_eq!(sig(&int(&big), &int(&big), Chain::Btc).len(), 73);
+    assert_eq!(verdict(&sig(&int(&big), &int(&big), Chain::Btc)), Error::WrongSignature);
+    assert_eq!(verdict(&sig(&int(&[0, 0x80]), &one, Chain::Btc)), Error::WrongSignature, "a pad byte that is needed");
+    assert_eq!(verdict(&sig(&int(&[0x7f]), &int(&[0x7f; 32]), Chain::Btc)), Error::WrongSignature);
+
+    let refused = |r: &[u8], s: &[u8], why: &str| {
+        assert_eq!(verdict(&sig(r, s, Chain::Btc)), Error::InvalidSignature, "{why}");
+        assert_eq!(verdict(&sig(s, r, Chain::Btc)), Error::InvalidSignature, "{why}, as s");
+    };
+    refused(&int(&[0]), &one, "zero");
+    refused(&int(&[]), &one, "no bytes");
+    refused(&int(&[0x80]), &one, "negative");
+    refused(&int(&[0xff; 32]), &one, "negative, 32 bytes");
+    refused(&int(&[0, 1]), &one, "a pad byte that is not needed");
+    refused(&int(&[0, 0x7f, 1]), &one, "a pad byte that is not needed");
+    refused(&int(&[0, 0]), &one, "padded zero");
+    refused(&int(&[1; 33]), &one, "33 bytes with no pad");
+    refused(&int(&[0; 34]), &one, "34 bytes");
+    let mut over = vec![0u8];
+    over.extend_from_slice(&[0xff; 32]);
+    refused(&int(&over), &one, "not below the group order");
+    refused(&[0x03, 1, 1], &one, "another tag");
+    refused(&[0x02, 5, 1], &one, "a length past the end");
+    refused(&[0x02], &one, "cut short");
+
+    let good = sig(&one, &one, Chain::Btc);
+    let changed = |f: &dyn Fn(&mut Vec<u8>)| {
+        let mut s = good.clone();
+        f(&mut s);
+        verdict(&s)
+    };
+    assert_eq!(changed(&|s| s[0] = 0x31), Error::InvalidSignature);
+    assert_eq!(changed(&|s| s[1] += 1), Error::InvalidSignature);
+    assert_eq!(changed(&|s| s[1] -= 1), Error::InvalidSignature);
+    assert_eq!(changed(&|s| s.insert(8, 0)), Error::InvalidSignature, "a byte after the two values");
+    assert_eq!(changed(&|s| { s.insert(8, 0); s[1] += 1 }), Error::InvalidSignature, "the same, counted in the length");
+    assert_eq!(changed(&|s| { s.truncate(5); s[1] = 3; s.push(1) }), Error::InvalidSignature, "one value only");
+    // Over 72 bytes of DER is refused whatever it holds.
+    let mut long = vec![0x30, 71];
+    long.extend_from_slice(&int(&big));
+    long.extend_from_slice(&int(&big));
+    long.extend_from_slice(&[0x02, 0x01]);
+    long.push(0x01);
+    assert_eq!(verdict(&long), Error::InvalidSignature);
+}

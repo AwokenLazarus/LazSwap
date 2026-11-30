@@ -8,12 +8,11 @@
 use bitcoin::{ScriptBuf, Transaction};
 use serde::{Deserialize, Serialize};
 
-use crate::adaptor;
+use crate::curve;
 use crate::ecdsa_adaptor::{self, ADAPTOR_SIG_LEN};
-use crate::protocol::FeeTerms;
 use crate::sign::{self, Chain};
 use crate::swap2;
-use crate::swap_tx::ServiceFee;
+use crate::swap2::ServiceFee;
 use crate::wallet::{self, Utxo};
 
 /// How long the taker's coin stays locked if the seller never answers.
@@ -32,8 +31,21 @@ pub const CLAIM_MARGIN_SECS: u32 = 3 * 3600;
 pub const CLOCK_SLACK_SECS: u32 = 2 * 3600;
 /// Bounds on the mining fee rate of the swap's own transactions, in sats per 1000 vbytes.
 pub const FEE_RATE_RANGE: std::ops::RangeInclusive<u64> = 1_000..=1_000_000;
+/// The seller's payout is signed at the agreed fee rate and again at each of these multiples of
+/// it, so that whoever finishes the swap can replace a payout that is not confirming with one
+/// that pays more. A step is left out if its rate is over the range or its fee would be more
+/// than a tenth of the coin. The higher fee comes out of the seller's payout.
+pub const PAYOUT_BUMPS: [u64; 2] = [3, 10];
 /// The smallest amount either side may swap.
 pub const MIN_AMOUNT: u64 = 20_000;
+
+/// The service's cut of coin A: `ppm` millionths, at least `min_sats`, paid to `script`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeeTerms {
+    pub ppm: u64,
+    pub min_sats: u64,
+    pub script: ScriptBuf,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terms {
@@ -94,8 +106,8 @@ impl From<sign::Error> for Error {
         Error::Sign(e)
     }
 }
-impl From<adaptor::Error> for Error {
-    fn from(e: adaptor::Error) -> Self {
+impl From<curve::Error> for Error {
+    fn from(e: curve::Error) -> Self {
         Error::Sign(sign::Error::Adaptor(e))
     }
 }
@@ -137,6 +149,9 @@ pub struct Take {
     pub lock_a_tx: Transaction,
     /// The taker's signature on the payout of lock A to the seller.
     pub claim_a_esig: Esig,
+    /// The same for the payout at each higher fee of the ladder ([`PAYOUT_BUMPS`]).
+    #[serde(default)]
+    pub claim_a_bumps: Vec<Esig>,
 }
 
 /// Seller to taker, once the seller's lock is published.
@@ -166,9 +181,22 @@ pub struct Finisher {
     pub claim_a_esig: Esig,
     #[serde(with = "crate::hexser")]
     pub claim_a_sig_s: Vec<u8>,
+    /// The same payout at each higher fee of the ladder, lowest first.
+    #[serde(default)]
+    pub bumps: Vec<Bump>,
     pub lock_b_tx: Transaction,
     pub lock_b_script: ScriptBuf,
     pub claim_b_esig: Esig,
+}
+
+/// The seller's payout at one higher fee: the transaction and both parties' signatures on it,
+/// the taker's still encrypted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bump {
+    pub claim_a_tx: Transaction,
+    pub claim_a_esig: Esig,
+    #[serde(with = "crate::hexser")]
+    pub claim_a_sig_s: Vec<u8>,
 }
 
 fn pay_to(script: &ScriptBuf, what: &'static str) -> Result<(), Error> {
@@ -189,6 +217,39 @@ fn coin_a(terms: &Terms, kt: &[u8; 33], listing: &Listing, refund_a_time: u32, l
     let claim = swap2::claim_tx(lock_a_tx, &script, listing.recv_a.clone(), terms.fee_rate_a, terms.service_fee()?.as_ref())?;
     let hash = terms.chain_a.sighash_p2wsh(&claim, &script, value)?;
     Ok((script, claim, hash))
+}
+
+/// The payout of lock A at each higher fee of the ladder, with what a signature on it signs.
+/// Both parties compute this from the terms and the lock alone, and must agree.
+fn bumps_a(terms: &Terms, script: &ScriptBuf, listing: &Listing, lock_a_tx: &Transaction) -> Result<Vec<(Transaction, [u8; 32])>, Error> {
+    let service_fee = terms.service_fee()?;
+    let mut out = Vec::new();
+    for times in PAYOUT_BUMPS {
+        let rate = terms.fee_rate_a.saturating_mul(times);
+        if !FEE_RATE_RANGE.contains(&rate) {
+            continue;
+        }
+        let Ok(claim) = swap2::claim_tx(lock_a_tx, script, listing.recv_a.clone(), rate, service_fee.as_ref()) else { continue };
+        let paid: u64 = claim.output.iter().map(|o| o.value.to_sat()).sum();
+        if terms.amount_a.saturating_sub(paid) > terms.amount_a / 10 {
+            continue;
+        }
+        let hash = terms.chain_a.sighash_p2wsh(&claim, script, terms.amount_a)?;
+        out.push((claim, hash));
+    }
+    Ok(out)
+}
+
+/// Checks the taker's encrypted signatures on the ladder: one for each step, no more, no fewer.
+fn check_bumps(terms: &Terms, script: &ScriptBuf, listing: &Listing, take: &Take) -> Result<Vec<(Transaction, [u8; 32])>, Error> {
+    let ladder = bumps_a(terms, script, listing, &take.lock_a_tx)?;
+    if ladder.len() != take.claim_a_bumps.len() {
+        return Err(Error::Refused("the taker's signatures for higher fees"));
+    }
+    for ((_, hash), esig) in ladder.iter().zip(&take.claim_a_bumps) {
+        ecdsa_adaptor::verify(&esig.0, &take.kt, hash, &take.y).map_err(|_| Error::Refused("the taker's signatures for higher fees"))?;
+    }
+    Ok(ladder)
 }
 
 /// Lock B, its payout to the taker and what a signature on that signs.
@@ -252,10 +313,15 @@ impl Taker {
     /// the taker's refund, signed, valid from the refund time.
     pub fn take(&self, lock_a_tx: &Transaction) -> Result<(Take, Transaction), Error> {
         let kt = sign::pubkey(&self.kt)?;
-        let (_, _, hash) = coin_a(&self.terms, &kt, &self.listing, self.refund_a_time, lock_a_tx)?;
-        let esig = ecdsa_adaptor::encrypt(&self.kt, &sign::pubkey(&self.y)?, &hash, None)?;
+        let y = sign::pubkey(&self.y)?;
+        let (script, _, hash) = coin_a(&self.terms, &kt, &self.listing, self.refund_a_time, lock_a_tx)?;
+        let esig = ecdsa_adaptor::encrypt(&self.kt, &y, &hash, None)?;
+        let mut claim_a_bumps = Vec::new();
+        for (_, hash) in bumps_a(&self.terms, &script, &self.listing, lock_a_tx)? {
+            claim_a_bumps.push(Esig(ecdsa_adaptor::encrypt(&self.kt, &y, &hash, None)?));
+        }
         let refund = self.refund(lock_a_tx)?;
-        let take = Take { kt, y: sign::pubkey(&self.y)?, recv_b: self.recv_b.clone(), refund_a_time: self.refund_a_time, lock_a_tx: lock_a_tx.clone(), claim_a_esig: Esig(esig) };
+        let take = Take { kt, y, recv_b: self.recv_b.clone(), refund_a_time: self.refund_a_time, lock_a_tx: lock_a_tx.clone(), claim_a_esig: Esig(esig), claim_a_bumps };
         Ok((take, refund))
     }
 
@@ -280,7 +346,7 @@ impl Taker {
         let kt = sign::pubkey(&self.kt)?;
         let (script, mut claim, hash) = coin_b(&self.terms, &kt, &self.listing.ks, &self.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
         ecdsa_adaptor::verify(&locked.claim_b_esig.0, &self.listing.ks, &hash, &sign::pubkey(&self.y)?).map_err(|_| Error::Refused("the seller's signature"))?;
-        let sig_s = self.terms.chain_b.decrypt_std(&self.y, &locked.claim_b_esig.0)?;
+        let sig_s = self.terms.chain_b.decrypt(&self.y, &locked.claim_b_esig.0)?;
         let sig_t = self.terms.chain_b.sign(&self.kt, &hash)?;
         claim.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, &sig_s, &script);
         Ok(claim)
@@ -348,6 +414,10 @@ impl Seller {
         let listing = self.listing()?;
         let (lock_a_script, claim_a_tx, claim_a_hash) = coin_a(&self.terms, &take.kt, &listing, take.refund_a_time, &take.lock_a_tx)?;
         ecdsa_adaptor::verify(&take.claim_a_esig.0, &take.kt, &claim_a_hash, &take.y).map_err(|_| Error::Refused("the taker's signature"))?;
+        let mut bumps = Vec::new();
+        for ((claim_a_tx, hash), esig) in check_bumps(&self.terms, &lock_a_script, &listing, take)?.into_iter().zip(&take.claim_a_bumps) {
+            bumps.push(Bump { claim_a_tx, claim_a_esig: esig.clone(), claim_a_sig_s: self.terms.chain_a.sign(&self.ks, &hash)? });
+        }
 
         let refund_b_time = now.checked_add(SELLER_LOCK_SECS).ok_or(Error::TooLate("not a time"))?;
         let lock_b_script = swap2::lock_script(&take.kt, &ks, &ks, refund_b_time);
@@ -370,6 +440,7 @@ impl Seller {
             claim_a_tx,
             claim_a_esig: take.claim_a_esig.clone(),
             claim_a_sig_s: self.terms.chain_a.sign(&self.ks, &claim_a_hash)?,
+            bumps,
             lock_b_tx: lock_b_tx.clone(),
             lock_b_script,
             claim_b_esig: claim_b_esig.clone(),
@@ -381,8 +452,25 @@ impl Seller {
 
 impl Finisher {
     /// Takes the taker's claim of lock B as seen on chain or in a mempool. Returns the
-    /// transaction that pays lock A to the seller.
+    /// transaction that pays lock A to the seller, at the agreed fee.
     pub fn finish(&self, seen_claim_b: &Transaction) -> Result<Transaction, Error> {
+        let y = self.secret(seen_claim_b)?;
+        self.payout(&y, &self.claim_a_tx, &self.claim_a_esig, &self.claim_a_sig_s)
+    }
+
+    /// The same, followed by the payout at each higher fee of the ladder. They spend the same
+    /// coin, so at most one confirms; a later one is for replacing an earlier one that is not
+    /// confirming. A higher step that does not check out is left out: the agreed payout must
+    /// never be held back by a fault in an extra.
+    pub fn finish_all(&self, seen_claim_b: &Transaction) -> Result<Vec<Transaction>, Error> {
+        let y = self.secret(seen_claim_b)?;
+        let mut out = vec![self.payout(&y, &self.claim_a_tx, &self.claim_a_esig, &self.claim_a_sig_s)?];
+        out.extend(self.bumps.iter().filter_map(|b| self.payout(&y, &b.claim_a_tx, &b.claim_a_esig, &b.claim_a_sig_s).ok()));
+        Ok(out)
+    }
+
+    /// The taker's secret, from its claim of lock B.
+    fn secret(&self, seen_claim_b: &Transaction) -> Result<[u8; 32], Error> {
         let (outpoint, _) = swap2::locked(&self.lock_b_tx, &self.lock_b_script)?;
         let witness = match seen_claim_b.input.as_slice() {
             [only] if only.previous_output == outpoint => &only.witness,
@@ -390,14 +478,17 @@ impl Finisher {
         };
         // The seller's signature is the second of the two, and only a claim carries five items.
         let sig_s = witness.nth(2).filter(|_| witness.len() == 5).ok_or(Error::Refused("not a claim of lock B"))?;
-        let y = self.chain_b.recover_std(&self.y, &self.claim_b_esig.0, sig_s)?;
-        let sig_t = self.chain_a.decrypt_std(&y, &self.claim_a_esig.0)?;
-        // Both signatures are checked here, so that what comes out is known to be valid.
-        let hash = self.chain_a.sighash_p2wsh(&self.claim_a_tx, &self.lock_a_script, self.lock_a_value)?;
+        Ok(self.chain_b.recover(&self.y, &self.claim_b_esig.0, sig_s)?)
+    }
+
+    /// One payout, with both signatures checked, so that what comes out is known to be valid.
+    fn payout(&self, y: &[u8; 32], claim_a_tx: &Transaction, esig: &Esig, sig_s: &[u8]) -> Result<Transaction, Error> {
+        let sig_t = self.chain_a.decrypt(y, &esig.0)?;
+        let hash = self.chain_a.sighash_p2wsh(claim_a_tx, &self.lock_a_script, self.lock_a_value)?;
         self.chain_a.verify(&self.kt, &hash, &sig_t).map_err(|_| Error::Refused("the taker's signature on the payout"))?;
-        self.chain_a.verify(&self.ks, &hash, &self.claim_a_sig_s).map_err(|_| Error::Refused("the seller's signature on the payout"))?;
-        let mut tx = self.claim_a_tx.clone();
-        tx.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, &self.claim_a_sig_s, &self.lock_a_script);
+        self.chain_a.verify(&self.ks, &hash, sig_s).map_err(|_| Error::Refused("the seller's signature on the payout"))?;
+        let mut tx = claim_a_tx.clone();
+        tx.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, sig_s, &self.lock_a_script);
         Ok(tx)
     }
 }
@@ -422,6 +513,7 @@ pub fn check_take(terms: &Terms, listing: &Listing, take: &Take, now: u32) -> Re
     }
     let (script, _, hash) = coin_a(terms, &take.kt, listing, take.refund_a_time, &take.lock_a_tx)?;
     ecdsa_adaptor::verify(&take.claim_a_esig.0, &take.kt, &hash, &take.y).map_err(|_| Error::Refused("the taker's signature"))?;
+    check_bumps(terms, &script, listing, take)?;
     Ok(script.to_p2wsh())
 }
 
@@ -453,6 +545,17 @@ pub fn check_locked(terms: &Terms, listing: &Listing, take: &Take, locked: &Lock
         return Err(Error::Refused("the finisher does not match the swap"));
     }
     terms.chain_a.verify(&listing.ks, &claim_a_hash, &finisher.claim_a_sig_s).map_err(|_| Error::Refused("the seller's signature on the payout"))?;
+    // The ladder: the same steps the take was checked against, each signed by the seller.
+    let ladder = check_bumps(terms, &lock_a_script, listing, take)?;
+    if ladder.len() != finisher.bumps.len() {
+        return Err(Error::Refused("the finisher does not match the swap"));
+    }
+    for (((claim, hash), esig), bump) in ladder.iter().zip(&take.claim_a_bumps).zip(&finisher.bumps) {
+        if bump.claim_a_tx != *claim || bump.claim_a_esig != *esig {
+            return Err(Error::Refused("the finisher does not match the swap"));
+        }
+        terms.chain_a.verify(&listing.ks, hash, &bump.claim_a_sig_s).map_err(|_| Error::Refused("the seller's signature on the payout"))?;
+    }
 
     // The refund: a spend of lock B alone, by the seller's key, not valid before its time.
     let (outpoint, value) = swap2::locked(&locked.lock_b_tx, &lock_b_script)?;

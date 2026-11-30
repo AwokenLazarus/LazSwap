@@ -6,8 +6,8 @@ reveals `y` once its decryption is published.
 
 ## What was there
 
-`taker/src/adaptor.rs` is a port of BasicSwap's `ecdsaotves` C module (their secp256k1 fork,
-`src/modules/ecdsaotves/main_impl.h`). It matches BasicSwap's own library byte for byte on 64
+`taker/src/adaptor.rs` (since deleted; see the git history) was a port of BasicSwap's `ecdsaotves` C module (their secp256k1 fork,
+`src/modules/ecdsaotves/main_impl.h`). It matched BasicSwap's own library byte for byte on 64
 vectors. Its proof that the two nonce points share one secret is a Fiat-Shamir proof whose
 challenge hashes `R1 ‖ R2 ‖ K1 ‖ K2` and nothing else.
 
@@ -27,8 +27,8 @@ In BasicSwap the party that verifies an encrypted signature also supplied the en
 so the signer cannot choose it. In this swap the taker signs *and* chooses `Y`. With `Y` left
 out of the challenge, a signer can fix every other value first and then solve for a `Y` that
 makes the proof pass, while the "signature" decrypts to nothing. A seller who accepted it would
-lock coin B against a payout that can never be made. The attack is reproduced in
-`taker/tests/protocol2_attacks.rs`.
+lock coin B against a payout that can never be made. `taker/tests/protocol2_attacks.rs` makes
+the same move against the published proof and shows it refused.
 
 An interim fix added the signer's key, `Y` and the message to BasicSwap's challenge. That
 closed the attack, but it was a construction of our own, with no outside vectors and no outside
@@ -36,10 +36,9 @@ review.
 
 ## What was decided
 
-**Replaced.** The website's swap now uses the published construction, implemented in
+**Replaced.** The swap uses the published construction, implemented in
 `taker/src/ecdsa_adaptor.rs` in the same 162-byte format as `secp256k1-zkp`. The home-made
-variant is deleted. `adaptor.rs` remains only for BasicSwap compatibility and says where it is
-safe to use.
+variant and the BasicSwap format are both deleted; no other adaptor signature is in the code.
 
 ## What shows the replacement is right
 

@@ -27,7 +27,33 @@ use bitcoin::blockdata::script::{Builder, PushBytes};
 use bitcoin::transaction::Version;
 use bitcoin::{Amount, OutPoint, Script, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
 
-pub use crate::swap_tx::{Error, ServiceFee};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The transaction has no output paying the script.
+    OutputNotFound,
+    /// Nothing is left of the locked coin after the fees.
+    AmountTooLow,
+    /// More than 10%.
+    ServiceFeeTooHigh,
+}
+
+/// The service's cut of a completed swap: an extra output of the payout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceFee {
+    pub script: ScriptBuf,
+    pub value: u64,
+}
+
+impl ServiceFee {
+    /// `ppm` millionths of the locked coin, at least `min_sats`.
+    pub fn of(locked_coin: u64, ppm: u64, min_sats: u64, script: ScriptBuf) -> Result<Self, Error> {
+        if ppm > 100_000 {
+            return Err(Error::ServiceFeeTooHigh);
+        }
+        let value = ((u128::from(locked_coin) * u128::from(ppm) / 1_000_000) as u64).max(min_sats);
+        Ok(Self { script, value })
+    }
+}
 
 fn key(k: &[u8; 33]) -> &PushBytes {
     k.as_slice().try_into().expect("33 bytes")
