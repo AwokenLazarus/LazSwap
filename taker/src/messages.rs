@@ -325,4 +325,35 @@ messages! {
         1 forward_address: Bytes,
         2 message_bytes: Bytes,
     }
+
+    // LazSwap's own: the four messages of a swap between two pages. See `protocol`.
+
+    /// Follower to leader: the follower's keys and where it is paid coin A.
+    SwapInit {
+        1 kaf: Bytes,
+        2 kbsf: Bytes,
+        3 kbsf_proof: Bytes,
+        4 dest_a: Bytes,
+    }
+    /// Leader to follower: the leader's keys, coin A's lock (not yet published) and the
+    /// leader's signature on its refund.
+    SwapAccept {
+        1 kal: Bytes,
+        2 kbsl: Bytes,
+        3 kbsl_proof: Bytes,
+        4 lock_tx: Bytes,
+        5 refund_to: Bytes,
+        6 refund_sig: Bytes,
+    }
+    /// Follower to leader: the follower's signatures on the refund path. With these the
+    /// leader can publish coin A's lock.
+    SwapSigs {
+        1 refund_sig: Bytes,
+        2 refund_spend_esig: Bytes,
+    }
+    /// Leader to follower, once coin B is locked: the leader's encrypted signature on coin A's
+    /// payout.
+    SwapRelease {
+        1 spend_esig: Bytes,
+    }
 }

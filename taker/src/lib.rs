@@ -1,5 +1,6 @@
 //! The taker's side of a LazSwap atomic swap.
 //!
+//! - [`protocol`]: a swap as two parties run it, message by message.
 //! - [`messages`]: the messages the two parties exchange, in BasicSwap's wire format.
 //! - [`sighash`]: the message an XBT signature signs.
 //! - [`sign`]: signing those transactions on either chain.
@@ -8,6 +9,7 @@
 
 pub mod adaptor;
 pub mod messages;
+pub mod protocol;
 pub mod sighash;
 pub mod sign;
 pub mod swap_tx;

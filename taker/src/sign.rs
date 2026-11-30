@@ -157,3 +157,26 @@ pub fn refund_swipe_witness(sig_follower: &[u8], refund_script: &Script) -> Witn
 pub fn p2wpkh_witness(sig: &[u8], pubkey: &[u8; 33]) -> Witness {
     Witness::from_slice(&[sig, &pubkey[..]])
 }
+
+fn key_proof_hash(pubkey: &[u8; 33]) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, HashEngine};
+    let mut engine = sha256::Hash::engine();
+    engine.input(b"LazSwap key share proof");
+    engine.input(pubkey);
+    sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+/// Proof that the maker of a coin B key share knows its secret. Without it a party could offer
+/// a share computed from the other's, and so know the whole shared key from the start.
+pub fn prove_key(key: &[u8; 32]) -> Result<Vec<u8>, Error> {
+    Chain::Btc.sign(key, &key_proof_hash(&pubkey(key)?))
+}
+
+pub fn check_key_proof(pubkey: &[u8; 33], proof: &[u8]) -> Result<(), Error> {
+    Chain::Btc.verify(pubkey, &key_proof_hash(pubkey), proof)
+}
+
+/// A compressed point on the curve.
+pub fn check_pubkey(pubkey: &[u8; 33]) -> Result<(), Error> {
+    adaptor::point(pubkey).map(|_| ()).map_err(|_| Error::InvalidKey)
+}
