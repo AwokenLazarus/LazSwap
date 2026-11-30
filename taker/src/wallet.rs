@@ -83,3 +83,21 @@ pub fn pay(chain: Chain, key: &[u8; 32], utxos: &[Utxo], dest: ScriptBuf, amount
     }
     Ok(tx)
 }
+
+/// Sends every coin in `utxos` at `key`'s address to `dest`, less the mining fee: how a seller
+/// takes back the deposit of a listing nobody took.
+pub fn sweep(chain: Chain, key: &[u8; 32], utxos: &[Utxo], dest: ScriptBuf, fee_rate: u64) -> Result<Transaction, Error> {
+    let total: u64 = utxos.iter().fold(0u64, |sum, u| sum.saturating_add(u.value));
+    // One output, so `pay` is asked for all that is left after the fee of such a transaction.
+    let probe = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: utxos.iter().map(|u| TxIn { previous_output: OutPoint { txid: u.txid, vout: u.vout }, script_sig: ScriptBuf::new(), sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, witness: Witness::new() }).collect(),
+        output: vec![TxOut { value: Amount::ZERO, script_pubkey: dest.clone() }],
+    };
+    let cost = fee(&probe, fee_rate);
+    let amount = total.checked_sub(cost).filter(|a| *a >= DUST).ok_or(Error::Short(cost.saturating_add(DUST).saturating_sub(total)))?;
+    let tx = pay(chain, key, utxos, dest.clone(), amount, fee_rate, dest)?;
+    debug_assert_eq!(tx.output.len(), 1);
+    Ok(tx)
+}

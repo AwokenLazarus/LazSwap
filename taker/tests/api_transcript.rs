@@ -63,6 +63,37 @@ fn a_swap_through_the_json_function() {
     assert!(f_refund_txs["swipe_tx"]["hex"].is_string());
     ok(log, json!({"op": "follower_on_refund_spend", "state": sigs["state"], "seen": refund["refund_spend_tx"]["hex"], "b_lock_tx": b_lock["hex"]}));
 
+    // The website's swap: a seller lists, a taker takes, the seller visits once, the taker
+    // collects and a finisher with no secrets pays the seller. No service fee between users.
+    const NOW: u32 = 1_800_000_000;
+    let terms2 = json!({"chain_a": "btc", "chain_b": "xbt", "amount_a": 30_000, "amount_b": 9_000_000, "fee_rate_a": 5000, "fee_rate_b": 2000, "service_fee": null});
+    ok(log, json!({"op": "terms_check", "terms": terms2}));
+    let seller = ok(log, json!({"op": "seller_new", "terms": terms2, "seed": key(21), "recv_a": l_dest["script"], "refund_b": l_refund["script"]}));
+    assert!(seller["deposit_address"].as_str().unwrap().starts_with("bc1q"));
+    let taker = ok(log, json!({"op": "taker_new", "terms": terms2, "seed": key(22), "listing": seller["listing"], "recv_b": f_dest["script"], "refund_a": f_refund["script"], "now": NOW}));
+    assert_eq!(taker["lock_a_address"].as_str().unwrap().len(), 62, "a P2WSH address to pay from any wallet");
+    // The taker's wallet pays the lock; here a key of the test stands in for that wallet.
+    let lock_a = ok(log, json!({"op": "pay", "chain": "btc", "key": key(5), "utxos": [{"txid": "cc".repeat(32), "vout": 0, "value": 50_000}],
+        "dest": taker["lock_a_script"], "amount": 30_000, "fee_rate": 5000, "change": f_refund["script"]}));
+    let take = ok(log, json!({"op": "taker_take", "state": taker["state"], "lock_a_tx": lock_a["hex"]}));
+    assert_eq!(ok(log, json!({"op": "taker_refund", "state": taker["state"], "lock_a_tx": lock_a["hex"]}))["refund_a_tx"], take["refund_a_tx"]);
+
+    let deposit = json!([{"txid": "dd".repeat(32), "vout": 1, "value": seller["deposit_sats"]}]);
+    let back = ok(log, json!({"op": "seller_withdraw", "state": seller["state"], "utxos": deposit}));
+    assert_eq!(back["txid"].as_str().unwrap().len(), 64, "an untaken listing's deposit can be taken back");
+    let visit = ok(log, json!({"op": "seller_lock", "state": seller["state"], "take": take["take"], "utxos": deposit, "now": NOW + 600}));
+    let again: Value = serde_json::from_str(&call(&json!({"op": "seller_lock", "state": visit["state"], "take": take["take"], "utxos": deposit, "now": NOW + 600}).to_string())).unwrap();
+    assert_eq!(again["error"], "AlreadyLocked");
+
+    let claim = ok(log, json!({"op": "taker_claim", "state": taker["state"], "locked": visit["locked"], "now": NOW + 1200}));
+    assert_eq!(claim["lock_b_txid"], visit["lock_b_tx"]["txid"]);
+    let paid = ok(log, json!({"op": "finish", "finisher": visit["finisher"], "seen": claim["claim_b_tx"]["hex"]}));
+    assert_eq!(paid["claim_a_tx"]["txid"].as_str().unwrap().len(), 64);
+    // Two swaps from two seeds share no key.
+    let other = ok(log, json!({"op": "seller_new", "terms": terms2, "seed": key(23), "recv_a": l_dest["script"], "refund_b": l_refund["script"]}));
+    assert_ne!(other["listing"]["ks"], seller["listing"]["ks"]);
+    assert_ne!(other["deposit_address"], seller["deposit_address"]);
+
     // Errors are replies too.
     let bad: Value = serde_json::from_str(&call(&json!({"op": "address", "address": "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2"}).to_string())).unwrap();
     assert!(bad["error"].as_str().unwrap().contains("segwit"), "{bad}");

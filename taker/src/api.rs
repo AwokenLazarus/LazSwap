@@ -2,8 +2,9 @@
 //!
 //! The page keeps each swap as an opaque `state` string, hands it in with every step and stores
 //! the one that comes back. All bytes are hex. A reply is `{"ok": {...}}` or `{"error": "..."}`.
-//! The steps are those of [`crate::protocol`]; the caller does the networking and reads the
-//! chains.
+//! The website's swap is the `seller_*`, `taker_*` and `finish` operations, the steps of
+//! [`crate::protocol2`]; the `leader_*` and `follower_*` ones are the older BasicSwap-shaped
+//! swap of [`crate::protocol`]. The caller does the networking and reads the chains.
 
 use std::str::FromStr;
 
@@ -13,6 +14,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::protocol::{Follower, Leader, Terms};
+use crate::protocol2;
 use crate::sign::{self, Chain};
 use crate::wallet::{self, Utxo};
 
@@ -62,6 +64,102 @@ fn address_of(script: &ScriptBuf, network: Network) -> Result<String, String> {
     Address::from_script(script, network).map(|a| a.to_string()).map_err(err)
 }
 
+/// One of a swap's secrets, from the swap's random seed. The seed never leaves the page; every
+/// swap has its own, so no key and no `y` is ever used twice.
+fn derive(seed: &[u8; 32], label: &str) -> [u8; 32] {
+    use bitcoin::hashes::{sha256, Hash, HashEngine};
+    let mut engine = sha256::Hash::engine();
+    engine.input(b"LazSwap/seed/v1/");
+    engine.input(label.as_bytes());
+    engine.input(seed);
+    sha256::Hash::from_engine(engine).to_byte_array()
+}
+
+fn script(req: &Value, name: &str) -> Result<ScriptBuf, String> {
+    Ok(ScriptBuf::from(bytes(req, name)?))
+}
+
+/// A seller as the page keeps it: the swap state and the key of its deposit address.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SellerState {
+    seller: protocol2::Seller,
+    #[serde(with = "crate::hexser")]
+    deposit_key: [u8; 32],
+    chain_b: Chain,
+    amount_b: u64,
+    fee_rate_b: u64,
+    refund_b: ScriptBuf,
+}
+
+fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
+    Some((|| -> Reply {
+        match op {
+            "terms_check" => {
+                field::<protocol2::Terms>(req, "terms")?.validate().map_err(err)?;
+                Ok(json!({}))
+            }
+            // A listing: the seller's public part, and the address to fund it at.
+            "seller_new" => {
+                let terms: protocol2::Terms = field(req, "terms")?;
+                let seed: [u8; 32] = fixed(req, "seed")?;
+                let refund_b = script(req, "refund_b")?;
+                let seller = protocol2::Seller::new(terms.clone(), derive(&seed, "ks"), script(req, "recv_a")?, refund_b.clone()).map_err(err)?;
+                let deposit_key = derive(&seed, "deposit");
+                let deposit_script = sign::p2wpkh_script(&sign::pubkey(&deposit_key).map_err(err)?);
+                let listing = seller.listing().map_err(err)?;
+                let state = SellerState { seller, deposit_key, chain_b: terms.chain_b, amount_b: terms.amount_b, fee_rate_b: terms.fee_rate_b, refund_b };
+                Ok(json!({"state": save(&state)?, "listing": listing, "deposit_script": hex::encode(deposit_script.as_bytes()),
+                    "deposit_address": address_of(&deposit_script, network(req)?)?, "deposit_sats": wallet::deposit_for(terms.amount_b, terms.fee_rate_b)}))
+            }
+            // The seller's one visit. `take.lock_a_tx` must be confirmed on chain: the page checks.
+            "seller_lock" => {
+                let mut st: SellerState = state(req)?;
+                let take: protocol2::Take = field(req, "take")?;
+                let utxos: Vec<Utxo> = field(req, "utxos")?;
+                let visit = st.seller.lock(&take, &st.deposit_key, &utxos, field(req, "now")?).map_err(err)?;
+                Ok(json!({"state": save(&st)?, "lock_b_tx": tx_out(&visit.lock_b_tx), "locked": visit.locked, "finisher": visit.finisher, "refund_b_tx": tx_out(&visit.refund_b_tx)}))
+            }
+            // Takes a listing's deposit back to the seller's refund address.
+            "seller_withdraw" => {
+                let st: SellerState = state(req)?;
+                let utxos: Vec<Utxo> = field(req, "utxos")?;
+                Ok(tx_out(&wallet::sweep(st.chain_b, &st.deposit_key, &utxos, st.refund_b.clone(), st.fee_rate_b).map_err(err)?))
+            }
+            "taker_new" => {
+                let terms: protocol2::Terms = field(req, "terms")?;
+                let seed: [u8; 32] = fixed(req, "seed")?;
+                let taker = protocol2::Taker::new(terms.clone(), derive(&seed, "kt"), derive(&seed, "y"), field(req, "listing")?, script(req, "recv_b")?, script(req, "refund_a")?, field(req, "now")?).map_err(err)?;
+                let lock = taker.lock_a_script().map_err(err)?.to_p2wsh();
+                Ok(json!({"state": save(&taker)?, "lock_a_script": hex::encode(lock.as_bytes()), "lock_a_address": address_of(&lock, network(req)?)?, "amount": terms.amount_a}))
+            }
+            // The taker's payment as seen on chain: the message for the seller, and the refund.
+            "taker_take" => {
+                let taker: protocol2::Taker = state(req)?;
+                let (take, refund) = taker.take(&tx(req, "lock_a_tx")?).map_err(err)?;
+                Ok(json!({"take": take, "refund_a_tx": tx_out(&refund)}))
+            }
+            // The refund alone, for a payment that is not the agreed one.
+            "taker_refund" => {
+                let taker: protocol2::Taker = state(req)?;
+                Ok(json!({"refund_a_tx": tx_out(&taker.refund(&tx(req, "lock_a_tx")?).map_err(err)?)}))
+            }
+            "taker_claim" => {
+                let taker: protocol2::Taker = state(req)?;
+                let locked: protocol2::Locked = field(req, "locked")?;
+                Ok(json!({"claim_b_tx": tx_out(&taker.claim(&locked, field(req, "now")?).map_err(err)?), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string()}))
+            }
+            // Pays the seller from the taker's claim. Needs no secret: anyone may run it.
+            "finish" => {
+                let finisher: protocol2::Finisher = field(req, "finisher")?;
+                Ok(json!({"claim_a_tx": tx_out(&finisher.finish(&tx(req, "seen")?).map_err(err)?)}))
+            }
+            other => Err(format!("unknown op: {other}")),
+        }
+    })())
+}
+
+const KNOWN2: [&str; 9] = ["terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_refund", "taker_claim", "finish"];
+
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {
     let reply = serde_json::from_str::<Value>(request).map_err(err).and_then(|req| dispatch(&req));
@@ -74,6 +172,9 @@ pub fn call(request: &str) -> String {
 
 fn dispatch(req: &Value) -> Reply {
     let op: String = field(req, "op")?;
+    if KNOWN2.contains(&op.as_str()) {
+        return dispatch2(&op, req).unwrap_or_else(|| Err(format!("unknown op: {op}")));
+    }
     match op.as_str() {
         // A key's public half and the address coins are sent to. Both chains share the format.
         "key" => {
