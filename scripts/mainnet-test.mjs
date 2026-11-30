@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { loadSwap } from "../web/lazswap.mjs";
 import { Chain, EXPLORERS } from "../web/chain.mjs";
-import { Flow } from "../web/flow.mjs";
+import { Flow, verifier, FINAL } from "../web/flow.mjs";
 
 const API = process.env.LAZSWAP_API || "https://swap.lazarus-xbt.xyz";
 const DIR = process.env.LAZSWAP_TEST_STATE || join(homedir(), ".local/state/lazswap-mainnet-test");
@@ -29,14 +29,16 @@ mkdirSync(DIR, { recursive: true, mode: 0o700 });
 
 const ua = (url, init = {}) => fetch(url, { ...init, headers: { ...(init.headers || {}), "user-agent": "lazswap-test/1" } });
 const swap = await loadSwap(readFileSync(new URL("../web/lazswap.wasm", import.meta.url)));
-const chains = { btc: new Chain(EXPLORERS.btc, { fetchFn: ua }), xbt: new Chain(EXPLORERS.xbt, { fetchFn: ua }) };
+const verifySpend = verifier(swap);
+const chains = { btc: new Chain(EXPLORERS.btc, { fetchFn: ua, verifySpend }), xbt: new Chain(EXPLORERS.xbt, { fetchFn: ua, verifySpend }) };
 
 const keys = Object.fromEntries(readFileSync(WALLET, "utf8").split("\n").filter((l) => l.includes("=")).map((l) => l.trim().split("=")));
 const wallet = { xbt: { key: keys.XBT_KEY }, btc: { key: keys.BTC_KEY } };
 for (const w of Object.values(wallet)) Object.assign(w, swap({ op: "key", key: w.key }));
 
-async function api(method, path, body) {
-  const res = await ua(API + path, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+async function api(method, path, body, token) {
+  const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-lazswap-token": token } : {}) };
+  const res = await ua(API + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const out = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status });
   return out;
@@ -88,12 +90,12 @@ switch (cmd) {
     break;
   }
   case "pay": { const r = await find(taker, args[0]); await walletPay(r.terms.chain_a, r.lock_a_address, r.amount); break; }
-  case "cancel": console.log(line(await seller.cancel(await find(seller, args[0])))); break;
+  case "cancel": console.log(line(await seller.withdraw(await find(seller, args[0])))); break;
   case "show": for (const f of [seller, taker]) for (const r of await f.records()) console.log(line(r)); break;
   case "step":
   case "loop": {
     const rounds = cmd === "loop" ? Number(args[0] || 120) : 1;
-    const final = ["done", "refunded", "cancelled", "expired"];
+    const final = FINAL;
     for (let i = 0; i < rounds; i++) {
       let open = 0;
       for (const f of [seller, taker]) for (const r of await f.records()) {

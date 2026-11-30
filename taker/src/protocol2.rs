@@ -400,3 +400,72 @@ impl Finisher {
         Ok(tx)
     }
 }
+
+/// What anyone can check of a take from public data: that the transaction it names pays the
+/// lock the listing's seller and this taker share, in the agreed amount, with a refund time in
+/// the agreed range, and that the taker's encrypted signature on the seller's payout is real.
+/// The server runs this before it lets a take hold a listing; the seller's page runs the same
+/// checks again inside [`Seller::lock`]. Returns the lock's output script.
+pub fn check_take(terms: &Terms, listing: &Listing, take: &Take, now: u32) -> Result<ScriptBuf, Error> {
+    terms.validate()?;
+    sign::check_pubkey(&listing.ks).map_err(|_| Error::Refused("the seller's key"))?;
+    sign::check_pubkey(&take.kt).map_err(|_| Error::Refused("the taker's key"))?;
+    sign::check_pubkey(&take.y).map_err(|_| Error::Refused("the taker's point"))?;
+    pay_to(&listing.recv_a, "the seller's address")?;
+    pay_to(&take.recv_b, "the taker's address")?;
+    if !is_time(now) || !is_time(take.refund_a_time) || take.refund_a_time < now.saturating_add(SELLER_MIN_LEFT_SECS) {
+        return Err(Error::TooLate("the taker's lock runs out too soon"));
+    }
+    if take.refund_a_time > now.saturating_add(TAKER_LOCK_SECS + CLOCK_SLACK_SECS) {
+        return Err(Error::Refused("the taker's lock runs longer than agreed"));
+    }
+    let (script, _, hash) = coin_a(terms, &take.kt, listing, take.refund_a_time, &take.lock_a_tx)?;
+    adaptor::enc_verify_bound(&take.kt, &take.y, &hash, &take.claim_a_esig.0).map_err(|_| Error::Refused("the taker's signature"))?;
+    Ok(script.to_p2wsh())
+}
+
+/// What anyone can check of a seller's visit from public data: the lock it names, the
+/// encrypted signature for the taker, the refund, and that the finisher it left will work.
+/// Returns lock B's output script.
+pub fn check_locked(terms: &Terms, listing: &Listing, take: &Take, locked: &Locked, finisher: &Finisher, refund_b_tx: &Transaction) -> Result<ScriptBuf, Error> {
+    terms.validate()?;
+    if !is_time(locked.refund_b_time) || locked.refund_b_time.saturating_add(SELLER_MIN_LEFT_SECS - SELLER_LOCK_SECS) > take.refund_a_time {
+        return Err(Error::Refused("the seller's lock runs out too close to the taker's"));
+    }
+    let (lock_b_script, _, claim_b_hash) = coin_b(terms, &take.kt, &listing.ks, &take.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
+    adaptor::enc_verify_bound(&listing.ks, &take.y, &claim_b_hash, &locked.claim_b_esig.0).map_err(|_| Error::Refused("the seller's signature"))?;
+
+    let (lock_a_script, claim_a_tx, claim_a_hash) = coin_a(terms, &take.kt, listing, take.refund_a_time, &take.lock_a_tx)?;
+    let same = finisher.chain_a == terms.chain_a
+        && finisher.chain_b == terms.chain_b
+        && finisher.y == take.y
+        && finisher.kt == take.kt
+        && finisher.ks == listing.ks
+        && finisher.lock_a_script == lock_a_script
+        && finisher.lock_a_value == terms.amount_a
+        && finisher.claim_a_tx == claim_a_tx
+        && finisher.claim_a_esig == take.claim_a_esig
+        && finisher.lock_b_tx == locked.lock_b_tx
+        && finisher.lock_b_script == lock_b_script
+        && finisher.claim_b_esig == locked.claim_b_esig;
+    if !same {
+        return Err(Error::Refused("the finisher does not match the swap"));
+    }
+    terms.chain_a.verify(&listing.ks, &claim_a_hash, &finisher.claim_a_sig_s).map_err(|_| Error::Refused("the seller's signature on the payout"))?;
+
+    // The refund: a spend of lock B alone, by the seller's key, not valid before its time.
+    let (outpoint, value) = swap2::locked(&locked.lock_b_tx, &lock_b_script)?;
+    let input = match refund_b_tx.input.as_slice() {
+        [only] if only.previous_output == outpoint => only,
+        _ => return Err(Error::Refused("the refund does not spend the seller's lock")),
+    };
+    if refund_b_tx.lock_time.to_consensus_u32() != locked.refund_b_time || input.sequence.is_final() {
+        return Err(Error::Refused("the refund's time is not the lock's"));
+    }
+    let mut unsigned = refund_b_tx.clone();
+    unsigned.input[0].witness = bitcoin::Witness::new();
+    let hash = terms.chain_b.sighash_p2wsh(&unsigned, &lock_b_script, value)?;
+    let sig = input.witness.nth(0).ok_or(Error::Refused("the refund is not signed"))?;
+    terms.chain_b.verify(&listing.ks, &hash, sig).map_err(|_| Error::Refused("the refund's signature"))?;
+    Ok(lock_b_script.to_p2wsh())
+}

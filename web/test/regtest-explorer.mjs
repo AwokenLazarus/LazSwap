@@ -47,6 +47,14 @@ export function explorer(rpcUrl, auth, port) {
       if (!e) return null;
       return m[2] === "hex" ? e.tx.hex : status(e);
     }
+    if ((m = path.match(/^\/api\/tx\/([0-9a-f]{64})\/outspends$/))) {
+      const e = all.get(m[1]);
+      if (!e) return null;
+      return e.tx.vout.map((o) => {
+        const by = [...all.values()].find((x) => x.tx.vin.some((i) => i.txid === m[1] && i.vout === o.n));
+        return by ? { spent: true, txid: by.tx.txid, status: status(by) } : { spent: false };
+      });
+    }
     if ((m = path.match(/^\/api\/address\/([a-z0-9]+)\/(utxo|txs)$/))) {
       const mine = (o) => o.scriptPubKey?.address === m[1];
       const spent = new Set();

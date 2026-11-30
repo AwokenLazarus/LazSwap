@@ -5,10 +5,20 @@
 export class MemoryStore {
   constructor() { this.docs = new Map(); this.counters = new Map(); }
   async get(kind, id) { const d = this.docs.get(`${kind}/${id}`); return d ? structuredClone(d) : null; }
-  async put(kind, id, status, doc) { this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated })); }
+  // `from`, when given, lists the statuses the stored document may have for the write to happen.
+  async put(kind, id, status, doc, from = null) {
+    const have = this.docs.get(`${kind}/${id}`);
+    if (from && !(have && from.includes(have.status))) return false;
+    this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated }));
+    return true;
+  }
   async list(kind, statuses, limit = 200) {
     return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status))
       .sort((a, b) => b.updated - a.updated).slice(0, limit).map((d) => structuredClone(d));
+  }
+  // The documents touched longest ago first: how the watchtower takes its turn through them.
+  async oldest(kind, statuses, limit) {
+    return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status)).sort((a, b) => a.updated - b.updated).slice(0, limit).map((d) => structuredClone(d));
   }
   async delete(kind, id) { this.docs.delete(`${kind}/${id}`); }
   // Counts one more event under `key` in the current window; returns the count.
@@ -32,14 +42,25 @@ export class D1Store {
     const row = await this.db.prepare("SELECT body FROM docs WHERE kind = ? AND id = ?").bind(kind, id).first();
     return row ? JSON.parse(row.body) : null;
   }
-  async put(kind, id, status, doc) {
+  async put(kind, id, status, doc, from = null) {
     const body = JSON.stringify({ ...doc, id, kind, status });
+    if (from) {
+      const marks = from.map(() => "?").join(",");
+      const r = await this.db.prepare(`UPDATE docs SET status = ?, updated = ?, body = ? WHERE kind = ? AND id = ? AND status IN (${marks})`).bind(status, doc.updated, body, kind, id, ...from).run();
+      return (r.meta?.changes ?? 0) > 0;
+    }
     await this.db.prepare("INSERT INTO docs (kind, id, status, updated, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET status = excluded.status, updated = excluded.updated, body = excluded.body")
       .bind(kind, id, status, doc.updated, body).run();
+    return true;
   }
   async list(kind, statuses, limit = 200) {
     const marks = statuses.map(() => "?").join(",");
     const { results } = await this.db.prepare(`SELECT body FROM docs WHERE kind = ? AND status IN (${marks}) ORDER BY updated DESC LIMIT ?`).bind(kind, ...statuses, limit).all();
+    return results.map((r) => JSON.parse(r.body));
+  }
+  async oldest(kind, statuses, limit) {
+    const marks = statuses.map(() => "?").join(",");
+    const { results } = await this.db.prepare(`SELECT body FROM docs WHERE kind = ? AND status IN (${marks}) ORDER BY updated ASC LIMIT ?`).bind(kind, ...statuses, limit).all();
     return results.map((r) => JSON.parse(r.body));
   }
   async delete(kind, id) { await this.db.prepare("DELETE FROM docs WHERE kind = ? AND id = ?").bind(kind, id).run(); }

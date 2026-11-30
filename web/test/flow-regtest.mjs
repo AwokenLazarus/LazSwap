@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { loadSwap } from "../lazswap.mjs";
 import { Chain } from "../chain.mjs";
-import { Flow } from "../flow.mjs";
+import { Flow, verifier } from "../flow.mjs";
 import { explorer } from "./regtest-explorer.mjs";
 import { MemoryStore } from "../../server/src/store.mjs";
 import { handle, HttpError } from "../../server/src/api.mjs";
@@ -21,7 +21,8 @@ for (const [name, port] of [["btc", 18100], ["xbt", 18200]]) {
 }
 const rpc = (chain, method, params) => nodes[chain][0].rpc(method, params);
 const mine = async (chain, n = 1) => rpc(chain, "generatetoaddress", [n, await rpc(chain, "getnewaddress")]);
-const chains = () => ({ btc: new Chain(nodes.btc.map((e) => e.base)), xbt: new Chain(nodes.xbt.map((e) => e.base)) });
+const verifySpend = verifier(swap);
+const chains = () => ({ btc: new Chain(nodes.btc.map((e) => e.base), { verifySpend }), xbt: new Chain(nodes.xbt.map((e) => e.base), { verifySpend }) });
 
 // Node clocks may have been moved ahead by earlier tests: everyone here reads the chains' time.
 const tipTime = async () => Math.max(...await Promise.all(["btc", "xbt"].map(async (c) => (await rpc(c, "getblockchaininfo")).time)));
@@ -36,9 +37,8 @@ async function advance(to) {
 function party(server) {
   const mem = new Map();
   const store = { get: async (k) => structuredClone(mem.get(k)), set: async (k, v) => { mem.set(k, structuredClone(v)); }, keys: async () => [...mem.keys()] };
-  const api = async (method, path, body) => {
-    const url = new URL(path, "http://x");
-    try { return await handle(server, method, url.pathname, body ?? null, "test", Object.fromEntries(url.searchParams)); } catch (e) {
+  const api = async (method, path, body, token) => {
+    try { return await handle(server, method, path, body ?? null, "test", token ?? null); } catch (e) {
       if (e instanceof HttpError) throw Object.assign(new Error(e.message), { status: e.status });
       throw e;
     }
@@ -74,8 +74,10 @@ async function run(sell, outcome) {
   let t = await taker.take(listing, { receive: takerGets, refund: takerRefund });
   assert.equal((await taker.api("GET", "/api/listings")).listings[0].status, "reserved");
   await rpc(buy, "sendtoaddress", [t.lock_a_address, t.amount / 1e8]);
+  // Nothing is signed for a payment that is not in a block yet.
   t = await taker.takerStep(t);
-  assert.equal(t.phase, "paid", t.note);
+  assert.equal(t.phase, "pay", t.note);
+  assert.match(t.note, /first confirmation/);
   await mine(buy);
   t = await taker.takerStep(t);
   assert.equal(t.phase, "taken", t.note);
@@ -127,6 +129,10 @@ async function run(sell, outcome) {
   t = await until("the taker collects", async () => { t = await taker.takerStep(t); return t.phase === "claiming" && /on their way/.test(t.note) ? t : null; });
   const report = await watch(server);
   assert.deepEqual(report.errors, []);
+  // One confirmation is not the end for either page; two are.
+  await mine(sell); await mine(buy);
+  t = await taker.takerStep(t);
+  assert.equal(t.phase, "claiming", t.note);
   await mine(sell); await mine(buy);
   t = await taker.takerStep(t);
   assert.equal(t.phase, "done");

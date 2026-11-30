@@ -10,10 +10,12 @@ let swapPromise;
 
 async function environment(env) {
   swapPromise ||= loadSwap(wasm);
+  const swap = await swapPromise;
+  const verifySpend = (hex, txid, vout) => { try { return swap({ op: "spends", tx: hex, txid, vout }).spends ? swap({ op: "txid", tx: hex }).txid : null; } catch { return null; } };
   return {
     store: new D1Store(env.DB),
-    swap: await swapPromise,
-    chains: { btc: new Chain(EXPLORERS.btc), xbt: new Chain(EXPLORERS.xbt) },
+    swap,
+    chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) },
     now: () => Math.floor(Date.now() / 1000),
     network: "main",
     mail: async (to, subject, text) => {
@@ -43,7 +45,7 @@ export default {
         if (!body || typeof body !== "object") throw new HttpError(400, "not an object");
       }
       const ip = request.headers.get("cf-connecting-ip") || "unknown";
-      const out = await handle(await environment(env), request.method, url.pathname, body, ip, Object.fromEntries(url.searchParams));
+      const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"));
       return json(200, out);
     } catch (e) {
       if (e instanceof HttpError) return json(e.status, { error: e.message });

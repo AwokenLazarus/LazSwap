@@ -2,7 +2,7 @@
 // textContent, never as HTML.
 import { loadSwap } from "./lazswap.mjs";
 import { Chain, EXPLORERS } from "./chain.mjs";
-import { Flow, CONFIRMATIONS } from "./flow.mjs";
+import { Flow, CONFIRMATIONS, FINAL, verifier } from "./flow.mjs";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
@@ -14,7 +14,6 @@ const NAME = { xbt: "XBT", btc: "BTC" };
 const EXPLORER = { xbt: "https://mempool.lazarus-xbt.xyz", btc: "https://mempool.space" };
 // Beta limits, in sats of each coin: about 250 dollars.
 const CAP = { xbt: 120_000_000, btc: 400_000 };
-const FINAL = ["done", "refunded", "cancelled", "expired"];
 
 const coins = (sats) => (sats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "");
 function sats(text) {
@@ -37,11 +36,19 @@ const store = {
   keys: async () => Object.keys(localStorage).filter((k) => k.startsWith("lazswap/")).map((k) => k.slice(8)),
 };
 
-async function api(method, path, body) {
-  const res = await fetch(path, { method, headers: body ? { "content-type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+// A party's token goes in a header, never in the URL.
+async function api(method, path, body, token) {
+  const headers = { ...(body ? { "content-type": "application/json" } : {}), ...(token ? { "x-lazswap-token": token } : {}) };
+  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined, cache: "no-store" });
   const out = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
   if (!res.ok) throw Object.assign(new Error(out.error || `HTTP ${res.status}`), { status: res.status });
   return out;
+}
+
+// One step of one swap at a time, across every tab of this browser: two tabs must never both
+// sign for the same swap.
+function exclusive(id, fn) {
+  return navigator.locks ? navigator.locks.request(`lazswap/${id}`, fn) : fn();
 }
 
 let flow;
@@ -89,7 +96,8 @@ function takeForm(l) {
     const out = form.querySelector(".out"), btn = form.querySelector("button");
     btn.disabled = true; out.className = "out"; out.textContent = "Working…";
     try {
-      await flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim() });
+      await exclusive(l.id, () => flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim() }));
+      await backup();
       $("take").hidden = true;
       show("mine");
     } catch (err) { out.className = "out bad"; out.textContent = err.message; btn.disabled = false; }
@@ -110,6 +118,7 @@ $("sell-form").addEventListener("submit", async (e) => {
     const amount = sats(f.amount.value), want = sats(f.want.value);
     if (amount > CAP[sell] || want > CAP[other]) throw new Error(`During the beta a listing is limited to ${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} BTC.`);
     await flow.list({ sell, amount, want, receive: f.receive.value.trim(), refund: f.refund.value.trim() });
+    await backup();
     f.reset(); out.textContent = "";
     show("mine");
   } catch (err) { out.className = "out bad"; out.textContent = err.message; }
@@ -138,7 +147,7 @@ function card(r) {
   if (r.role === "seller" && r.phase === "listed" && !r.funded) c.append(payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet to`, r.deposit_address, r.deposit_sats, t.chain_b));
   if (r.role === "taker" && r.phase === "pay") {
     c.append(payBox(`Pay from your ${NAME[t.chain_a]} wallet, exactly this amount, to`, r.lock_a_address, r.amount, t.chain_a));
-    c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}. Pay before then, or not at all.` }));
+    c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}, and longer once your payment is seen. Pay now, in one payment of exactly this amount, and do not replace or speed up the payment afterwards. Keep this page open until it says the seller has been told.` }));
   }
   if (r.twin) c.append(el("div", { className: "warnbox", textContent: `Warning: the coins you paid with also exist on the ${NAME[t.chain_a === "xbt" ? "btc" : "xbt"]} chain, where this payment can be repeated by anyone. Keep your backup: it is needed to recover them there.` }));
   const links = el("p", { className: "small" });
@@ -148,16 +157,21 @@ function card(r) {
   if (r.payout_txid) links.append(txLink(t.chain_a, r.payout_txid, "payout to seller"), " · ");
   links.append(`listing ${r.id}`);
   c.append(links);
-  if (r.refund_time) c.append(el("p", { className: "small", textContent: `If it stops here, the refund becomes valid about ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}.` }));
+  if (r.refund_time && !FINAL.includes(r.phase)) c.append(el("p", { className: "small", textContent: `If it stops here, your refund becomes valid about ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}.` }));
+  if (r.role === "taker" && r.phase === "taken") c.append(el("p", { className: "small", textContent: "When the seller locks their coins this page collects them for you. Keep it open, or come back within a few hours of the seller's answer: the collection has to happen within about nine hours of it." }));
   const actions = el("p", {});
   if (r.refund_tx) {
     const b = el("button", { textContent: "Save safety file" });
     b.addEventListener("click", () => download(`lazswap-safety-${r.id}.json`, flow.safetyFile(r)));
     actions.append(b, " ");
   }
-  if (r.role === "seller" && r.phase === "listed") {
-    const b = el("button", { textContent: "Cancel and take my deposit back" });
-    b.addEventListener("click", async () => { b.disabled = true; try { await flow.cancel(r); } catch (e) { status(e.message, true); } drawMine(); });
+  if (r.role === "seller" && !["taken", "locking", "locked", "done", "refunded"].includes(r.phase)) {
+    const b = el("button", { textContent: r.phase === "listed" ? "Cancel and take my deposit back" : "Take back what is at the deposit address" });
+    b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { await exclusive(r.id, async () => flow.withdraw(await store.get(`swap/${r.id}`))); } catch (e) { status(e.message, true); }
+      drawMine();
+    });
     actions.append(b);
   }
   if (actions.childNodes.length) c.append(actions);
@@ -172,7 +186,13 @@ async function drawMine() {
   $("mine").replaceChildren(...(recs.length ? recs.map(card) : [el("p", { className: "lead", textContent: "Nothing yet." })]));
 }
 
-$("export").addEventListener("click", async () => download(`lazswap-backup-${new Date().toISOString().slice(0, 10)}.json`, { lazswap_backup: 1, records: await flow.records() }));
+// The backup holds the keys of every swap in this browser. It is offered after each new
+// listing or take, before any coin is sent.
+async function backup() {
+  download(`lazswap-backup-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.json`, { lazswap_backup: 1, records: await flow.records() });
+  status("A backup file was just saved to your downloads. Keep it until the swap is finished: it is the only copy of your swap outside this browser.");
+}
+$("export").addEventListener("click", backup);
 $("import").addEventListener("change", async (e) => {
   try {
     const data = JSON.parse(await e.target.files[0].text());
@@ -190,26 +210,45 @@ $("import").addEventListener("change", async (e) => {
 
 // ---- the timer: every open swap moves one step
 
+// Runs in hidden tabs too (browsers slow it down there, they do not stop it).
 let busy = false;
 async function tick() {
-  if (busy || document.hidden) return;
+  if (busy) return;
   busy = true;
   try {
-    for (const r of await flow.records()) {
-      if (FINAL.includes(r.phase)) continue;
-      try { await flow.step(r); } catch (e) { r.note = `Waiting: ${e.message}`; await flow.save(r); }
+    for (const listed of await flow.records()) {
+      if (FINAL.includes(listed.phase)) continue;
+      await exclusive(listed.id, async () => {
+        // Read again inside the lock: another tab may have moved it on.
+        const r = await store.get(`swap/${listed.id}`);
+        if (!r || FINAL.includes(r.phase)) return;
+        try { await flow.step(r); } catch (e) { r.note = `Waiting: ${e.message}`; await flow.save(r); }
+      });
     }
     await drawMine();
   } finally { busy = false; }
 }
 
+// ---- not open yet: visitors can look, only the operator's test browser can act
+
+const OPEN = false;
+const operator = () => OPEN || location.hash === "#operator" || localStorage.getItem("lazswap/operator") === "1";
+function gate() {
+  if (operator()) { try { localStorage.setItem("lazswap/operator", "1"); } catch {} return; }
+  document.querySelector(".tag").textContent = "Preview · not open yet";
+  for (const b of document.querySelectorAll("#sell-form button, #board button")) { b.disabled = true; b.title = "LazSwap is still being tested and is not open yet."; }
+}
+new MutationObserver(gate).observe(document.getElementById("board"), { childList: true, subtree: true });
+
 // ---- start
 
 try {
   const swap = await loadSwap("/app/lazswap.wasm");
-  flow = new Flow({ swap, chains: { btc: new Chain(EXPLORERS.btc), xbt: new Chain(EXPLORERS.xbt) }, api, store });
+  const verifySpend = verifier(swap);
+  flow = new Flow({ swap, chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) }, api, store });
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-  status(`Ready. Payments count after ${CONFIRMATIONS.xbt} confirmations on XBT and ${CONFIRMATIONS.btc} on BTC.`);
+  status(operator() ? `Ready. Payments count after ${CONFIRMATIONS.xbt} confirmations on XBT and ${CONFIRMATIONS.btc} on BTC.` : "LazSwap is still being tested and is not open yet. You can look around; listing and taking are switched off.");
+  gate();
   // swap.lazarus-xbt.xyz/#check shows whether this browser reaches the explorers and agrees
   // with them on the time.
   if (location.hash === "#check") {

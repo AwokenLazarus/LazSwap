@@ -153,6 +153,18 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let locked: protocol2::Locked = field(req, "locked")?;
                 Ok(json!({"claim_b_tx": tx_out(&taker.claim(&locked, field(req, "now")?).map_err(err)?), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string()}))
             }
+            // The public checks of a take and of a seller's visit, as the server runs them.
+            "take_check" => {
+                let take: protocol2::Take = field(req, "take")?;
+                let spk = protocol2::check_take(&field(req, "terms")?, &field(req, "listing")?, &take, field(req, "now")?).map_err(err)?;
+                Ok(json!({"lock_a_script": hex::encode(spk.as_bytes()), "lock_a_txid": take.lock_a_tx.compute_txid().to_string(), "refund_a_time": take.refund_a_time}))
+            }
+            "locked_check" => {
+                let locked: protocol2::Locked = field(req, "locked")?;
+                let spk = protocol2::check_locked(&field(req, "terms")?, &field(req, "listing")?, &field(req, "take")?, &locked, &field(req, "finisher")?, &tx(req, "refund_b_tx")?).map_err(err)?;
+                Ok(json!({"lock_b_script": hex::encode(spk.as_bytes()), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string(), "refund_b_time": locked.refund_b_time,
+                    "refund_b_txid": tx(req, "refund_b_tx")?.compute_txid().to_string()}))
+            }
             // Pays the seller from the taker's claim. Needs no secret: anyone may run it.
             "finish" => {
                 let finisher: protocol2::Finisher = field(req, "finisher")?;
@@ -163,7 +175,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
     })())
 }
 
-const KNOWN2: [&str; 10] = ["terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_claim", "finish"];
+const KNOWN2: [&str; 12] = ["take_check", "locked_check", "terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_claim", "finish"];
 
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {
@@ -206,6 +218,8 @@ fn dispatch(req: &Value) -> Reply {
         }
         // A transaction as it travels inside a message (JSON): its id and its bytes.
         "tx_of" => Ok(tx_out(&field::<Transaction>(req, "tx")?)),
+        // How a transaction's first input is shaped: used to tell a claim from a refund.
+        "witness_items" => Ok(json!({"items": tx(req, "tx")?.input.first().map_or(0, |i| i.witness.len())})),
         "txid" => Ok(json!({"txid": tx(req, "tx")?.compute_txid().to_string()})),
         // Whether a transaction spends a given output.
         "spends" => {
