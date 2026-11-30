@@ -1,0 +1,26 @@
+# quint verify (Quint 0.35.0, Apalache 0.62.4, OpenJDK 21), 2026-11-30
+# npx quint verify lazswap.qnt --main=<configuration> --invariant=safe --max-steps=70
+== both_honest
+The outcome is: NoError                                           I@20:57:57.986
+You may increase --max-steps.
+Use --verbosity to produce more (or less) output.
+== honest_seller
+== honest_taker
+The outcome is: NoError                                           I@22:10:32.939
+You may increase --max-steps.
+Use --verbosity to produce more (or less) output.
+== no_u1_clocks
+  ❌ safe
+error: found a counterexample
+== no_u2_taker
+  ❌ safe
+error: found a counterexample
+== no_u4_finisher
+  ❌ safe
+error: found a counterexample
+
+# honest_seller did not finish 70 steps in 50 minutes; rerun with --max-steps=36
+# (explore.mjs: the farthest reachable state of this configuration is 33 steps from the start)
+== honest_seller
+The outcome is: NoError                                           I@22:14:24.149
+[ok] No violation found (186227ms).

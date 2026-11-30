@@ -41,11 +41,13 @@ of a chain is false. Results in `model/README.md`, raw output in `model/results.
 Every counterexample is excluded by an assumption the specification already states; none
 required a design change.
 
-**Limit.** Quint's exhaustive checkers need Java, which could not be installed where this was
-run. The exhaustive pass is `model/explore.mjs`, a transcription of the Quint actions that
-walks every reachable state. Quint's own random simulator (200,000 traces each) agrees on nine
-configurations of ten and misses the stalled-clock loss. Nobody has yet run
-`quint verify` on the Quint text itself.
+**Three checks, in agreement.** `model/explore.mjs` walks every reachable state (the numbers
+above). Quint's own checker, `quint verify` with Apalache, run on the Quint text itself, finds
+no violation in the three configurations with all assumptions, to a depth that covers every
+reachable state, and finds a counterexample in each of the three dropped-assumption
+configurations it was run on (`model/quint-verify.txt`). Quint's random simulator (200,000
+traces each) agrees on nine configurations of ten and misses the stalled-clock loss, which both
+exhaustive methods find.
 
 ## 3. Cryptography
 
@@ -148,7 +150,9 @@ and no fuzzing. Assumptions U3, U4, U5, U6 and U8 are enforced there.
    majority miner is outside the property by definition.
 4. **U3, explorers.** Two of three explorers per chain must be honest and reachable. They are
    run by few parties. A user cannot check this.
-5. **Exhaustive checking of the Quint text** (needs Java).
+5. **The model is small.** Time moves in 3-hour ticks, fees and the ladder are folded into one
+   "confirms within its bound" switch, and reorgs into "the view may be false". It was
+   checked three ways; what it leaves out was not.
 6. **The browser.** Key storage, a second device signing twice (U8), a restored old backup,
    and the served page itself: whoever controls the site can serve a page that steals keys.
    Nothing here addresses that.

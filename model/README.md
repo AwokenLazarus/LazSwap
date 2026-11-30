@@ -19,30 +19,36 @@ malicious and the order of events is the adversary's. Then each is switched off 
   first, so a counterexample is a shortest one and "no loss reachable" means none exists in the
   model. `explore.mjs` is a line-by-line transcription of the Quint actions.
 - **By Quint's simulator**, 200,000 random traces per configuration.
+- **By Quint's own checker**, `quint verify` (Apalache 0.62.4), which checks the Quint text
+  directly and symbolically, up to a bound on the number of steps. Run on the three
+  configurations with all assumptions and on three with one dropped. Output in
+  `quint-verify.txt`.
 
-Quint's exhaustive back ends (Apalache, TLC) need a Java runtime, which was not available
-where this was run. That is why the exhaustive pass is a transcription and not Quint itself.
-The two agree on nine configurations of ten; on the tenth the simulator found nothing and the
-exhaustive pass found a 22-step loss, which is the case for not relying on sampling.
-**Still to do by someone with Java:** `quint verify lazswap.qnt --main=<configuration>
---invariant=safe`, which checks the Quint text directly.
+The three methods agree wherever they overlap, with one exception that shows why sampling is
+not enough: the simulator found nothing in the stalled-clock configuration, where both
+exhaustive methods find a loss.
+
+`explore.mjs` also reports how far the farthest reachable state is from the start (33 or 34
+steps in the configurations with all assumptions). A bounded check at least that deep has seen
+every state, so Apalache's bound of 70 steps (36 for `honest_seller`, which did not finish 70
+in 50 minutes) covers the whole model.
 
 ## Results
 
 `node explore.mjs --trace` (output in `results.txt`), and `quint-simulation.txt`:
 
-| Configuration | Assumptions | Honest party | Exhaustive | Quint, 200k traces |
-|---|---|---|---|---|
-| `honest_seller` | all | seller, against a malicious taker | no loss in 79,424 states | no violation |
-| `honest_taker` | all | taker, against a malicious seller | no loss in 251,984 states | no violation |
-| `both_honest` | all | both | no loss in 67,344 states | no violation |
-| `no_u1_clocks` | chain clocks may stall | seller | **loss**, 22 steps | *not found* |
-| `no_u2_seller` | a published transaction may never confirm | seller | **loss**, 23 steps | violation |
-| `no_u2_taker` | same | taker | **loss**, 11 steps | violation |
-| `no_u3_view` | the seller's view of chain A may be false | seller | **loss**, 3 steps | violation |
-| `no_u3_taker` | the taker's view of chain B may be false | taker | **loss**, 5 steps | violation |
-| `no_u4_finisher` | nobody with the finisher need be awake | seller | **loss**, 23 steps | violation |
-| `no_margin` | the taker claims with no margin before `tB` | taker | **loss**, 13 steps | violation |
+| Configuration | Assumptions | Honest party | `explore.mjs`, exhaustive | Quint simulator, 200k traces | `quint verify` (Apalache) |
+|---|---|---|---|---|---|
+| `honest_seller` | all | seller, against a malicious taker | no loss in 79,424 states | no violation | no violation, 36 steps |
+| `honest_taker` | all | taker, against a malicious seller | no loss in 251,984 states | no violation | no violation, 70 steps |
+| `both_honest` | all | both | no loss in 67,344 states | no violation | no violation, 70 steps |
+| `no_u1_clocks` | chain clocks may stall | seller | **loss**, 22 steps | *not found* | **counterexample** |
+| `no_u2_seller` | a published transaction may never confirm | seller | **loss**, 23 steps | violation | not run |
+| `no_u2_taker` | same | taker | **loss**, 11 steps | violation | **counterexample** |
+| `no_u3_view` | the seller's view of chain A may be false | seller | **loss**, 3 steps | violation | not run |
+| `no_u3_taker` | the taker's view of chain B may be false | taker | **loss**, 5 steps | violation | not run |
+| `no_u4_finisher` | nobody with the finisher need be awake | seller | **loss**, 23 steps | violation | **counterexample** |
+| `no_margin` | the taker claims with no margin before `tB` | taker | **loss**, 13 steps | violation | not run |
 
 In the three configurations with all assumptions, both normal endings (swap completed, swap
 unwound) are reachable, so the property does not hold merely because nothing can happen.
@@ -76,4 +82,6 @@ that needs a new one.
 - **Lost state.** A party that loses its browser storage and has no backup is outside the
   property (U6).
 - **Reorgs.** Folded into "the view may be false" (U3).
-- **Fees, griefing, price.** Not part of the property.
+- **Fees, griefing, price.** Not part of the property. The fee ladder for the seller's payout
+  is inside "a published transaction confirms within its bound" (U2) and is not modelled
+  step by step.
