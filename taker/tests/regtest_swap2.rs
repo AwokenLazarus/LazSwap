@@ -7,7 +7,7 @@ use bitcoin::consensus::{deserialize, serialize};
 use bitcoin::hashes::{sha256, Hash};
 use bitcoin::{Address, Network, Script, ScriptBuf, Transaction};
 use lazswap_taker::protocol::FeeTerms;
-use lazswap_taker::protocol2::{Error, Finisher, Locked, Seller, Take, Taker, Terms, CLAIM_MARGIN_SECS, SELLER_LOCK_SECS, TAKER_LOCK_SECS};
+use lazswap_taker::protocol2::{Error, Finisher, Locked, Seller, Take, Taker, Terms, CLAIM_MARGIN_SECS};
 use lazswap_taker::sign::{self, Chain};
 use lazswap_taker::swap_tx;
 use lazswap_taker::wallet::Utxo;
@@ -134,7 +134,7 @@ fn swap(a: &Node, b: &Node, outcome: Outcome) {
     let deposit_tx = b.pay(&deposit_spk, terms.amount_b + 10_000);
     let utxos = [Utxo { txid: deposit_tx.compute_txid(), vout: vout(&deposit_tx, &deposit_spk), value: terms.amount_b + 10_000 }];
     let listing = wire(&seller.listing().unwrap());
-    let seller: Seller = wire(&seller);
+    let mut seller: Seller = wire(&seller);
 
     // The taker pays lock A straight from a wallet.
     let taker = Taker::new(terms.clone(), key("kt"), key("y"), listing, taker_recv.clone(), taker_refund.clone(), now(a, b)).unwrap();
@@ -143,7 +143,6 @@ fn swap(a: &Node, b: &Node, outcome: Outcome) {
     let (take, refund_a_tx) = taker.take(&lock_a_tx).unwrap();
     let take: Take = wire(&take);
     let taker: Taker = wire(&taker);
-    assert_eq!(take.refund_a_time, now(a, b).min(take.refund_a_time - TAKER_LOCK_SECS) + TAKER_LOCK_SECS);
     assert!(a.refuses(&refund_a_tx).unwrap().contains("non-final"), "the taker's refund waits for its time");
 
     if outcome == Outcome::SellerAbsent {
@@ -159,7 +158,8 @@ fn swap(a: &Node, b: &Node, outcome: Outcome) {
 
     // The seller's one visit.
     let visit = seller.lock(&take, &deposit_key, &utxos, now(a, b)).unwrap();
-    assert_eq!(visit.locked.refund_b_time + (TAKER_LOCK_SECS - SELLER_LOCK_SECS), take.refund_a_time.max(visit.locked.refund_b_time + (TAKER_LOCK_SECS - SELLER_LOCK_SECS)), "lock B runs out well before lock A");
+    assert!(visit.locked.refund_b_time + 18 * 3600 <= take.refund_a_time, "lock B runs out well before lock A");
+    assert_eq!(seller.lock(&take, &deposit_key, &utxos, now(a, b)).unwrap_err(), Error::AlreadyLocked);
     b.send(&visit.lock_b_tx);
     b.mine(1);
     let locked: Locked = wire(&visit.locked);

@@ -18,3 +18,7 @@ k256 = { version = "0.13", default-features = false, features = ["arithmetic", "
 
 [dev-dependencies]
 ureq = { version = "2", default-features = false, features = ["json"] }
+
+# Arithmetic that overflows stops the program instead of carrying on with a wrong amount.
+[profile.release]
+overflow-checks = true

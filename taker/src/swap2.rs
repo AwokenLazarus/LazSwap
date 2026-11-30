@@ -59,7 +59,7 @@ fn vsize(tx: &Transaction, witness: &[usize]) -> u64 {
 }
 
 fn fee_for(fee_rate: u64, vsize: u64) -> u64 {
-    (fee_rate * vsize + 999) / 1000
+    fee_rate.saturating_mul(vsize).saturating_add(999) / 1000
 }
 
 /// The output of `lock_tx` that pays `script`, which must be there exactly once.
@@ -90,7 +90,7 @@ pub fn claim_tx(lock_tx: &Transaction, script: &Script, dest: ScriptBuf, fee_rat
     outputs.extend(service_fee.map(|f| TxOut { value: Amount::from_sat(f.value), script_pubkey: f.script.clone() }));
     let mut tx = spend(outpoint, 0, outputs);
     let mining = fee_for(fee_rate, vsize(&tx, &[0, 72, 72, 1, script.len()]));
-    let left = value.checked_sub(mining + service_fee.map_or(0, |f| f.value)).filter(|v| *v >= 546).ok_or(Error::AmountTooLow)?;
+    let left = value.checked_sub(mining.saturating_add(service_fee.map_or(0, |f| f.value))).filter(|v| *v >= 546).ok_or(Error::AmountTooLow)?;
     tx.output[0].value = Amount::from_sat(left);
     Ok(tx)
 }

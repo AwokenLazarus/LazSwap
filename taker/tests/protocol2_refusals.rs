@@ -23,7 +23,7 @@ fn paying(spk: ScriptBuf, sats: u64) -> Transaction {
 #[test]
 fn bad_input_is_refused_at_every_step() {
     let terms = Terms { chain_a: Chain::Btc, chain_b: Chain::Xbt, amount_a: 300_000, amount_b: 80_000_000, fee_rate_a: 2000, fee_rate_b: 2000, service_fee: None };
-    let seller = Seller::new(terms.clone(), [1; 32], script(2), script(3)).unwrap();
+    let mut seller = Seller::new(terms.clone(), [1; 32], script(2), script(3)).unwrap();
     let listing = seller.listing().unwrap();
     let taker = Taker::new(terms.clone(), [4; 32], [5; 32], listing.clone(), script(6), script(7), NOW).unwrap();
     let lock_a_spk = taker.lock_a_script().unwrap().to_p2wsh();
@@ -37,6 +37,7 @@ fn bad_input_is_refused_at_every_step() {
     // The taker: a payment of the wrong amount, or to another script.
     assert!(matches!(taker.take(&paying(lock_a_spk.clone(), 299_999)), Err(Error::Refused(_))));
     assert!(matches!(taker.take(&paying(script(9), 300_000)), Err(Error::Refused(_))));
+    assert!(taker.refund(&paying(script(9), 300_000)).is_err());
     let (take, _) = taker.take(&paying(lock_a_spk.clone(), 300_000)).unwrap();
 
     // The seller: a lock that is not the agreed one, a signature that is not the taker's on the
@@ -80,9 +81,6 @@ fn bad_input_is_refused_at_every_step() {
     assert_eq!(claim_a.output[0].script_pubkey, script(2), "it pays the seller's address and nothing else");
     let mut other = visit.finisher.clone();
     other.claim_a_tx.output[0].script_pubkey = script(9);
-    let stolen = other.finish(&claim_b).unwrap();
-    // Redirected outputs change what was signed, so both signatures on it are now invalid.
-    let hash = Chain::Btc.sighash_p2wsh(&stolen, &other.lock_a_script, 300_000).unwrap();
-    assert!(Chain::Btc.verify(&sign::pubkey(&[1; 32]).unwrap(), &hash, &other.claim_a_sig_s).is_err());
-    assert!(Chain::Btc.verify(&sign::pubkey(&[4; 32]).unwrap(), &hash, stolen.input[0].witness.nth(1).unwrap()).is_err());
+    // Redirected outputs change what was signed: the finisher itself refuses to produce it.
+    assert_eq!(other.finish(&claim_b).unwrap_err(), Error::Refused("the taker's signature on the payout"));
 }

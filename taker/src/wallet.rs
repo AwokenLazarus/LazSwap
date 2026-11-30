@@ -39,13 +39,13 @@ impl From<sign::Error> for Error {
 fn fee(tx: &Transaction, fee_rate: u64) -> u64 {
     // Each input's witness: a count, a signature of up to 72 bytes and a 33-byte key.
     let weight = bitcoin::consensus::serialize(tx).len() * 4 + 2 + tx.input.len() * 108;
-    (fee_rate * ((weight as u64 + 3) / 4) + 999) / 1000
+    fee_rate.saturating_mul((weight as u64 + 3) / 4).saturating_add(999) / 1000
 }
 
 /// What must be at the address for [`pay`] to send `amount` from one coin.
 pub fn deposit_for(amount: u64, fee_rate: u64) -> u64 {
     // One input, the payment and a change output: 153 virtual bytes at most.
-    amount + (fee_rate * 153 + 999) / 1000
+    amount.saturating_add(fee_rate.saturating_mul(153).saturating_add(999) / 1000)
 }
 
 /// Pays `amount` to `dest` from every coin in `utxos`, all at `key`'s address. What is left
@@ -56,7 +56,7 @@ pub fn pay(chain: Chain, key: &[u8; 32], utxos: &[Utxo], dest: ScriptBuf, amount
     }
     let pubkey = sign::pubkey(key)?;
     let spk = sign::p2wpkh_script(&pubkey);
-    let total: u64 = utxos.iter().map(|u| u.value).sum();
+    let total: u64 = utxos.iter().fold(0u64, |sum, u| sum.saturating_add(u.value));
     let mut tx = Transaction {
         version: Version::TWO,
         lock_time: LockTime::ZERO,
@@ -66,12 +66,12 @@ pub fn pay(chain: Chain, key: &[u8; 32], utxos: &[Utxo], dest: ScriptBuf, amount
             .collect(),
         output: vec![TxOut { value: Amount::from_sat(amount), script_pubkey: dest }, TxOut { value: Amount::ZERO, script_pubkey: change }],
     };
-    let with_change = amount + fee(&tx, fee_rate);
-    if total >= with_change + DUST {
+    let with_change = amount.saturating_add(fee(&tx, fee_rate));
+    if total >= with_change.saturating_add(DUST) {
         tx.output[1].value = Amount::from_sat(total - with_change);
     } else {
         tx.output.pop();
-        let needed = amount + fee(&tx, fee_rate);
+        let needed = amount.saturating_add(fee(&tx, fee_rate));
         if total < needed {
             return Err(Error::Short(needed - total));
         }
