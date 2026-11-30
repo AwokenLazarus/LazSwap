@@ -4,6 +4,11 @@ compatibility_date = "2026-10-01"
 workers_dev = false
 routes = [{ pattern = "swap.lazarus-xbt.xyz/api/*", zone_name = "lazarus-xbt.xyz" }]
 
+[vars]
+SMTP_HOST = "smtp.protonmail.ch"
+SMTP_PORT = "587"
+SMTP_USER = "LazSwap@lazarus-xbt.xyz"
+
 [[rules]]
 type = "CompiledWasm"
 globs = ["**/*.wasm"]

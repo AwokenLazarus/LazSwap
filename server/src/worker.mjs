@@ -5,6 +5,7 @@ import { Chain, EXPLORERS } from "../../web/chain.mjs";
 import { D1Store } from "./store.mjs";
 import { handle, HttpError, MAX_BODY } from "./api.mjs";
 import { watch } from "./watch.mjs";
+import { sendMail } from "./smtp.mjs";
 
 let swapPromise;
 
@@ -19,8 +20,8 @@ async function environment(env) {
     now: () => Math.floor(Date.now() / 1000),
     network: "main",
     mail: async (to, subject, text) => {
-      if (!env.MAIL) throw new Error("mail is not set up");
-      await env.MAIL.send({ to, from: { email: env.MAIL_FROM, name: "LazSwap" }, subject, text });
+      if (!env.SMTP_TOKEN) throw new Error("mail is not set up");
+      await sendMail({ host: env.SMTP_HOST, port: env.SMTP_PORT, user: env.SMTP_USER, token: env.SMTP_TOKEN, to, subject, text });
     },
   };
 }
@@ -45,6 +46,14 @@ export default {
         if (!body || typeof body !== "object") throw new HttpError(400, "not an object");
       }
       const ip = request.headers.get("cf-connecting-ip") || "unknown";
+      // The operator's check that mail goes out: sends one message to LazSwap's own address.
+      if (url.pathname === "/api/admin/mailtest" && request.method === "POST") {
+        const given = request.headers.get("x-lazswap-admin") || "";
+        if (!env.ADMIN_TOKEN || given.length !== env.ADMIN_TOKEN.length || !crypto.subtle.timingSafeEqual(new TextEncoder().encode(given), new TextEncoder().encode(env.ADMIN_TOKEN))) throw new HttpError(404, "not found");
+        const e = await environment(env);
+        try { await e.mail(env.SMTP_USER, "LazSwap mail test (from the server)", "This is a test of LazSwap's alert mail, sent by the server. No action needed."); } catch (err) { throw new HttpError(502, String(err.message).slice(0, 200)); }
+        return json(200, { sent: true });
+      }
       const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"));
       return json(200, out);
     } catch (e) {
