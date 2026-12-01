@@ -483,3 +483,38 @@ fn a_refund_that_switches_its_own_time_lock_off_is_refused_though_the_seller_sig
     // Validly signed, right lock, right time: only the sequence is wrong (a node would refuse it for ever).
     assert_eq!(check_locked(&terms(), &w.listing, &w.take, &w.visit.locked, &w.visit.finisher, &refund).unwrap_err(), Error::Refused("the refund's time is not the lock's"));
 }
+
+#[test]
+fn a_clock_reading_that_is_not_a_time_is_refused_even_when_the_arithmetic_would_pass() {
+    // Lock times below 500,000,000 are block heights. A swap made at the first second that is
+    // a time, checked by a clock one second earlier: every comparison of numbers passes.
+    let first = 500_000_000u32;
+    let seller = Seller::new(terms(), [1; 32], script(2), script(3)).unwrap();
+    let listing = seller.listing().unwrap();
+    let taker = Taker::new(terms(), [4; 32], [5; 32], listing.clone(), script(6), script(7), first).unwrap();
+    let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000)).unwrap();
+    assert!(check_take(&terms(), &listing, &take, first).is_ok());
+    assert!(seller.clone().lock(&take, &[8u8; 32], &utxos(), first).is_ok());
+    assert_eq!(check_take(&terms(), &listing, &take, first - 1).unwrap_err(), Error::TooLate("the taker's lock runs out too soon"));
+    assert_eq!(seller.clone().lock(&take, &[8u8; 32], &utxos(), first - 1).unwrap_err(), Error::TooLate("the taker's lock runs out too soon"));
+}
+
+#[test]
+fn the_finisher_takes_the_secret_only_from_a_claim_of_its_own_lock() {
+    let w = world();
+    // The seller made a second lock B with the same script and value, and the buyer claimed that one.
+    let tb = w.visit.locked.refund_b_time;
+    let script_b = w.taker.lock_b_script(tb).unwrap();
+    let mut twin = paying(script_b.to_p2wsh(), 80_000_000);
+    twin.lock_time = LockTime::from_consensus(7);
+    let claim = swap2::claim_tx(&twin, &script_b, w.take.recv_b.clone(), 2000, None).unwrap();
+    let hash = Chain::Xbt.sighash_p2wsh(&claim, &script_b, 80_000_000).unwrap();
+    let esig = Esig(lazswap_taker::ecdsa_adaptor::encrypt(&[1u8; 32], &w.take.y, &hash, None).unwrap());
+    let locked = Locked { refund_b_time: tb, lock_b_tx: twin, claim_b_esig: esig };
+    let claim_of_twin = w.taker.claim(&locked, NOW).unwrap();
+    // A real claim, with both signatures, of a lock that is not this finisher's.
+    assert_eq!(w.visit.finisher.finish(&claim_of_twin).unwrap_err(), Error::Refused("not a spend of lock B"));
+    assert_eq!(w.visit.finisher.finish_all(&claim_of_twin).unwrap_err(), Error::Refused("not a spend of lock B"));
+    // (The same secret opens both, so the claim of the real lock still finishes the swap.)
+    assert!(w.visit.finisher.finish(&w.claim_b).is_ok());
+}

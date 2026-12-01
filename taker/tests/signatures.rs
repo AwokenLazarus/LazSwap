@@ -105,6 +105,17 @@ fn only_strict_der_is_read() {
     refused(&[0x02, 5, 1], &one, "a length past the end");
     refused(&[0x02], &one, "cut short");
 
+    // A value that claims every remaining byte leaves nothing, or one byte, for the second:
+    // refused, and without stopping the program (a stopped module is a dead page).
+    for bytes in [vec![0x30, 0x06, 0x02, 0x04, 1, 1, 1, 1], vec![0x30, 0x07, 0x02, 0x04, 1, 1, 1, 1, 0x02], vec![0x30, 0x08, 0x02, 0x06, 1, 1, 1, 1, 1, 1]] {
+        let mut s = bytes.clone();
+        s.push(0x01);
+        assert_eq!(verdict(&s), Error::InvalidSignature, "{bytes:?}");
+    }
+    // A value of no bytes at all, in a signature long enough to get past the first checks.
+    refused(&int(&[]), &int(&[1; 6]), "no bytes, long signature");
+    refused(&int(&[1; 6]), &int(&[]), "no bytes, long signature");
+
     let good = sig(&one, &one, Chain::Btc);
     let changed = |f: &dyn Fn(&mut Vec<u8>)| {
         let mut s = good.clone();

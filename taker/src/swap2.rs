@@ -149,7 +149,7 @@ mod size {
     #[test]
     fn vsize_is_the_real_size_for_short_and_long_witness_items() {
         let outpoint = OutPoint { txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([7; 32])), vout: 1 };
-        for items in [vec![0, 72, 72, 1, 80], vec![72, 0, 80], vec![0, 72, 72, 1, 252], vec![0, 72, 72, 1, 253], vec![0, 72, 72, 1, 300], vec![253, 253, 600]] {
+        for items in [vec![0, 72, 72, 1, 80], vec![72, 0, 80], vec![0, 72, 72, 1, 252], vec![0, 72, 72, 1, 253], vec![0, 72, 72, 1, 300], vec![253, 253, 600], vec![252, 252, 252, 252], vec![253, 253, 253, 253]] {
             let mut tx = spend(outpoint, 0, vec![TxOut { value: Amount::from_sat(1), script_pubkey: ScriptBuf::from(vec![0u8; 22]) }]);
             let predicted = vsize(&tx, &items);
             let parts: Vec<Vec<u8>> = items.iter().map(|n| vec![0xaa; *n]).collect();
