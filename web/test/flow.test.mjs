@@ -1263,3 +1263,29 @@ test("whatever the server keeps saying, the buyer's page sends its refund when i
   w2.ledgers.btc.mine(2);
   assert.equal((await y.taker.takerStep(t2)).phase, "refunded");
 });
+
+test("once its claim is out, the buyer's page never sends its refund, however long the payout takes", async () => {
+  const w = world();
+  const { x, t } = await locked(w);
+  let r = t;
+  for (let i = 0; i < 3; i++) r = await x.taker.takerStep(r);
+  assert.equal(r.claim_sent, true);
+  w.ledgers.xbt.mine(2);
+  r = await x.taker.takerStep(r);
+  assert.equal(r.phase, "done");
+  // Nobody pays the seller (server down, seller away). The buyer's refund time passes.
+  w.advance(t.refund_time + 3601);
+  const refunds = () => [...w.ledgers.btc.txs.values()].filter((tx) => tx.info.lock_time > 500_000_000).length;
+  for (const phase of ["done", "claiming"]) {
+    const page = { ...structuredClone(r), phase };
+    for (let i = 0; i < 3; i++) await x.taker.takerStep(structuredClone(page));
+    assert.equal(refunds(), 0, `in phase ${phase} the refund stays unsent: the coin is the seller's now`);
+  }
+  assert.equal(w.ledgers.btc.received(x.takerRefund), 0);
+  // The seller, back at last, is still paid.
+  let s = await x.seller.sellerStep(await x.seller.store.get(`swap/${t.id}`));
+  w.ledgers.btc.mine(2);
+  s = await x.seller.sellerStep(s);
+  assert.equal(s.phase, "done");
+  assert.ok(w.ledgers.btc.received(x.sellerGets) > x.want - 12_000);
+});

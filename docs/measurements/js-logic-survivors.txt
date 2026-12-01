@@ -1,0 +1,152 @@
+watch.mjs:27 ConditionalE | l.swap.log.length > 50 => true
+watch.mjs:27 EqualityOper | l.swap.log.length > 50 => l.swap.log.length >= 50
+watch.mjs:51 ConditionalE | !paid.sent => false
+watch.mjs:55 ArrowFunctio | () => null => () => undefined
+watch.mjs:100 ConditionalE | !l.swap.refund_kept => true
+watch.mjs:110 ConditionalE | over => true
+watch.mjs:129 ConditionalE | funded => true
+watch.mjs:132 ConditionalE | next === "unfunded" => true
+chain.mjs:7 ObjectLitera | { => {}
+chain.mjs:8 ArrayDeclara | ["https://mempool.lazarus-xbt.xyz", "https://mempool.guide", => []
+chain.mjs:9 ArrayDeclara | ["https://mempool.space", "https://blockstream.info", "https => []
+chain.mjs:18 ArrowFunctio | (...args) => fetch(...args) => () => undefined
+chain.mjs:54 MethodExpres | (await this.#all("/blocks/tip/height", "text")).map(([, h])  => (await this.#all("/blocks/tip/height", "text")
+chain.mjs:55 ConditionalE | heights.length < this.quorum => false
+chain.mjs:59 OptionalChai | block?.mediantime => block.mediantime
+chain.mjs:71 ArrowFunctio | () => null => () => undefined
+chain.mjs:81 ArrayDeclara | [] => ["Stryker was here"]
+chain.mjs:82 ArrayDeclara | [] => ["Stryker was here"]
+chain.mjs:95 ConditionalE | typeof e.spent === "boolean" => true
+chain.mjs:97 ConditionalE | typeof t === "string" => true
+chain.mjs:98 ConditionalE | address => true
+chain.mjs:100 ArrayDeclara | [] => ["Stryker was here"]
+chain.mjs:100 OptionalChai | i?.vout => i.vout
+chain.mjs:119 BooleanLiter | true => false
+chain.mjs:122 OptionalChai | r.reason?.message => r.reason.message
+chain.mjs:130 ArrowFunctio | () => null => () => undefined
+chain.mjs:133 OptionalChai | est?.["1"] => est["1"]
+chain.mjs:133 OptionalChai | est?.["2"] => est["2"]
+chain.mjs:156 ArrowFunctio | () => null => () => undefined
+chain.mjs:177 ArrowFunctio | () => null => () => undefined
+api.mjs:9 ArithmeticOp | 64 * 1024 => 64 / 1024
+api.mjs:15 ArithmeticOp | 2 * 3600 => 2 / 3600
+api.mjs:27 ConditionalE | typeof v !== "string" => false
+api.mjs:31 ConditionalE | typeof v !== "string" => false
+api.mjs:31 ConditionalE | typeof v !== "string" || !HEX.test(v) => false
+api.mjs:31 ConditionalE | typeof v !== "string" || !HEX.test(v) || v.length % 2 => false
+api.mjs:31 EqualityOper | v.length > max * 2 => v.length >= max * 2
+api.mjs:31 LogicalOpera | typeof v !== "string" || !HEX.test(v) || v.length % 2 => (typeof v !== "string" || !HEX.test(v)) && v.l
+api.mjs:31 LogicalOpera | typeof v !== "string" || !HEX.test(v) => typeof v !== "string" && !HEX.test(v)
+api.mjs:48 ConditionalE | token.length < 32 => false
+api.mjs:48 ConditionalE | token.length > 128 => false
+api.mjs:48 ConditionalE | typeof token !== "string" || token.length < 32 || token.leng => false
+api.mjs:62 ConditionalE | typeof terms !== "object" => false
+api.mjs:65 ConditionalE | n <= 0 => false
+api.mjs:65 EqualityOper | n <= 0 => n < 0
+api.mjs:85 OptionalChai | body.listing?.ks => body.listing.ks
+api.mjs:85 OptionalChai | body.listing?.recv_a => body.listing.recv_a
+api.mjs:91 EqualityOper | body.deposit_sats < terms.amount_b => body.deposit_sats <= terms.amount_b
+api.mjs:97 ArithmeticOp | terms.amount_a / terms.amount_b => terms.amount_a * terms.amount_b
+api.mjs:104 ConditionalE | typeof id !== "string" => false
+api.mjs:104 ConditionalE | typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id) => false
+api.mjs:104 LogicalOpera | typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id) => typeof id !== "string" && !/^[0-9a-f]{18}$/.te
+api.mjs:123 ConditionalE | l.status === "reserved" => true
+api.mjs:123 EqualityOper | l.reserved_until <= env.now() => l.reserved_until < env.now()
+api.mjs:143 ConditionalE | l.status === "reserved" => true
+api.mjs:148 ConditionalE | t.n > 0 => true
+api.mjs:148 EqualityOper | t.n > 0 => t.n >= 0
+api.mjs:151 ConditionalE | Object.keys(h.takers).length > 40 => false
+api.mjs:151 EqualityOper | Object.keys(h.takers).length > 40 => Object.keys(h.takers).length >= 40
+api.mjs:170 ConditionalE | l.status === "reserved" => true
+api.mjs:171 ConditionalE | l.status === "reserved" => true
+api.mjs:171 EqualityOper | l.reserved_until <= now => l.reserved_until < now
+api.mjs:174 ConditionalE | !t || typeof t !== "object" => false
+api.mjs:174 ConditionalE | typeof t !== "object" => false
+api.mjs:174 LogicalOpera | !t || typeof t !== "object" => !t && typeof t !== "object"
+api.mjs:187 ArrayDeclara | [] => ["Stryker was here"]
+api.mjs:191 BooleanLiter | true => false
+api.mjs:194 ConditionalE | email => true
+api.mjs:202 ConditionalE | typeof body.email !== "string" => false
+api.mjs:202 EqualityOper | body.email.length > 254 => body.email.length >= 254
+api.mjs:245 ConditionalE | !lk || typeof lk !== "object" => false
+api.mjs:245 ConditionalE | !lk || typeof lk !== "object" || !f => false
+api.mjs:245 ConditionalE | !lk || typeof lk !== "object" || !f || typeof f !== "object" => false
+api.mjs:245 ConditionalE | typeof f !== "object" => false
+api.mjs:245 ConditionalE | typeof lk !== "object" => false
+api.mjs:245 LogicalOpera | !lk || typeof lk !== "object" => !lk && typeof lk !== "object"
+api.mjs:245 LogicalOpera | !lk || typeof lk !== "object" || !f || typeof f !== "object" => (!lk || typeof lk !== "object" || !f) && typeo
+api.mjs:245 LogicalOpera | !lk || typeof lk !== "object" || !f => (!lk || typeof lk !== "object") && !f
+api.mjs:279 MethodExpres | info.txid.slice(0, 24) => info.txid
+api.mjs:288 MethodExpres | w.lock_a_txid.slice(0, 24) => w.lock_a_txid
+api.mjs:297 ConditionalE | !l.swap.refund_kept => true
+api.mjs:306 ConditionalE | parts.length === 1 => true
+api.mjs:311 ConditionalE | parts.length === 1 => true
+api.mjs:317 ConditionalE | l.status === "reserved" => true
+api.mjs:322 ConditionalE | method === "GET" => true
+api.mjs:322 ConditionalE | parts.length === 3 => true
+api.mjs:322 ConditionalE | parts.length === 3 && method === "GET" => true
+api.mjs:322 ConditionalE | parts[2] === "swap" => true
+api.mjs:322 LogicalOpera | parts.length === 3 && method === "GET" && parts[2] === "swap => parts.length === 3 && method === "GET" || part
+api.mjs:322 LogicalOpera | parts.length === 3 && method === "GET" => parts.length === 3 || method === "GET"
+flow.mjs:18 ObjectLitera | { btc: 2, xbt: 3 } => {}
+flow.mjs:27 ArrayDeclara | ["done", "refunded", "cancelled", "expired"] => []
+flow.mjs:43 ConditionalE | x.txid > y.txid => false
+flow.mjs:54 BlockStateme | { return null; } => {}
+flow.mjs:58 ArithmeticOp | Date.now() / 1000 => Date.now() * 1000
+flow.mjs:58 ArrowFunctio | () => Math.floor(Date.now() / 1000) => () => undefined
+flow.mjs:84 MethodExpres | chain.toUpperCase() => chain.toLowerCase()
+flow.mjs:85 EqualityOper | rate * SWAP_TX_VBYTES / 1000 > amount / 10 => rate * SWAP_TX_VBYTES / 1000 >= amount / 10
+flow.mjs:97 BlockStateme | { => {}
+flow.mjs:98 ObjectLitera | { op: "txid", tx: hex } => {}
+flow.mjs:141 BooleanLiter | false => true
+flow.mjs:162 BlockStateme | { if (e.status !== 409) throw e; } => {}
+flow.mjs:162 ConditionalE | e.status !== 409 => false
+flow.mjs:162 ConditionalE | e.status !== 409 => true
+flow.mjs:162 EqualityOper | e.status !== 409 => e.status === 409
+flow.mjs:178 ConditionalE | rec.funded => true
+flow.mjs:191 ConditionalE | sw.status === "expired" => true
+flow.mjs:196 ConditionalE | permanent(e) || /^take|missing|invalid/.test(e.message) => true
+flow.mjs:217 ConditionalE | /Short|NoCoins/.test(e.message) => true
+flow.mjs:218 ConditionalE | rec.funded || rec.was_funded => true
+flow.mjs:222 ConditionalE | permanent(e) => false
+flow.mjs:222 ConditionalE | permanent(e) => true
+flow.mjs:232 ConditionalE | rec.phase === "locking" => true
+flow.mjs:238 LogicalOpera | sent.errors[0] || "no explorer answered" => sent.errors[0] && "no explorer answered"
+flow.mjs:242 ConditionalE | rec.phase === "locked" => true
+flow.mjs:244 ConditionalE | !rec.reported => true
+flow.mjs:251 ArrowFunctio | () => null => () => undefined
+flow.mjs:258 ArrowFunctio | () => null => () => undefined
+flow.mjs:289 ConditionalE | e.status !== 409 => false
+flow.mjs:303 ConditionalE | sent.errors[0] || "no explorer answered" => false
+flow.mjs:303 ConditionalE | sent.errors[0] || "no explorer answered" => true
+flow.mjs:303 LogicalOpera | sent.errors[0] || "no explorer answered" => sent.errors[0] && "no explorer answered"
+flow.mjs:327 EqualityOper | listing.deposit_sats < terms.amount_b => listing.deposit_sats <= terms.amount_b
+flow.mjs:351 EqualityOper | (await a.tip()).mediantime <= rec.refund_time => (await a.tip()).mediantime < rec.refund_time
+flow.mjs:354 ConditionalE | sent.errors[0] || "no explorer answered" => false
+flow.mjs:354 ConditionalE | sent.accepted || spent.refund => true
+flow.mjs:354 ConditionalE | sent.errors[0] || "no explorer answered" => true
+flow.mjs:354 LogicalOpera | sent.errors[0] || "no explorer answered" => sent.errors[0] && "no explorer answered"
+flow.mjs:380 ArrowFunctio | (u) => u.confirmed => () => undefined
+flow.mjs:381 EqualityOper | c.value > 2000 => c.value >= 2000
+flow.mjs:383 ConditionalE | rec.extra_refunds?.[key] => false
+flow.mjs:384 ArrowFunctio | () => null => () => undefined
+flow.mjs:388 LogicalOpera | u.confirmed && rec.extra_refunds?.[`${u.txid}:${u.vout}`] => u.confirmed || rec.extra_refunds?.[`${u.txid}:
+flow.mjs:388 OptionalChai | rec.extra_refunds?.[`${u.txid}:${u.vout}`] => rec.extra_refunds[`${u.txid}:${u.vout}`]
+flow.mjs:394 EqualityOper | this.clock() > rec.reserved_until => this.clock() >= rec.reserved_until
+flow.mjs:399 ArrowFunctio | () => null => () => undefined
+flow.mjs:410 ArrowFunctio | () => null => () => undefined
+flow.mjs:417 ConditionalE | rec.phase === "paid" || rec.phase === "taken" => true
+flow.mjs:427 ArrowFunctio | () => true => () => undefined
+flow.mjs:427 BooleanLiter | true => false
+flow.mjs:427 ConditionalE | x.status === 404 => false
+flow.mjs:429 ConditionalE | ours === null => true
+flow.mjs:452 ConditionalE | !seen => false
+flow.mjs:457 ConditionalE | permanent(e) => true
+flow.mjs:466 ArrowFunctio | () => null => () => undefined
+flow.mjs:481 ArrayDeclara | [] => ["Stryker was here"]
+flow.mjs:481 ObjectLitera | { accepted: 1, errors: [] } => {}
+flow.mjs:482 ConditionalE | sent.errors[0] || "no explorer answered" => false
+flow.mjs:482 ConditionalE | sent.errors[0] || "no explorer answered" => true
+flow.mjs:482 LogicalOpera | sent.errors[0] || "no explorer answered" => sent.errors[0] && "no explorer answered"
+flow.mjs:484 ConditionalE | rec.phase === "lost" => true
+flow.mjs:489 ConditionalE | rec.role === "seller" => false

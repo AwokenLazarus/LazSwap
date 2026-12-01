@@ -61,6 +61,11 @@ miner more. At most one can confirm. On XBT every signature uses hash type `0x21
    place, and again 2 h later; with less than 6 h left before `tA` the highest goes out at once.
 6. **Refunds.** Once chain B's median time passes `tB` and lock B is unclaimed, refund B is
    published. Once chain A's median time passes `tA` and lock A is unspent, refund A is.
+   Each party's own page does this as well as the server, and for T it comes before anything
+   else: from the moment lock A is confirmed until T has published claim B, T's page looks to
+   refund A first on every step, so that no answer from the server or from S (an unreadable
+   lock, a lock that never confirms, an error repeated for ever) can hold it in a waiting
+   state past `tA`. After claim B is out T does not refund: lock A is then S's.
 
 `CA`, `CB` are 2 on the SHA-256 fork and 3 on XBT. `tA − tB ≥ 18 h` follows from step 3.
 

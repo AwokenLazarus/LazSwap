@@ -9,7 +9,9 @@ One property was examined, and nothing else (not the board, the page, email or t
 **Short answer.** The property holds in the model under nine stated assumptions, and fails,
 in the model and on real nodes, when the assumptions about chains and fees are dropped. The
 cryptography is now the published construction and matches the reference implementation byte
-for byte. No outside party has reviewed any of this. It is evidence for a small-value public
+for byte. The page and server code that carries most of those assumptions was measured last,
+and testing it found six faults, one of which let a hostile server stall a buyer's refund; all
+are fixed. No outside party has reviewed any of this. It is evidence for a small-value public
 test, not for holding large sums.
 
 Everything below can be re-run from this repository. Dates: 2026-11-30.
@@ -23,31 +25,32 @@ where the code relied on something that had not been written down.
 
 ## 2. Model
 
-`model/lazswap.qnt` (Quint), with both chains' clocks, pages that close and reopen, a server
-that goes down, a chain that stalls, transactions that never confirm, and a party whose view
-of a chain is false. Results in `model/README.md`, raw output in `model/results.txt`.
+`model/lazswap.qnt` (Quint). In it: each chain's own clock, which may stop; pages that close
+and reopen at any moment with their saved record (crashes and reloads); a server that goes
+down and withholds everything it holds; three explorers per chain, of which a chosen number
+answer as the adversary likes while the party acts only on what two agree on; a malicious
+counterparty; and transactions that may never confirm. Details and raw output in `model/`.
 
-| Configuration | Result |
-|---|---|
-| All assumptions, honest seller against a hostile buyer | no loss in 79,424 states |
-| All assumptions, honest buyer against a hostile seller | no loss in 251,984 states |
-| All assumptions, both honest | no loss in 67,344 states; completes and unwinds are both reachable |
-| Chain clocks may stall (U1) | loss, 22 steps |
-| A transaction may never confirm (U2), seller's side / buyer's side | loss, 23 / 11 steps |
-| The seller's / buyer's view of the other chain may be false (U3) | loss, 3 / 5 steps |
-| Nobody holding the finisher is awake (U4) | loss, 23 steps |
-| The buyer claims with no margin | loss, 13 steps |
+| Configuration | `explore.mjs` (every state) | `quint verify` (Apalache) | Simulator, 200k traces |
+|---|---|---|---|
+| Everything assumed, honest seller against a hostile buyer | no loss, 79,424 states | no violation | no violation |
+| Everything assumed, honest buyer against a hostile seller | no loss, 251,984 states | no violation | no violation |
+| Everything assumed, both honest | no loss, 67,344 states | no violation | no violation |
+| One explorer of three lies to the seller | no loss, 79,424 states | no violation | no violation |
+| One explorer of three lies to the buyer | no loss, 251,984 states | no violation | no violation |
+| Chain clocks may stall (U1) | loss, 22 steps | counterexample | *not found* |
+| A transaction may never confirm (U2), seller's side | loss, 23 steps | counterexample | violation |
+| The same, buyer's side | loss, 11 steps | counterexample | violation |
+| Two explorers of three lie to the seller (U3) | loss, 3 steps | counterexample | violation |
+| Two explorers of three lie to the buyer (U3) | loss, 5 steps | counterexample | violation |
+| Nobody holding the finisher is awake (U4) | loss, 23 steps | counterexample | violation |
+| The buyer claims with no margin | loss, 13 steps | counterexample | violation |
 
-Every counterexample is excluded by an assumption the specification already states; none
-required a design change.
-
-**Three checks, in agreement.** `model/explore.mjs` walks every reachable state (the numbers
-above). Quint's own checker, `quint verify` with Apalache, run on the Quint text itself, finds
-no violation in the three configurations with all assumptions, to a depth that covers every
-reachable state, and finds a counterexample in each of the three dropped-assumption
-configurations it was run on (`model/quint-verify.txt`). Quint's random simulator (200,000
-traces each) agrees on nine configurations of ten and misses the stalled-clock loss, which both
-exhaustive methods find.
+All twelve configurations were checked three ways. The two exhaustive methods agree on every
+one. In the five with no loss both normal endings are reachable, and their farthest state is
+33 or 34 steps from the start, so Apalache's depth of 36 covers the whole model. Every
+counterexample is excluded by an assumption the specification states; none required a design
+change. The simulator misses the stalled-clock loss, which is why sampling was not relied on.
 
 ## 3. Cryptography
 
@@ -83,8 +86,30 @@ BLAKE2b active), each schedule in both directions. Transaction ids are in
 | Reorg three blocks deep after a swap that waited one confirmation | buyer keeps coin B and gets coin A back; payout has `missing-inputs` | U3 is real: the confirmation counts are the defence |
 | Nobody attacks | claim and payout confirm; both refunds refused | the harness starts from a working swap |
 
-A fee spike was produced as "blocks are mined without the payout", not as real mempool
-pressure. Eviction from a full mempool and transaction pinning were not exercised.
+**A fee spike under real pressure** (second pair of nodes, blocks limited to about 1,000
+vbytes of transactions; 160 ordinary payments at 5 sat/vB, 40 more before each block; the
+nodes' own block building decides what is left out):
+
+| Node | What it did |
+|---|---|
+| Bitcoin Core | left the 2 sat/vB payout out of three blocks in a row; mined the 6 sat/vB step of the ladder in the next block |
+| XBT node, ordering by fee alone (`-blockprioritysize=0`) | the same |
+| XBT node, default policy | mined the 2 sat/vB payout in the first block, ahead of the crowd |
+
+The last line is a property of the XBT node, read from its own help text and source
+(`src/node/miner.cpp`, `addPriorityTxs`): by default the first 100,000 bytes of every block are
+filled by coin age and value, not by fee. A payout spends one large coin, so it ranks high.
+That helps a swap on XBT, but it is a miner's policy, not a rule: a miner may turn it off, and
+the fee ladder is what the swap relies on.
+
+**Replay.** `taker/tests/regtest_replay.rs`: the SHA-256 fork's node refuses a signature made
+the XBT way (hash type 0x21). The XBT node accepts a plain one (0x01): the XBT-only signature
+is opt-in. A transaction of the SHA-256 fork can therefore be replayed on XBT whenever the
+coins it spends also exist there. This does not touch the property (each party still gets the
+coin it swapped for); it can cost a party who pays from coins older than the fork their twin
+coins, and the page warns of it.
+
+Not exercised: eviction from a full mempool (300 MB by default) and transaction pinning.
 
 ## 5. How good the tests are
 
@@ -118,22 +143,70 @@ The 20 survivors (`docs/measurements/mutation-survivors.txt`):
 None of the survivors is a check whose absence loses a coin. Eight are guards made redundant
 by another check, which is a judgement, not a proof.
 
-**Fuzzing** (libFuzzer through `cargo-fuzz`, overflow checks on). Two rounds: 20 minutes per
-target before the fee ladder and the deletion, 10 minutes per target on the final code.
+**Fuzzing** (libFuzzer through `cargo-fuzz`, overflow checks on). Three rounds; the last, on
+the final code, 20 minutes per target with the fee ladder's checks in the fuzzer.
 
-| Target | Runs (first + final round) | Result |
+| Target | Runs in the last round | Result |
 |---|---|---|
-| `api_call`: arbitrary text into the one function the page and server call | 30,486,808 + 15,310,757 | no crash |
-| `swap_messages`: a real swap's messages with bytes changed, into every step | 623,841 + 264,207 | no crash; no agreed-fee payout to any address but the seller's; no claim to any but the buyer's |
-| `adaptor_bytes`: arbitrary bytes as signature, keys and message | 1,509,795 + 622,437 | no crash; nothing random verified |
+| `api_call`: arbitrary text into the one function the page and server call | 17,303,323 | no crash |
+| `swap_messages`: a real swap's messages with bytes changed, into every step | 321,041 | no crash; every payout at every fee pays the seller's address and at most a tenth to the miner; no claim pays anyone but the buyer; a tampered finisher produces nothing the parties did not sign |
+| `adaptor_bytes`: arbitrary bytes as signature, keys and message | 953,343 | no crash; nothing random verified |
 
-This is short. The second target runs at about 450 executions a second and has certainly not
-saturated. Its checks on where money goes cover the payout at the agreed fee; the higher steps
-of the ladder are covered by the unit tests in `protocol2_checks.rs`, not by the fuzzer.
+Earlier rounds: 30.5 M / 0.62 M / 1.5 M runs before the ladder, and 15.3 M / 0.26 M / 0.62 M
+after it. Twenty minutes is short, and the second target, at about 270 executions a second,
+has not saturated.
 
-**Not measured:** the JavaScript that drives the swap in the browser and on the server
-(`web/flow.mjs`, `web/chain.mjs`, `server/src/watch.mjs`). It has tests, but no mutation score
-and no fuzzing. Assumptions U3, U4, U5, U6 and U8 are enforced there.
+**The JavaScript** that drives the swap in the browser and on the server was measured too
+(Stryker 8.7.1), after it was given tests that need no node: `web/test/memchain.mjs` is a
+chain in memory behind the explorer API, and `web/test/flow.test.mjs` runs both users through
+the real server and swap code on it.
+
+| File | What it is | Mutations | Caught | Score |
+|---|---|---|---|---|
+| `web/flow.mjs` | the page's steps for both users | 833 | 727 | 87.3% |
+| `web/chain.mjs` | reading the chains through explorers, the two-of-three rule | 369 | 328 | 88.9% |
+| `server/src/watch.mjs` | the watchtower | 254 | 236 | 92.9% |
+| `server/src/api.mjs` | the server's requests | 717 | 607 | 84.7% |
+| All four | | 2,173 | 1,898 | **87.3%** |
+
+The first run of the same tool, before these tests, scored 61% (page flow 44%).
+
+Of the 275 survivors, 123 change only the wording of a message, a log note or a pattern for
+one. The other 152 are listed in `docs/measurements/js-logic-survivors.txt`. Read one by one
+they fall into: checks of a request's shape whose failure is caught a line later by a
+stricter check or by the swap code; limits at their exact edge (`>` against `>=`) where either
+side is safe, or where the node refuses the difference; fallbacks for an explorer's missing
+error text; routing that is looser than it need be but leads to a handler that still asks for
+the caller's token; and constants a test reads from the code instead of stating. None that I
+could find removes a check the property rests on. That is one person's reading of 152 lines,
+not a proof, and one survivor found late (the buyer's page must not refund once its claim is
+out) was real enough to get its own test after the last run.
+
+Those tests cover, by name: three outcomes in each direction; one explorer per chain lying in
+seven ways (silent, down, inventing spends, denying them, racing ahead, refusing or swallowing
+transactions) with the swap still completing; two liars stopping a swap without loss; a
+server silent after the take; a reload at every step; a crash just before the buyer's claim;
+the claim margin at its edge; refunds at and after their times; the fee ladder; no refund
+against a waiting payout; no refund at all once the claim is out.
+
+**What the tests found.** Six faults, all in the JavaScript, all fixed:
+
+1. *Bears on the property.* A server that kept answering the buyer's page with an unreadable
+   lock, a lock that never confirms, or "taken" followed by errors, held the page in a waiting
+   state that never reached the buyer's refund. With the watchtower also withheld (the same
+   server), the buyer's coin would have stayed locked until the buyer acted by hand from the
+   backup file. From a confirmed payment until its claim is out, the page now looks to its
+   refund before anything else (`docs/protocol.md`, step 6).
+2. Two takes of one listing in the same second shared one refund record on the watchtower, so
+   the first buyer's refund would have dropped off it.
+3. A seller's lock that fell out of every mempool was not sent again.
+4. The guard against locking twice forgot that a deposit had once been there.
+5. Coins of equal value were not put in a fixed order.
+6. A failed report's error note outlived a later success.
+
+The first is the kind of thing the property's words "whatever the server does" are about, and
+it was in the code through every earlier check in this document. The Rust core, the model and
+the real-node tests could not have found it: it lives in the page's handling of answers.
 
 ## 6. What remains unproven
 
@@ -151,8 +224,9 @@ and no fuzzing. Assumptions U3, U4, U5, U6 and U8 are enforced there.
 4. **U3, explorers.** Two of three explorers per chain must be honest and reachable. They are
    run by few parties. A user cannot check this.
 5. **The model is small.** Time moves in 3-hour ticks, fees and the ladder are folded into one
-   "confirms within its bound" switch, and reorgs into "the view may be false". It was
-   checked three ways; what it leaves out was not.
+   "confirms within its bound" switch, a reorg is not modelled as such (it is shown on real
+   nodes instead), and a reload that loses the saved record is outside it. It was checked
+   three ways; what it leaves out was not.
 6. **The browser.** Key storage, a second device signing twice (U8), a restored old backup,
    and the served page itself: whoever controls the site can serve a page that steals keys.
    Nothing here addresses that.

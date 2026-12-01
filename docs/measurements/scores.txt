@@ -14,3 +14,16 @@ fuzzing, first round (before the fee ladder and the deletion), 1200 s per target
 fuzz api_call: Done 30486808 runs in 1201 second(s) cov: 10345 ft: 24537 corp: 4811/4317Kb; crashes: 0
 fuzz swap_messages: Done 623841 runs in 1201 second(s) cov: 3728 ft: 8272 corp: 887/9178b; crashes: 0
 fuzz adaptor_bytes: Done 1509795 runs in 1201 second(s) cov: 498 ft: 1079 corp: 53/15447b; crashes: 0
+
+JavaScript (Stryker 8.7.1, on the lab VM, 2026-12-01, commit f6476de):
+tests: node --test web/test/flow.test.mjs web/test/chain.test.mjs server/test/api.test.mjs (91 tests)
+All files    |  87.34 |   87.34 |     1892 |         6 |        275 |        0 |        0 |
+   api.mjs   |  84.66 |   84.66 |      604 |         3 |        110 |        0 |        0 |
+   watch.mjs |  92.91 |   92.91 |      236 |         0 |         18 |        0 |        0 |
+  chain.mjs  |  88.89 |   88.89 |      326 |         2 |         41 |        0 |        0 |
+  flow.mjs   |  87.27 |   87.27 |      726 |         1 |        106 |        0 |        0 |
+columns: score, score of covered, killed, timed out, survived, no coverage, errors
+history the same day: 67.9% (three files, before new tests) -> 61.2% (flow.mjs added, 43.8%) -> 71.5 -> 76.7 -> 84.4 -> 87.3
+
+fuzzing, third round (final code, ladder checks in the fuzzer), 1200 s per target, crashes: 0
+api_call 17303323 runs; swap_messages 321041 runs; adaptor_bytes 953343 runs
