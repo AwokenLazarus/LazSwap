@@ -15,6 +15,7 @@ module lazswap {
   const LIARS: int          // U3: how many of a chain's three explorers lie or withhold (no deep reorg)
   const FINISHER_LIVE: bool // U4: someone holding the finisher is always awake (server or seller's page)
   const MARGIN: int         // ticks the taker leaves before tB when it claims (1 = 3 h)
+  const DEEP_REORG: bool    // U3, the other half: a chain may be rewound past the confirmations a party waited for
 
   // A party asks three explorers whether a lock is there and acts only on what two of them
   // agree on. The honest ones answer with the truth. Each liar answers as the adversary likes
@@ -168,6 +169,22 @@ module lazswap {
   // that LOSES the saved state is outside the property (U6) and is not modelled.
   // Pages close and open; the server goes down and comes back. If the finisher must stay
   // live, the tower stays up.
+  // A reorganisation deeper than the confirmations waited for. Lock A is rewound after the
+  // seller has locked on the strength of it (its payer then spends the coin elsewhere); or
+  // lock B is rewound after the taker has shown the secret on the strength of it.
+  action reorgA = all {
+    DEEP_REORG, not(HONEST_T), lockA == "locked", lockB != "none",
+    lockA' = "none",
+    time' = time, clockA' = clockA, clockB' = clockB, lockB' = lockB, tA' = tA, tB' = tB, sigmaS' = sigmaS, claimSent' = claimSent,
+    claimAge' = claimAge, payoutSent' = payoutSent, payoutAge' = payoutAge, tOnline' = tOnline, sOnline' = sOnline, towerUp' = towerUp,
+  }
+  action reorgB = all {
+    DEEP_REORG, not(HONEST_S), lockB == "locked", claimSent,
+    lockB' = "none",
+    time' = time, clockA' = clockA, clockB' = clockB, lockA' = lockA, tA' = tA, tB' = tB, sigmaS' = sigmaS, claimSent' = claimSent,
+    claimAge' = claimAge, payoutSent' = payoutSent, payoutAge' = payoutAge, tOnline' = tOnline, sOnline' = sOnline, towerUp' = towerUp,
+  }
+
   action comeAndGo = all {
     nondet t = Set(true, false).oneOf()
     nondet s = Set(true, false).oneOf()
@@ -195,7 +212,7 @@ module lazswap {
   }
 
   action step = any {
-    takerLocks, sellerVisits, sellerPretends, takerClaims, claimConfirms, sellerRefunds, finisherPays, payoutConfirms, takerRefunds, comeAndGo, tick,
+    takerLocks, sellerVisits, sellerPretends, takerClaims, claimConfirms, sellerRefunds, finisherPays, payoutConfirms, takerRefunds, reorgA, reorgB, comeAndGo, tick,
   }
 
   // ---- the property
@@ -205,7 +222,15 @@ module lazswap {
   // The taker gave up coin A and coin B went back to the seller, or never existed.
   val takerLost = lockA == "claimed" and (lockB == "refunded" or lockB == "none")
 
-  val safe = (HONEST_S implies not(sellerLost)) and (HONEST_T implies not(takerLost))
+  // "Neither coin" also means a coin left in a lock for good. At the end of time, with nothing
+  // an honest awake party still has to do and no transaction still on its way: the taker's
+  // coin is not sitting in lock A past its refund time while the taker has no coin B, and
+  // likewise for the seller.
+  val inFlight = claimPending or payoutPending
+  val takerStuck = time == TMAX and not(urgent) and not(inFlight) and lockA == "locked" and clockA > tA and lockB != "claimed"
+  val sellerStuck = time == TMAX and not(urgent) and not(inFlight) and lockB == "locked" and clockB > tB and lockA != "claimed"
+
+  val safe = (HONEST_S implies not(sellerLost or sellerStuck)) and (HONEST_T implies not(takerLost or takerStuck))
 
   // Witnesses that the model can get somewhere at all.
   val completed = lockA == "claimed" and lockB == "claimed"
@@ -213,21 +238,27 @@ module lazswap {
 }
 
 // All assumptions hold; each party in turn faces a malicious counterparty.
-module honest_seller  { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1).* }
-module honest_taker   { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1).* }
-module both_honest    { import lazswap(HONEST_T = true,  HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1).* }
+module honest_seller  { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module honest_taker   { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module both_honest    { import lazswap(HONEST_T = true,  HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
 
 // One explorer of three lies to the honest party; everything else as assumed. This is the
 // case the property names ("one explorer per chain"): no loss.
-module one_liar_seller { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 1, FINISHER_LIVE = true, MARGIN = 1).* }
-module one_liar_taker  { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 1, FINISHER_LIVE = true, MARGIN = 1).* }
+module one_liar_seller { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 1, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module one_liar_taker  { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 1, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
 
 // One assumption dropped at a time: each should produce a loss.
-module no_u1_clocks   { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = false, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1).* }
-module no_u2_seller   { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = false, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1).* }
-module no_u2_taker    { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = false, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1).* }
-module no_u3_view     { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 2, FINISHER_LIVE = true, MARGIN = 1).* }
-module no_u3_taker   { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 2, FINISHER_LIVE = true, MARGIN = 1).* }
-module no_u4_finisher { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = false, MARGIN = 1).* }
+module no_u1_clocks   { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = false, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module no_u2_seller   { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = false, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module no_u2_taker    { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = false, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module no_u3_view     { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 2, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module no_u3_taker   { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 2, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = false).* }
+module no_u4_finisher { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = false, MARGIN = 1, DEEP_REORG = false).* }
+// A reorg past the confirmations waited for, against each honest party.
+module no_u3_reorg_seller { import lazswap(HONEST_T = false, HONEST_S = true,  CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = true).* }
+module no_u3_reorg_taker  { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 1, DEEP_REORG = true).* }
+// The server withholds and the honest party's page never comes back (closed, or its record
+// lost): the same schedule as no_u4_finisher, seen from the taker's side. Its coin stays locked.
+module no_u4_taker { import lazswap(HONEST_T = true, HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = false, MARGIN = 1, DEEP_REORG = false).* }
 // The taker claims with no margin before the seller's refund time.
-module no_margin      { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 0).* }
+module no_margin      { import lazswap(HONEST_T = true,  HONEST_S = false, CLOCKS_RUN = true, CONFIRMS = true, LIARS = 0, FINISHER_LIVE = true, MARGIN = 0, DEEP_REORG = false).* }

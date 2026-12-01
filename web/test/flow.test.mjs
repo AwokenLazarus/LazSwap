@@ -1289,3 +1289,171 @@ test("once its claim is out, the buyer's page never sends its refund, however lo
   assert.equal(s.phase, "done");
   assert.ok(w.ledgers.btc.received(x.sellerGets) > x.want - 12_000);
 });
+
+// ---- fifth batch: defaults, finished records, messages that must say why
+
+import { CONFIRMATIONS, FINAL, pick as pickCoins } from "../flow.mjs";
+
+test("defaults and constants are the ones the specification states", async () => {
+  assert.deepEqual(CONFIRMATIONS, { btc: 2, xbt: 3 });
+  assert.deepEqual(FINAL, ["done", "refunded", "cancelled", "expired"]);
+  const w = world();
+  // A page made with no clock and no confirmation counts uses the device's time and the defaults.
+  const p = w.party();
+  const bare = new Flow({ swap, chains: p.chains, api: p.api, store: p.store });
+  assert.deepEqual(bare.confirmations, { btc: 2, xbt: 3 });
+  assert.equal(bare.network, "main");
+  const now = bare.clock();
+  assert.ok(Number.isInteger(now) && Math.abs(now - Date.now() / 1000) < 5, "seconds, not milliseconds");
+  // The spend check answers with the spender's id, or null for anything that is not a spend.
+  const v = verifier(swap);
+  assert.equal(v("zz", "00".repeat(32), 0), null);
+  assert.equal(v("", "00".repeat(32), 0), null);
+  const pay = swap({ op: "pay", chain: "btc", key: key(90), utxos: [{ txid: "ab".repeat(32), vout: 3, value: 90_000 }], dest: addr(1).script, amount: 50_000, fee_rate: 2000, change: addr(2).script });
+  assert.equal(v(pay.hex, "ab".repeat(32), 3), pay.txid);
+  assert.equal(v(pay.hex, "ab".repeat(32), 2), null);
+  assert.equal(p.txid(pay.hex), pay.txid);
+  // Coins of one transaction keep their output order when their values are equal.
+  const same = [{ txid: "c".repeat(64), vout: 2, value: 5000 }, { txid: "c".repeat(64), vout: 0, value: 5000 }, { txid: "b".repeat(64), vout: 9, value: 5000 }];
+  assert.deepEqual(pickCoins(same, Infinity, 9).map((u) => `${u.txid[0]}${u.vout}`), ["b9", "c0", "c2"]);
+});
+
+test("a finished record is left as it is, whatever is asked of it", async () => {
+  const w = world();
+  const { x, t, s } = await locked(w);
+  for (const phase of ["done", "refunded", "cancelled", "expired"]) {
+    const rec = { ...structuredClone(s), phase, note: "kept" };
+    const sent = w.ledgers.xbt.txs.size + w.ledgers.btc.txs.size;
+    const out = await x.seller.sellerStep(structuredClone(rec));
+    assert.equal(out.phase, phase);
+    assert.equal(out.note, "kept", `a seller's ${phase} record is not stepped`);
+    assert.equal(w.ledgers.xbt.txs.size + w.ledgers.btc.txs.size, sent, "and nothing is sent for it");
+  }
+  for (const phase of ["done", "refunded"]) {
+    const rec = { ...structuredClone(t), phase, note: "kept" };
+    const out = await x.taker.takerStep(structuredClone(rec));
+    assert.equal(out.phase, phase);
+    assert.equal(out.note, "kept");
+  }
+  // step() goes by the record's role.
+  assert.equal((await x.seller.step({ ...structuredClone(s), phase: "done", note: "kept" })).role, "seller");
+  assert.equal((await x.taker.step({ ...structuredClone(t), phase: "done", note: "kept" })).role, "taker");
+  // A new listing starts unfunded.
+  const fresh = await w.party().list({ sell: "xbt", amount: 40_000_000, want: 15_000_000, receive: addr(1).address, refund: addr(2).address });
+  assert.equal(fresh.funded, false);
+  assert.equal(fresh.was_funded, undefined);
+});
+
+test("when a transaction cannot be published the page says why, in the explorer's words or its own", async () => {
+  const refusing = (w, chain, text) => { for (const e of w.ledgers[chain].explorers(3)) w.ledgers[chain].lie(e, (path, honest, method) => (method === "POST" ? text : honest)); };
+  // The buyer's claim.
+  for (const [explorers, expected] of [["down", /Could not publish yet: connection refused\. Keep this page open/]]) {
+    const w = world();
+    const { x, t } = await locked(w);
+    refusing(w, "xbt", explorers);
+    let r = t;
+    for (let i = 0; i < 3; i++) r = await x.taker.takerStep(r);
+    assert.equal(r.phase, "claiming");
+    assert.match(r.note, expected);
+    // Published at last, it reports its confirmations.
+    refusing(w, "xbt", undefined);
+    for (const e of w.ledgers.xbt.explorers(3)) w.ledgers.xbt.lie(e, null);
+    r = await x.taker.takerStep(r);
+    assert.match(r.note, /^Your coins are on their way\.$/);
+    r = await x.taker.takerStep(r);
+    assert.match(r.note, /on their way \(0 of 2 confirmations\)/);
+    w.ledgers.xbt.mine(1);
+    r = await x.taker.takerStep(r);
+    assert.match(r.note, /1 of 2 confirmations/);
+  }
+  // The buyer's refund.
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await taken(w, x);
+  w.advance(t.refund_time + 3601);
+  for (const e of w.ledgers.btc.explorers(3)) w.ledgers.btc.lie(e, (path, honest, method) => (method === "POST" ? "down" : honest));
+  t = await x.taker.takerStep(t);
+  assert.match(t.note, /Your refund is due; could not publish it yet \(connection refused\)/);
+  for (const e of w.ledgers.btc.explorers(3)) w.ledgers.btc.lie(e, null);
+  t = await x.taker.takerStep(t);
+  assert.match(t.note, /^Your refund has been sent and is confirming\.$/);
+  // Sent before and still unconfirmed, with the explorers refusing to take it again: it is on its way, not "could not".
+  for (const e of w.ledgers.btc.explorers(3)) w.ledgers.btc.lie(e, (path, honest, method) => (method === "POST" ? "down" : honest));
+  t = await x.taker.takerStep(t);
+  assert.match(t.note, /^Your refund has been sent and is confirming\.$/);
+  // The seller's lock, and the seller's deposit going home: the page's own words when the explorer gives none.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  await taken(w2, y);
+  let s = await y.seller.sellerStep(y.s);
+  const quiet = { tip: y.seller.chains.xbt.tip.bind(y.seller.chains.xbt), tx: y.seller.chains.xbt.tx.bind(y.seller.chains.xbt), utxos: y.seller.chains.xbt.utxos.bind(y.seller.chains.xbt), spends: y.seller.chains.xbt.spends.bind(y.seller.chains.xbt), feeRate: y.seller.chains.xbt.feeRate.bind(y.seller.chains.xbt), broadcast: async () => ({ accepted: 0, errors: [] }) };
+  y.seller.chains.xbt = quiet;
+  s = await y.seller.sellerStep(s);
+  assert.match(s.note, /Could not publish the lock yet: no explorer answered$/);
+  const w3 = world();
+  const z = await start(w3, "xbt");
+  z.seller.chains.xbt.broadcast = async () => ({ accepted: 0, errors: [] });
+  await assert.rejects(z.seller.cancel(z.s), /could not send the deposit back yet: no explorer answered$/);
+  z.seller.chains.xbt.broadcast = async () => ({ accepted: 0, errors: ["mempool full"] });
+  await assert.rejects(z.seller.cancel(await z.seller.store.get(`swap/${z.s.id}`)), /could not send the deposit back yet: mempool full$/);
+});
+
+test("fee and amount messages name the chain; a fee of exactly a tenth is allowed", async () => {
+  const w = world();
+  const x = await start(w, "xbt");
+  const f = w.party();
+  const terms = (over) => ({ ...x.listing.terms, ...over });
+  await assert.rejects(f.checkFees(terms({ fee_rate_b: 20_001 })), /mining fee for XBT is far above/);
+  await assert.rejects(f.checkFees(terms({ fee_rate_a: 20_001 })), /mining fee for BTC is far above/);
+  // 200 vbytes at 10 sat/vB is 2,000 sats: a tenth of 20,000 exactly.
+  await f.checkFees(terms({ fee_rate_a: 10_000, amount_a: 20_000 }));
+  await assert.rejects(f.checkFees(terms({ fee_rate_a: 10_001, amount_a: 20_000 })), /amount of BTC is too small/);
+  await assert.rejects(f.checkFees(terms({ fee_rate_b: 10_001, amount_b: 20_000 })), /amount of XBT is too small/);
+  // A listing whose deposit covers exactly what it sells is funded.
+  const l = structuredClone(x.listing);
+  const funded = w.ledgers.xbt.received(x.s.deposit_address);
+  assert.ok(funded >= l.deposit_sats);
+  assert.equal((await w.party().take({ ...l, deposit_sats: l.terms.amount_b }, { receive: x.takerGets, refund: x.takerRefund })).phase, "pay");
+});
+
+test("stray payments: what is refunded, what is ignored, and when the hold has run out", async () => {
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  // Exactly 2,000 sats is not worth a refund of its own; 2,001 is.
+  w.pay("btc", t.lock_a_address, 2_000);
+  w.pay("btc", t.lock_a_address, 2_001);
+  w.ledgers.btc.mine();
+  w.pay("btc", t.lock_a_address, 9_999); // unconfirmed: not judged yet
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "lost");
+  assert.match(t.note, /A payment of 2001 sats arrived/);
+  assert.equal(Object.keys(t.extra_refunds).length, 1);
+  // The same refund is not made twice over.
+  const made = t.extra_refunds[Object.keys(t.extra_refunds)[0]];
+  t.phase = "pay";
+  t = await x.taker.takerStep(t);
+  assert.equal(t.extra_refunds[Object.keys(t.extra_refunds)[0]], made);
+  // The hold: at its last second the page still waits; past it, it says not to pay.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  let t2 = await y.taker.take(y.listing, { receive: y.takerGets, refund: y.takerRefund });
+  w2.advance(t2.reserved_until);
+  t2 = await y.taker.takerStep(t2);
+  assert.match(t2.note, /Waiting for your payment of 15000000 sats/);
+  w2.advance(t2.reserved_until + 1);
+  t2 = await y.taker.takerStep(t2);
+  assert.match(t2.note, /do not pay now/);
+  // A payment seen while the server cannot extend the hold: the page carries on with the hold it has.
+  const w3 = world();
+  const z = await start(w3, "xbt");
+  let t3 = await z.taker.take(z.listing, { receive: z.takerGets, refund: z.takerRefund });
+  const until = t3.reserved_until;
+  w3.pay("btc", t3.lock_a_address, t3.amount);
+  w3.advance(until - 60);
+  const real = z.taker.api;
+  z.taker.api = async (method, path, ...rest) => { if (path.endsWith("/reserve")) throw new Error("offline"); return real(method, path, ...rest); };
+  t3 = await z.taker.takerStep(t3);
+  assert.equal(t3.reserved_until, until);
+  assert.match(t3.note, /first confirmation/);
+});

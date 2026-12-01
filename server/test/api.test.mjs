@@ -1005,3 +1005,93 @@ test("a refund is kept only for a confirmed payment on a chain that can be read"
   assert.equal((await env.store.list("refund", ["pending"])).length, 1, "left twice, kept once");
   assert.ok(env.swap);
 });
+
+// ---- shapes and edges: every refusal is a plain "bad request", never a crash
+
+test("misshapen requests are refused as bad requests, whatever their shape", async () => {
+  const env = world();
+  const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  let n = 0;
+  const bad400 = async (body, why) => assert.rejects(handle(env, "POST", "/api/listings", body, `shape-${n++}`), (e) => { assert.equal(e instanceof HttpError && e.status, 400, `${why}: ${e.message}`); return true; });
+  // Things that are not strings where hex is wanted. (A list of hex digits has a length too.)
+  for (const v of [null, undefined, 7, {}, ["a", "b"], Array.from({ length: 64 }, () => "a"), true]) {
+    await bad400({ ...good, auth_hash: v }, "auth_hash");
+    await bad400({ ...good, deposit_pubkey: v }, "deposit_pubkey");
+    await bad400({ ...good, deposit_proof: v }, "deposit_proof");
+    await bad400({ ...good, listing: { ...good.listing, ks: v } }, "ks");
+    await bad400({ ...good, listing: { ...good.listing, recv_a: v } }, "recv_a");
+  }
+  for (const listing of [null, undefined, 5, "x", []]) await bad400({ ...good, listing }, "listing");
+  for (const t of [undefined, 5, true, [], "terms"]) await bad400({ ...good, terms: t }, "terms");
+  // Odd-length and over-long hex; the longest allowed is allowed.
+  await bad400({ ...good, deposit_proof: "abc" }, "odd hex");
+  await bad400({ ...good, deposit_proof: "ab".repeat(81) }, "81 bytes");
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_proof: "ab".repeat(80) }, `shape-${n++}`), (e) => e.status === 400 && /^listing: /.test(e.message), "80 bytes pass the shape check and fail the proof");
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...good, listing: { ...good.listing, recv_a: "00".repeat(34) } }, `shape-${n++}`), (e) => e.status === 400 && /^listing: /.test(e.message), "34 bytes of script pass the shape check");
+  // A deposit that covers exactly what is sold is enough to list; an email of 254 characters is one.
+  const exact = await handle(env, "POST", "/api/listings", { ...good, deposit_sats: terms.amount_b, email: `${"a".repeat(249)}@b.io` }, `shape-${n++}`);
+  assert.equal((await env.store.get("listing", exact.id)).deposit_sats, terms.amount_b);
+  assert.equal((await env.store.get("email", exact.id)).email.length, 254);
+  // The listing's price is what is wanted per unit sold, and the public view carries no secrets.
+  const view = await get(env, `/api/listings/${exact.id}`);
+  assert.equal(view.price, terms.amount_a / terms.amount_b);
+  assert.deepEqual(Object.keys(view).sort(), ["created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "status", "terms", "updated"]);
+  assert.equal(view.expires - view.created, 30 * 24 * 3600);
+
+  // Takes, lock reports and refunds of the wrong shape.
+  const { id, seller: s2 } = await list(env, null, 31);
+  const t = await takeIt(env, id, s2.listing);
+  env.chains.btc.add(t.lockA.hex);
+  for (const take of [null, undefined, 5, "x", true]) await assert.rejects(post(env, `/api/listings/${id}/take`, { ...t.request, take }), (e) => e.status === 400);
+  for (const refund of [null, 5, "xyz", "ab".repeat(1001)]) await assert.rejects(post(env, `/api/listings/${id}/take`, { ...t.request, refund_a_tx: refund }), (e) => e.status === 400);
+  for (const email of [5, {}, "nope", "a b@c.io"]) await assert.rejects(post(env, `/api/listings/${id}/take`, { ...t.request, email }), (e) => e.status === 400 && /email/.test(e.message));
+  assert.equal((await env.store.get("listing", id)).status, "open", "none of these touched the listing");
+  await post(env, `/api/listings/${id}/take`, t.request);
+  const visit = visitOf(s2, t.request.take, env.clock);
+  for (const [lk, f] of [[null, visit.finisher], [visit.locked, null], ["x", visit.finisher], [visit.locked, "x"], [5, 5], [undefined, undefined]]) {
+    await assert.rejects(post(env, `/api/listings/${id}/locked`, { locked: lk, finisher: f, refund_b_tx: visit.refund_b_tx.hex }, SELLER_TOKEN), (e) => { assert.equal(e.status, 400, e.message); return true; });
+  }
+  assert.equal((await env.store.get("listing", id)).status, "taken");
+  // Ids that are not ids.
+  for (const bad of ["", "abc", "g".repeat(18), "0".repeat(17), "0".repeat(19), "A".repeat(18)]) await assert.rejects(get(env, `/api/listings/${bad || "%20"}`), (e) => e.status === 404);
+});
+
+test("holds and cancellations at their exact seconds", async () => {
+  const env = world();
+  const { id } = await list(env, null);
+  const a = await sha("a".repeat(40));
+  const held = await reserveAs(env, id, a);
+  // The seller may cancel from the second the hold has run out, not one before.
+  env.clock = held.reserved_until - 1;
+  await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409);
+  env.clock = held.reserved_until;
+  assert.deepEqual(await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), {});
+  // A take from someone else is let in from that same second.
+  const env2 = world();
+  const two = await list(env2, null);
+  const h2 = await reserveAs(env2, two.id, a);
+  const t = await takeIt(env2, two.id, two.seller.listing);
+  t.request.auth_hash = await sha("u".repeat(40));
+  env2.chains.btc.add(t.lockA.hex);
+  env2.clock = h2.reserved_until - 1;
+  await assert.rejects(post(env2, `/api/listings/${two.id}/take`, t.request), (e) => e.status === 409);
+  env2.clock = h2.reserved_until;
+  assert.deepEqual(await post(env2, `/api/listings/${two.id}/take`, t.request), {});
+  // A first hold is never refused as "held recently": that is for a taker who let one lapse.
+  const env3 = world();
+  const three = await list(env3, null);
+  const first = await reserveAs(env3, three.id, a);
+  assert.ok(first.reserved_until);
+  assert.equal((await env3.store.get("listing", three.id)).holds.takers[a].n, 1);
+  // The list of who held it is kept to forty names.
+  const env4 = world();
+  const four = await list(env4, null);
+  const l = await env4.store.get("listing", four.id);
+  l.holds = { day: env4.clock, n: 0, takers: Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`${i}`.padStart(64, "0"), { n: 1, last: 0 }])) };
+  await env4.store.put("listing", four.id, "open", l);
+  await reserveAs(env4, four.id, a);
+  const takers = Object.keys((await env4.store.get("listing", four.id)).holds.takers);
+  assert.equal(takers.length, 40);
+  assert.ok(takers.includes(a) && !takers.includes("0".repeat(64)), "the oldest name made way");
+});

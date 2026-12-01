@@ -12,24 +12,41 @@
 const TA_LEN = 16, MIN_LEFT = 10, TB_LEN = 4, TMAX = 26;
 
 export const CONFIGS = {
-  honest_seller:  { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
-  honest_taker:   { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
-  both_honest:    { HONEST_T: true,  HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
-  one_liar_seller:{ HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 1, FINISHER_LIVE: true,  MARGIN: 1 },
-  one_liar_taker: { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 1, FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u1_clocks:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: false, CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u2_seller:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: false, LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u2_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: false, LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u3_view:     { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 2, FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u3_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 2, FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u4_finisher: { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: false, MARGIN: 1 },
-  no_margin:      { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 0 },
+  honest_seller:  { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  honest_taker:   { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  both_honest:    { HONEST_T: true,  HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  one_liar_seller:{ HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 1, FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  one_liar_taker: { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 1, FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  no_u1_clocks:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: false, CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  no_u2_seller:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: false, LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  no_u2_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: false, LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  no_u3_view:     { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 2, FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  no_u3_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 2, FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: false },
+  no_u4_finisher: { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: false, MARGIN: 1, DEEP_REORG: false },
+  no_u3_reorg_seller: { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true, CONFIRMS: true, LIARS: 0, FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: true },
+  no_u3_reorg_taker:  { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true, CONFIRMS: true, LIARS: 0, FINISHER_LIVE: true,  MARGIN: 1, DEEP_REORG: true },
+  no_u4_taker:        { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true, CONFIRMS: true, LIARS: 0, FINISHER_LIVE: false, MARGIN: 1, DEEP_REORG: false },
+  no_margin:      { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 0, DEEP_REORG: false },
 };
 
 const init = () => ({ time: 0, clockA: 0, clockB: 0, lockA: "none", lockB: "none", tA: 0, tB: 0, sigmaS: false, claimSent: false, claimAge: 0,
   payoutSent: false, payoutAge: 0, tOnline: true, sOnline: true, towerUp: true });
 
 // Every successor of state `s` under configuration `c`, as [action name, next state].
+// Whether an honest, awake party still has something it does at once (time waits for it).
+export function urgentIn(c, s) {
+  const finisherAwake = s.towerUp || (c.HONEST_S && s.sOnline) || !c.HONEST_S;
+  const sellerRefunder = s.towerUp || s.sOnline, takerRefunder = s.towerUp || s.tOnline;
+  const honestClaimOk = s.lockB === "locked" && s.sigmaS && !s.claimSent && s.time + c.MARGIN <= s.tB;
+  const claimPending = s.claimSent && s.lockB === "locked", payoutPending = s.payoutSent && s.lockA === "locked";
+  return (c.HONEST_T && s.tOnline && honestClaimOk)
+    || (finisherAwake && s.claimSent && s.lockA === "locked" && !s.payoutSent)
+    || (c.HONEST_S && sellerRefunder && s.lockB === "locked" && s.clockB > s.tB && !s.claimSent)
+    || (c.HONEST_T && takerRefunder && s.lockA === "locked" && s.clockA > s.tA && !s.claimSent)
+    || (c.CONFIRMS && claimPending && s.claimAge >= 1)
+    || (c.CONFIRMS && payoutPending && s.payoutAge >= 1);
+}
+
 export function next(c, s) {
   // Three explorers, two must agree; `k` of the liars say the lock is there.
   const sees = (truth, k) => (truth ? 3 - c.LIARS : 0) + k >= 2;
@@ -60,6 +77,8 @@ export function next(c, s) {
   if (s.claimSent && s.lockA === "locked" && !s.payoutSent && finisherAwake) to("finisherPays", { payoutSent: true, payoutAge: 0 });
   if (payoutPending) to("payoutConfirms", { lockA: "claimed" });
   if (s.lockA === "locked" && s.clockA > s.tA && ((c.HONEST_T && takerRefunder && !s.claimSent) || !c.HONEST_T)) to("takerRefunds", { lockA: "refunded" });
+  if (c.DEEP_REORG && !c.HONEST_T && s.lockA === "locked" && s.lockB !== "none") to("reorgA", { lockA: "none" });
+  if (c.DEEP_REORG && !c.HONEST_S && s.lockB === "locked" && s.claimSent) to("reorgB", { lockB: "none" });
   for (const t of [true, false]) for (const so of [true, false]) for (const w of c.FINISHER_LIVE ? [true] : [true, false])
     to("comeAndGo", { tOnline: t, sOnline: so, towerUp: c.FINISHER_LIVE ? true : w });
   if (s.time < TMAX && !urgent) {
@@ -72,7 +91,12 @@ export function next(c, s) {
 
 const sellerLost = (s) => s.lockB === "claimed" && (s.lockA === "refunded" || s.lockA === "none");
 const takerLost = (s) => s.lockA === "claimed" && (s.lockB === "refunded" || s.lockB === "none");
-export const safe = (c, s) => (!c.HONEST_S || !sellerLost(s)) && (!c.HONEST_T || !takerLost(s));
+// A coin left in a lock for good: at the end of time, with nothing an honest awake party still has
+// to do and no transaction still on its way.
+const inFlight = (s) => (s.claimSent && s.lockB === "locked") || (s.payoutSent && s.lockA === "locked");
+const takerStuck = (c, s) => s.time === TMAX && !urgentIn(c, s) && !inFlight(s) && s.lockA === "locked" && s.clockA > s.tA && s.lockB !== "claimed";
+const sellerStuck = (c, s) => s.time === TMAX && !urgentIn(c, s) && !inFlight(s) && s.lockB === "locked" && s.clockB > s.tB && s.lockA !== "claimed";
+export const safe = (c, s) => (!c.HONEST_S || !(sellerLost(s) || sellerStuck(c, s))) && (!c.HONEST_T || !(takerLost(s) || takerStuck(c, s)));
 
 // Breadth-first over everything reachable. Returns the number of states, whether both normal
 // endings were reached, and the shortest path to a loss if there is one.
