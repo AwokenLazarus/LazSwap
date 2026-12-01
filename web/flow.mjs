@@ -253,8 +253,10 @@ export class Flow {
           if (rec.reported) delete rec.report_error; else rec.report_error = e.message;
         }
       }
+      // The lock is sent again while it is unconfirmed, and also when it is nowhere to be seen
+      // (dropped from every mempool), as long as the buyer would still have time to collect.
       const lock = await b.tx(rec.lock_b_tx.txid).catch(() => null);
-      if (lock && !lock.confirmations) await b.broadcast(rec.lock_b_tx.hex);
+      if (!lock?.confirmations && (await this.now()) + CLAIM_MARGIN <= rec.refund_time) await b.broadcast(rec.lock_b_tx.hex);
       const until = new Date(rec.pay_deadline * 1000 - 6 * 3600_000).toLocaleString();
       const spent = await lockSpends(b, this.swap, this.sellerLock(rec));
       if (spent.claim) {
@@ -409,6 +411,13 @@ export class Flow {
       rec.take = this.swap({ op: "taker_take", state: rec.state, lock_a_tx: seen.hex }).take;
       await this.save(this.note(rec, "paid", "Payment confirmed. Telling the seller."));
     }
+    // From the moment the payment is confirmed until the secret is shown, the refund comes
+    // first: once it is due it is sent, whatever the server or the seller is saying. No answer
+    // from anyone, however odd or however often repeated, can keep this page from it.
+    if (rec.phase === "paid" || rec.phase === "taken") {
+      const due = await this.takerRefund(rec);
+      if (due) return due;
+    }
     if (rec.phase === "paid") {
       try {
         await this.api("POST", `/api/listings/${rec.id}/take`, { take: rec.take, refund_a_tx: rec.refund_tx, auth_hash: await sha256hex(rec.token), email: rec.email });
@@ -421,7 +430,7 @@ export class Flow {
         } else if (e.status === 400) {
           return this.lost(rec, `The server could not accept this payment for the listing (${e.message}).`, 3);
         } else {
-          return (await this.takerRefund(rec)) || this.save(this.note(rec, null, `Payment confirmed. Waiting to tell the seller (${e.message}).`));
+          return this.save(this.note(rec, null, `Payment confirmed. Waiting to tell the seller (${e.message}).`));
         }
       }
       rec.lost_votes = 0;
@@ -432,15 +441,15 @@ export class Flow {
       let sw;
       try { sw = await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token); } catch (e) {
         if (e.status === 403 || e.status === 404) return this.lost(rec, "The seller turned this request down.", 3);
-        return (await this.takerRefund(rec)) || this.save(this.note(rec, null, `Waiting for the server (${e.message}).`));
+        return this.save(this.note(rec, null, `Waiting for the server (${e.message}).`));
       }
-      rec.lost_votes = 0;
-      if (!sw.locked) return (await this.takerRefund(rec)) || this.save(this.note(rec, null, `Waiting for the seller to answer. If they never do, your payment comes back after ${new Date((rec.refund_time + 3600) * 1000).toLocaleString()}.`));
+      if (!sw.locked) { rec.lost_votes = 0; return this.save(this.note(rec, null, `Waiting for the seller to answer. If they never do, your payment comes back after ${new Date((rec.refund_time + 3600) * 1000).toLocaleString()}.`)); }
       let lockB;
       try { lockB = this.swap({ op: "tx_of", tx: sw.locked.lock_b_tx }); } catch { return this.lost(rec, "The seller's answer could not be read.", 3); }
+      rec.lost_votes = 0;
       const seen = await b.tx(lockB.txid);
       const need = this.confirmations[terms.chain_b];
-      if (!seen) return (await this.takerRefund(rec)) || this.save(this.note(rec, null, "The seller says they have locked. Their transaction is not on chain yet."));
+      if (!seen) return this.save(this.note(rec, null, "The seller says they have locked. Their transaction is not on chain yet."));
       if (seen.confirmations < need) return this.save(this.note(rec, null, `The seller has locked. ${seen.confirmations} of ${need} confirmations.`));
       // Collecting shows the secret, so it is done only on a lock that checks out, in good time.
       let made;

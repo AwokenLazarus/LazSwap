@@ -284,7 +284,8 @@ async function leaveRefund(env, body, ip) {
 // own until it is on chain.
 export async function keepRefund(env, l) {
   const w = l.swap;
-  await env.store.put("refund", `${l.id}-${w.taken}`, "pending", { updated: env.now(), chain: l.terms.chain_a, tx: w.refund_a_tx, at: w.refund_a_time, spk: w.lock_a_script, lock: w.lock_a });
+  // Keyed by the payment itself: two takes of one listing, even in the same second, are two records.
+  await env.store.put("refund", `${l.id}-${w.lock_a_txid.slice(0, 24)}`, "pending", { updated: env.now(), chain: l.terms.chain_a, tx: w.refund_a_tx, at: w.refund_a_time, spk: w.lock_a_script, lock: w.lock_a });
 }
 
 // The seller's page found the take wanting. The listing opens again.

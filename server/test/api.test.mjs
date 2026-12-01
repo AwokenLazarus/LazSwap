@@ -883,3 +883,125 @@ test("a listing leaves the board when its deposit does, and its two-hour clock s
   await watch(env3);
   assert.equal((await env3.store.get("listing", three.id)).status, "open");
 });
+
+// ---- one listing, one swap: requests that come twice, late, or at the same moment
+
+test("a listing changed by another request in between is not written over", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const one = await takeIt(env, id, seller.listing, 22), two = await takeIt(env, id, seller.listing, 23);
+  two.request.auth_hash = await sha("u".repeat(40));
+  env.chains.btc.add(one.lockA.hex);
+  env.chains.btc.add(two.lockA.hex);
+  // Two buyers' takes arrive together: each reads the listing as open, then each writes.
+  const results = await Promise.allSettled([post(env, `/api/listings/${id}/take`, one.request), post(env, `/api/listings/${id}/take`, two.request)]);
+  const won = results.filter((r) => r.status === "fulfilled").length;
+  assert.equal(won, 1, "exactly one take holds the listing");
+  const lost = results.find((r) => r.status === "rejected").reason;
+  assert.equal(lost.status, 409);
+  const kept = await env.store.get("listing", id);
+  const winner = results[0].status === "fulfilled" ? one : two;
+  assert.equal(kept.swap.lock_a_txid, winner.lockA.txid, "and the listing holds the winner's take, whole");
+  assert.equal(kept.swap.take.kt, winner.request.take.kt);
+  // The same for a write that started from a stale read: refused, nothing changed.
+  const env2 = world();
+  const b = await list(env2, null);
+  const realPut = env2.store.put.bind(env2.store);
+  let raced = false;
+  env2.store.put = async (kind, key, status, doc, from) => {
+    if (kind === "listing" && status === "reserved" && !raced) { raced = true; await handle(env2, "POST", `/api/listings/${b.id}/cancel`, {}, "s", SELLER_TOKEN); }
+    return realPut(kind, key, status, doc, from);
+  };
+  await assert.rejects(reserveAs(env2, b.id, await sha("a".repeat(40))), (e) => e.status === 409 && /changed meanwhile/.test(e.message));
+  assert.equal((await env2.store.get("listing", b.id)).status, "cancelled");
+});
+
+test("a seller's lock is taken once; later reports, rejections and cancellations change nothing", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  // Before any take: nothing to lock, nothing to reject.
+  const visit0 = visitOf(seller, request.take, env.clock);
+  await assert.rejects(post(env, `/api/listings/${id}/locked`, lockedBody(visit0), SELLER_TOKEN), (e) => e.status === 409);
+  await assert.rejects(post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN), (e) => e.status === 409);
+  await post(env, `/api/listings/${id}/take`, request);
+  await assert.rejects(post(env, `/api/listings/${id}/reject`, {}, TAKER_TOKEN), (e) => e.status === 403);
+  await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409, "a taken listing cannot be cancelled");
+  await assert.rejects(post(env, `/api/listings/${id}/locked`, { locked: "x", finisher: visit0.finisher, refund_b_tx: visit0.refund_b_tx.hex }, SELLER_TOKEN), (e) => e.status === 400);
+  await assert.rejects(post(env, `/api/listings/${id}/locked`, { locked: visit0.locked, finisher: 7, refund_b_tx: visit0.refund_b_tx.hex }, SELLER_TOKEN), (e) => e.status === 400);
+  await assert.rejects(post(env, `/api/listings/${id}/locked`, { locked: visit0.locked, refund_b_tx: visit0.refund_b_tx.hex }, SELLER_TOKEN), (e) => e.status === 400);
+  env.chains.xbt.add(visit0.lock_b_tx.hex);
+  await post(env, `/api/listings/${id}/locked`, lockedBody(visit0), SELLER_TOKEN);
+  const first = await env.store.get("listing", id);
+  // A second lock for the same take (another device, a later clock): refused, the first stands.
+  const again = swap({ op: "seller_lock", state: seller.state, take: request.take, utxos: [{ txid: "ee".repeat(32), vout: 0, value: seller.deposit_sats }], now: env.clock + 900 });
+  await assert.rejects(post(env, `/api/listings/${id}/locked`, lockedBody(again), SELLER_TOKEN), (e) => e.status === 409);
+  await assert.rejects(post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN), (e) => e.status === 409, "a locked swap cannot be rejected");
+  await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409);
+  const after = await env.store.get("listing", id);
+  assert.equal(after.swap.lock_b_txid, first.swap.lock_b_txid);
+  assert.deepEqual(after.swap.finisher, first.swap.finisher);
+  assert.equal(after.status, "locked");
+});
+
+test("a rejected take leaves its refund on watch, and the seller is mailed once however often the listing is taken", async () => {
+  const env = world();
+  const { id, seller } = await list(env, "seller@example.org");
+  const one = await takeIt(env, id, seller.listing, 22);
+  env.chains.btc.add(one.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, one.request);
+  assert.equal(env.mails.length, 1);
+  // As if the take's refund had not been put on watch yet.
+  const l = await env.store.get("listing", id);
+  l.swap.refund_kept = false;
+  await env.store.put("listing", id, "taken", l);
+  for (const r of await env.store.list("refund", ["pending"])) await env.store.delete("refund", r.id);
+  await post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 1, "the rejection put it there");
+  const open = await env.store.get("listing", id);
+  assert.equal(open.status, "open");
+  assert.equal(open.swap, null);
+  // Taken again by someone else: no second mail to the address the lister typed.
+  const two = await takeIt(env, id, seller.listing, 23);
+  two.request.auth_hash = await sha("u".repeat(40));
+  env.chains.btc.add(two.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, two.request);
+  assert.equal(env.mails.length, 1);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 2, "each buyer's refund is watched under its own record");
+  // A listing made without an email mails nobody; a failing mail server stops nothing.
+  const env2 = world();
+  const quiet = await list(env2, null);
+  const t = await takeIt(env2, quiet.id, quiet.seller.listing);
+  env2.chains.btc.add(t.lockA.hex);
+  await post(env2, `/api/listings/${quiet.id}/take`, t.request);
+  assert.equal(env2.mails.length, 0);
+  const env3 = world();
+  env3.mail = async () => { throw new Error("smtp down"); };
+  const loud = await list(env3, "seller@example.org");
+  const t3 = await takeIt(env3, loud.id, loud.seller.listing);
+  env3.chains.btc.add(t3.lockA.hex);
+  assert.deepEqual(await post(env3, `/api/listings/${loud.id}/take`, { ...t3.request, email: "buyer@example.org" }), {});
+  assert.equal((await env3.store.get("listing", loud.id)).status, "taken");
+});
+
+test("a refund is kept only for a confirmed payment on a chain that can be read", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { taker, lockA, request } = await takeIt(env, id, seller.listing);
+  const body = { chain: "btc", lock_txid: lockA.txid, script: taker.lock_a_witness_script, kt: taker.kt, ks: taker.ks, refund_tx: request.refund_a_tx };
+  env.chains.btc.add(lockA.hex, { confirmations: 0 });
+  await assert.rejects(post(env, "/api/refunds", body), (e) => e.status === 425, "in a mempool is not confirmed");
+  for (const chain of ["ltc", undefined, "BTC", ""]) await assert.rejects(post(env, "/api/refunds", { ...body, chain }), (e) => e.status === 400 && /chain/.test(e.message));
+  const tx = env.chains.btc.tx;
+  env.chains.btc.tx = async () => { throw new Error("no quorum"); };
+  await assert.rejects(post(env, "/api/refunds", body), (e) => e.status === 503);
+  await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 503, "nor is a take accepted while the chain cannot be read");
+  assert.equal((await env.store.get("listing", id)).status, "open");
+  env.chains.btc.tx = tx;
+  confirm(env.chains.btc, lockA.txid, 1);
+  await post(env, "/api/refunds", body);
+  await post(env, "/api/refunds", body);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 1, "left twice, kept once");
+  assert.ok(env.swap);
+});
