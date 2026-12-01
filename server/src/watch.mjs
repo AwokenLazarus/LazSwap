@@ -11,7 +11,7 @@
 // ignored. When the chain cannot be read it tries again next minute; a refund that is due is
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
-import { keepRefund, takerMail } from "./api.mjs";
+import { keepRefund, takerMail, UNFUNDED_TTL } from "./api.mjs";
 import { lockSpends, payOut } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
@@ -115,16 +115,29 @@ export async function watch(env) {
     if (l.reserved_until <= now) await put(l, "open", "reserved");
   }
 
-  // Open listings: funded or not (confirmed coins only), and expiry.
-  for (const l of await env.store.oldest("listing", ["open"], PER_RUN)) {
-    if (l.expires <= now) { await put(l, "expired", "open"); continue; }
-    const funded = await guard(`funds ${l.id}`, async () => {
-      const coins = await env.chains[l.terms.chain_b].utxos(address(env, l.deposit_script));
-      return coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0) >= l.deposit_sats;
-    });
-    if (funded !== undefined) l.funded = funded;
-    if (funded) report.funded++;
-    await put(l, "open", "open");
+  // Listings on the board ("open") and listings waiting for their deposit ("unfunded"): which
+  // is which (confirmed coins only), and expiry. The two are gone through separately, so that
+  // a crowd of listings nobody funds cannot keep the funded ones from being looked at.
+  for (const was of ["open", "unfunded"]) {
+    for (const l of await env.store.oldest("listing", [was], PER_RUN)) {
+      if (l.expires <= now) { await put(l, "expired", was); continue; }
+      const funded = await guard(`funds ${l.id}`, async () => {
+        const coins = await env.chains[l.terms.chain_b].utxos(address(env, l.deposit_script));
+        return coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0) >= l.deposit_sats;
+      });
+      if (funded !== undefined) l.funded = funded;
+      if (funded) report.funded++;
+      // When the chain could not be read, the listing stays where it is.
+      const next = funded === undefined ? was : funded ? "open" : "unfunded";
+      if (next === "unfunded" && was === "open") l.unfunded_since = now;
+      if (next === "unfunded" && now > (l.unfunded_since ?? l.created) + UNFUNDED_TTL) {
+        l.outcome = "never funded";
+        await env.store.delete("email", l.id);
+        await put(l, "expired", was);
+        continue;
+      }
+      await put(l, next, was);
+    }
   }
   if (now % 3600 < 60) await guard("prune", () => env.store.prune(now));
   return report;

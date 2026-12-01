@@ -176,3 +176,28 @@ test("payOut sends the step that is due, and nothing once a step has confirmed",
   c = chain({});
   assert.equal((await payOut(c, ladder.slice(0, 1), at(20 * BUMP_AFTER, 60))).txid, "t0");
 });
+
+// Which of the coins at a deposit address the page spends.
+import { pick } from "../flow.mjs";
+
+test("the page spends its own deposit, not the dust a stranger buried it under", () => {
+  const dust = Array.from({ length: 3000 }, (_, n) => ({ txid: String(n).padStart(64, "0"), vout: 0, value: 546 + (n % 400) }));
+  const own = { txid: "f".repeat(64), vout: 1, value: 4_000_300 };
+  // Asked for just enough: the one real coin, and nothing else.
+  assert.deepEqual(pick([...dust, own], 4_000_300, 20), [own]);
+  // Asked for everything worth spending (what a lock takes): the real coin and no dust.
+  assert.deepEqual(pick([...dust, own], Infinity, 20), [own]);
+  // Two deposits that are both needed.
+  const half = [{ txid: "a".repeat(64), vout: 0, value: 2_500_000 }, { txid: "b".repeat(64), vout: 0, value: 2_000_000 }];
+  assert.deepEqual(pick([...dust, ...half], 4_000_300, 20), half);
+  // A sweep takes the largest, never more than the limit, never coins under 1000 sats.
+  const swept = pick([...dust, own], Infinity, 20);
+  assert.equal(swept.length, 1);
+  const many = Array.from({ length: 50 }, (_, n) => ({ txid: String(n).padStart(64, "1"), vout: 0, value: 5000 + n }));
+  const top = pick(many, Infinity, 20);
+  assert.equal(top.length, 20);
+  assert.equal(top[0].value, 5049);
+  assert.equal(top[19].value, 5030);
+  assert.deepEqual(pick([], 1, 20), []);
+  assert.deepEqual(pick(dust.slice(0, 400), 1, 20).length, 0, "nothing but dust under 1000 sats");
+});

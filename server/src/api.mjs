@@ -8,6 +8,11 @@
 
 const MAX_BODY = 64 * 1024;
 const LISTING_TTL = 30 * 24 * 3600;
+// A listing is "unfunded" until its deposit is confirmed on chain, and only then "open" and on
+// the board. Posting a listing costs nothing, so unfunded ones are few and short-lived: no
+// more than this many at once, each gone after UNFUNDED_TTL without a deposit.
+export const MAX_UNFUNDED = 200;
+export const UNFUNDED_TTL = 2 * 3600;
 // How long a taker has, after reserving a listing, to pay and hand in its take.
 export const RESERVE_SECS = 45 * 60;
 const HEX = /^[0-9a-f]*$/;
@@ -86,10 +91,11 @@ async function createListing(env, body, ip) {
   if (!Number.isSafeInteger(body.deposit_sats) || body.deposit_sats < terms.amount_b) throw bad("deposit_sats");
   const email = emailOf(body);
   const now = env.now();
+  if ((await env.store.list("listing", ["unfunded"], MAX_UNFUNDED)).length >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   const id = newId();
   const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
-  await env.store.put("listing", id, "open", doc);
+  await env.store.put("listing", id, "unfunded", doc);
   if (email) await env.store.put("email", id, "kept", { updated: now, email });
   return { id };
 }
@@ -115,8 +121,8 @@ async function cancel(env, id, token) {
   if (!(await authed(token, l.auth))) throw new HttpError(403, "not your listing");
   // A hold that has run out does not stop a seller from cancelling.
   const lapsed = l.status === "reserved" && l.reserved_until <= env.now();
-  if (l.status !== "open" && !lapsed) throw new HttpError(409, `the listing is ${l.status}`);
-  await save(env, l, "cancelled", "open,reserved");
+  if (l.status !== "open" && l.status !== "unfunded" && !lapsed) throw new HttpError(409, `the listing is ${l.status}`);
+  await save(env, l, "cancelled", "open,unfunded,reserved");
   await env.store.delete("email", id);
   return {};
 }

@@ -44,9 +44,14 @@ const sha = async (t) => [...new Uint8Array(await crypto.subtle.digest("SHA-256"
 const SELLER_TOKEN = "s".repeat(40), TAKER_TOKEN = "t".repeat(40);
 
 // A seller's page lists; returns what the page keeps.
-async function list(env, email = "seller@example.org", seed = 21) {
+// With `fund` the deposit is on chain and the watchtower has seen it: the listing is on the board.
+async function list(env, email = "seller@example.org", seed = 21, fund = true) {
   const seller = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
   const { id } = await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN), email });
+  if (fund) {
+    env.chains.xbt.coins.set(seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats, confirmed: true }]);
+    await watch(env);
+  }
   return { id, seller };
 }
 
@@ -66,21 +71,24 @@ const confirm = (chain, txid, n = 2) => { chain.txs.get(txid).confirmations = n;
 
 test("a swap runs through the server, and the watchtower pays the seller", async () => {
   const env = world();
-  const { id, seller } = await list(env);
+  const { id, seller } = await list(env, "seller@example.org", 21, false);
+  // A listing is not on the board, and cannot be held or taken, until its deposit is confirmed.
   let board = await get(env, "/api/listings");
-  assert.equal(board.listings.length, 1);
-  assert.equal(board.listings[0].funded, false);
-  assert.equal(JSON.stringify(board).includes("auth"), false, "no token hash on the board");
-  assert.equal(JSON.stringify(board).includes("example.org"), false, "no email on the board");
+  assert.equal(board.listings.length, 0);
+  assert.equal((await get(env, `/api/listings/${id}`)).funded, false);
+  await assert.rejects(post(env, `/api/listings/${id}/reserve`, { auth_hash: await sha(TAKER_TOKEN) }), /unfunded/);
 
   // Unconfirmed coins at the deposit address are not funds yet; confirmed ones are.
   env.chains.xbt.coins.set(seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats, confirmed: false }]);
   await watch(env);
-  assert.equal((await get(env, "/api/listings")).listings[0].funded, false);
+  assert.equal((await get(env, "/api/listings")).listings.length, 0);
   env.chains.xbt.coins.get(seller.deposit_address)[0].confirmed = true;
   await watch(env);
   board = await get(env, "/api/listings");
+  assert.equal(board.listings.length, 1);
   assert.equal(board.listings[0].funded, true);
+  assert.equal(JSON.stringify(board).includes("auth"), false, "no token hash on the board");
+  assert.equal(JSON.stringify(board).includes("example.org"), false, "no email on the board");
 
   // A take whose payment is not on chain is not accepted.
   const { taker, lockA, request } = await takeIt(env, id, board.listings[0].listing);
@@ -268,6 +276,8 @@ test("while LazSwap is not open only the operator starts anything; a lister must
   await assert.rejects(handle(env, "POST", "/api/listings", good, "x"), (e) => e.status === 403);
   await assert.rejects(handle(env, "POST", "/api/listings", good, "x", null, "q".repeat(40)), (e) => e.status === 403);
   const { id } = await asOp("/api/listings", good);
+  env.chains.xbt.coins.set(seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats, confirmed: true }]);
+  await watch(env);
   await assert.rejects(post(env, `/api/listings/${id}/reserve`, { auth_hash: await sha(TAKER_TOKEN) }), (e) => e.status === 403);
   await asOp(`/api/listings/${id}/reserve`, { auth_hash: await sha(TAKER_TOKEN) });
   assert.equal((await get(env, "/api/listings")).listings.length, 1, "anyone may look");
@@ -396,4 +406,36 @@ test("a listing is held for the taker who reserved it", async () => {
   env.clock += 46 * 60;
   await post(env, `/api/listings/${id}/take`, request);
   assert.equal((await env.store.get("listing", id)).status, "taken");
+});
+
+test("listings nobody funds stay off the board, are few, and do not last", async () => {
+  const env = world();
+  const { MAX_UNFUNDED, UNFUNDED_TTL } = await import("../src/api.mjs");
+  // A funded listing first, then a crowd of empty ones from many addresses.
+  const real = await list(env, null, 21);
+  const post1 = async (n) => {
+    const seller = swap({ op: "seller_new", terms, seed: key(40 + (n % 200)), recv_a: addr(1).script, refund_b: addr(2).script });
+    return handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) }, `ip${n}`, null);
+  };
+  for (let n = 0; n < MAX_UNFUNDED; n++) await post1(n);
+  await assert.rejects(post1(MAX_UNFUNDED), (e) => e.status === 429 && /waiting for their deposit/.test(e.message));
+  // The board shows the one that is funded, and the watchtower still looks at it every run.
+  assert.deepEqual((await get(env, "/api/listings")).listings.map((l) => l.id), [real.id]);
+  env.chains.xbt.coins.set(real.seller.deposit_address, []);
+  await watch(env);
+  assert.equal((await get(env, "/api/listings")).listings.length, 0, "a listing whose deposit left is off the board on the next run");
+  env.chains.xbt.coins.set(real.seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: real.seller.deposit_sats, confirmed: true }]);
+  // Its turn among the unfunded comes round; it is back within the hour.
+  for (let i = 0; i < 25 && !(await get(env, "/api/listings")).listings.length; i++) { env.clock += 60; await watch(env); }
+  assert.deepEqual((await get(env, "/api/listings")).listings.map((l) => l.id), [real.id]);
+
+  // Two hours on, the empty ones are gone and there is room again.
+  env.clock += UNFUNDED_TTL;
+  for (let i = 0; i < 25; i++) { env.clock += 60; await watch(env); }
+  assert.equal((await env.store.list("listing", ["unfunded"], 500)).length, 0);
+  assert.deepEqual((await get(env, "/api/listings")).listings.map((l) => l.id), [real.id], "the funded one is untouched");
+  await post1(1);
+  // A seller can still cancel a listing it never funded.
+  const mine = await list(env, null, 33, false);
+  assert.deepEqual(await post(env, `/api/listings/${mine.id}/cancel`, {}, SELLER_TOKEN), {});
 });

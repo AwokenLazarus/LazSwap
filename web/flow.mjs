@@ -34,6 +34,20 @@ async function sha256hex(text) {
 }
 
 // The swap code said no for a reason that will not change by waiting.
+// A transaction of the page's own spends at most this many coins, and none below DUST sats.
+const MAX_INPUTS = 20, DUST = 1000;
+// The largest coins first, until they add up to `need` or there are `max` of them.
+export function pick(coins, need, max) {
+  const out = [];
+  let sum = 0;
+  for (const u of coins.filter((u) => u.value >= DUST).sort((x, y) => y.value - x.value || (x.txid < y.txid ? -1 : 1) || x.vout - y.vout)) {
+    if (out.length >= max || sum >= need) break;
+    out.push({ txid: u.txid, vout: u.vout, value: u.value });
+    sum += u.value;
+  }
+  return out;
+}
+
 const permanent = (e) => /^(Refused|TooLate|Terms|AlreadyLocked)/.test(e.message);
 
 export function verifier(swap) {
@@ -128,8 +142,20 @@ export class Flow {
     return this.save(this.note(rec, "listed", "Send your coins to the deposit address to fund the listing."));
   }
 
+  // The coins at a listing's deposit address. Anyone can send coins to an address, so a
+  // stranger can bury a deposit under thousands of tiny ones: explorers then refuse to list
+  // the address at all. The page therefore remembers its real coins (the largest confirmed
+  // ones) each time it does get a list, and falls back to those when it cannot.
   async deposit(rec) {
-    return this.chains[rec.terms.chain_b].utxos(rec.deposit_address);
+    try {
+      const coins = await this.chains[rec.terms.chain_b].utxos(rec.deposit_address);
+      const kept = pick(coins.filter((u) => u.confirmed), Infinity, MAX_INPUTS);
+      if (kept.length) rec.coins = kept;
+      return coins;
+    } catch (e) {
+      if (!rec.coins?.length) throw e;
+      return rec.coins.map((u) => ({ ...u, confirmed: true }));
+    }
   }
 
   async reject(rec, why) {
@@ -175,12 +201,22 @@ export class Flow {
       // above it, wait for them to come back down: the buyer's lock has many hours left, and
       // the check above ends the wait when it does not.
       if (terms.fee_rate_a * 2 < await a.feeRate()) return this.save(this.note(rec, null, "Mining fees are far above what this listing was priced for. Waiting for them to fall before locking your coins."));
-      const coins = (await this.deposit(rec)).filter((u) => u.confirmed).map(({ txid, vout: n, value }) => ({ txid, vout: n, value }));
+      // Every confirmed coin worth spending goes into the lock, largest first, with the change
+      // to the refund address: nothing is left at the deposit address for a second lock to
+      // spend. Dust that others sent is left alone.
+      const coins = pick((await this.deposit(rec)).filter((u) => u.confirmed), Infinity, MAX_INPUTS);
       let visit;
       try {
         visit = this.swap({ op: "seller_lock", state: rec.state, take: sw.take, utxos: coins, now });
       } catch (e) {
-        if (/Short|NoCoins/.test(e.message)) return this.save(this.note(rec, null, "The deposit does not cover the listing. Top it up to continue."));
+        // A deposit that was there and is gone was most likely spent by this same listing's
+        // lock, made in another browser or before a backup was restored. Topping it up would
+        // let this page lock a second time for one buyer, so the page says so and stops.
+        if (/Short|NoCoins/.test(e.message)) {
+          return this.save(this.note(rec, null, rec.funded
+            ? "The deposit for this listing has already been spent. If you opened this listing in another browser, or restored an older backup, the swap is running there: continue in that browser or restore your latest backup. Do not send more coins to this address."
+            : "The deposit does not cover the listing. Top it up to continue."));
+        }
         if (permanent(e)) return this.reject(rec, e.message);
         throw e;
       }
@@ -253,7 +289,9 @@ export class Flow {
       rec.phase = "cancelled";
       await this.save(rec);
     }
-    const coins = (await this.deposit(rec)).map(({ txid, vout, value }) => ({ txid, vout, value }));
+    // The largest coins, at most MAX_INPUTS in one transaction. Coins too small to be worth
+    // their own fee are left where they are.
+    const coins = pick(await this.deposit(rec), Infinity, MAX_INPUTS);
     if (!coins.length) return this.save(this.note(rec, null, "Nothing is left at the deposit address."));
     const back = this.swap({ op: "seller_withdraw", state: rec.state, utxos: coins });
     const sent = await this.chains[rec.terms.chain_b].broadcast(back.hex);
