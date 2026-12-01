@@ -33,3 +33,5 @@ U3 reorg Xbt: 3 blocks rewound; taker kept B (claim 09bab1be78af61b360af3a145c9b
 U3 replacement Btc: unconfirmed payment to lock A feb82c5a8fdfd34f5732d43442324678dd92b279b77878ef2f868994643e68ad replaced by 693a12675c352b08c060a02a7e55179194459a0a30bd5d4f490473edc5702897 (1 conf); lock A known to the node: false
 U3 replacement Xbt: unconfirmed payment to lock A 8c984f5bde512c71b1419c8c8fa6e18203e26f94d3a439c37957effce41f53ea replaced by 7e05c8f383dcb7772017eea2f5ad26a97cf898ad736edc4eb7fa0ed3ce724463 (1 conf); lock A known to the node: false
 test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.71s
+replay Xbt node: signed the Btc way (hash type 0x01): ACCEPTED; signed its own way (0x21): accepted
+replay Btc node: signed the Xbt way (hash type 0x21): refused (mempool-script-verify-flag-failed (Signature hash type missing or not understood)); signed its own way (0x01): accepted
