@@ -39,3 +39,13 @@ All files    |  90.10 |   90.10 |     1932 |        34 |        216 |        0 |
   chain.mjs  |  89.15 |   89.15 |      332 |         5 |         41 |        0 |        0 |
   flow.mjs   |  92.32 |   92.32 |      761 |         8 |         64 |        0 |        0 |
 [32m09:05:08 (283978) INFO MutationTestExecutor[39m Done in 91 minutes 22 seconds.
+
+JavaScript, last run (Stryker 8.7.1 on the lab VM, 2026-12-01, 118 tests):
+All files    |  93.58 |   93.58 |     2031 |        10 |        140 |        0 |        0 |
+   api.mjs   |  90.22 |   90.22 |      643 |         3 |         70 |        0 |        0 |
+   watch.mjs |  94.49 |   94.49 |      240 |         0 |         14 |        0 |        0 |
+  chain.mjs  |  93.92 |   93.92 |      352 |         3 |         23 |        0 |        0 |
+  flow.mjs   |  96.04 |   96.04 |      796 |         4 |         33 |        0 |        0 |
+[32m12:51:44 (1719336) INFO MutationTestExecutor[39m Done in 56 minutes 38 seconds.
+killed 2031 + timed out 10 = 2041 of 2181; survived 140 (41 wording, 99 in js-logic-survivors.txt, each reviewed in js-survivors-reviewed.md)
+history: 61.2% -> 71.5 -> 76.7 -> 84.4 -> 87.3 -> 90.1 -> 92.0 -> 92.8 -> 93.2 -> 93.6

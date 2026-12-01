@@ -130,8 +130,16 @@ payout's one output pays the seller, so only the seller's key spends it). The se
 child at a high fee: accepted, and it does hold off the ladder's higher steps (`insufficient
 fee`), but parent and child confirm together, which is what the seller wanted.
 
-Not exercised: a mempool of the default 300 MB under real network load, and anything that
-needs the real XBT network's miners.
+**The live networks on the day** (read from the explorers on 2026-12-01 at 09:10 UTC; an
+observation, not a test). XBT: the last 15 blocks were a median 29% full, 7.8 minutes apart
+(26 at most); 12,166 transactions were waiting, nearly all paying under 1 sat/vB; 2 sat/vB was
+the explorers' fee for the next block. The SHA-256 fork: blocks full, 6.2 minutes apart (35 at
+most), 75,190 waiting, 1 sat/vB for the next block. A listing made that day signs its
+transactions at twice those rates. Both chains were far inside every window the swap needs.
+
+Not exercised, because it cannot be from here: a mempool of the default 300 MB under real
+load, and how the real XBT network's miners order blocks and stamp them. A small swap left
+standing on mainnet is the test of those.
 
 ## 5. How good the tests are
 
@@ -178,24 +186,24 @@ the real server and swap code on it.
 
 | File | What it is | Mutations | Caught | Score |
 |---|---|---|---|---|
-| `web/flow.mjs` | the page's steps for both users | 833 | 769 | 92.3% |
-| `web/chain.mjs` | reading the chains through explorers, the two-of-three rule | 378 | 337 | 89.2% |
-| `server/src/watch.mjs` | the watchtower | 254 | 237 | 93.3% |
-| `server/src/api.mjs` | the server's requests | 717 | 623 | 86.9% |
-| All four | | 2,182 | 1,966 | **90.1%** |
+| `web/flow.mjs` | the page's steps for both users | 833 | 800 | 96.0% |
+| `web/chain.mjs` | reading the chains through explorers, the two-of-three rule | 378 | 355 | 93.9% |
+| `server/src/watch.mjs` | the watchtower | 254 | 240 | 94.5% |
+| `server/src/api.mjs` | the server's requests | 716 | 646 | 90.2% |
+| All four | | 2,181 | 2,041 | **93.6%** |
 
-The first run of the same tool, before these tests, scored 61% (page flow 44%).
+The first run of the same tool, before these tests, scored 61% (page flow 44%). There are now
+118 tests in the three files.
 
-Of the 216 survivors, 109 change only the wording of a message, a log note or a pattern for
-one. The other 107 are listed in `docs/measurements/js-logic-survivors.txt` and read one by
-one, in fifteen groups, in `docs/measurements/js-survivors-reviewed.md`: fallbacks of `null`
-against `undefined`, a request's shape checked twice, edges where either side is safe, writes
-that repeat a write, bookkeeping, routes looser than they need be, and paths where the page
-shows another message after nothing was signed. None that I could find removes a check the
-property rests on. That is one person's reading of 107 lines, not a proof; the Rust core shows
-what such a reading is worth, since seventeen of its twenty "redundant" survivors turned out
-to be testable. One JavaScript survivor of an earlier run was real too (the buyer's page must
-not refund once its claim is out) and has its test.
+Of the 140 survivors, 41 blank the wording of a note, an error or a mail (the tests check the
+wording that tells a user what to do and by when, including every time the page shows, not
+every sentence). The other 99 are in `docs/measurements/js-logic-survivors.txt`, and each has
+its line in `docs/measurements/js-survivors-reviewed.md` with the reason it survives: most are
+equivalent (a fallback of `null` against `undefined`; a loose check followed at once by a
+strict one that refuses the same input; a write that repeats a write), the rest are labels and
+bookkeeping nothing reads. Those reasons are arguments, not measurements. They were arrived
+at by trying to kill each one first: three passes over the list took it from 152 to 99 and on
+the way found two more faults and three untested guards.
 
 Those tests cover, by name: three outcomes in each direction; one explorer per chain lying in
 seven ways (silent, down, inventing spends, denying them, racing ahead, refusing or swallowing
@@ -205,7 +213,7 @@ the claim margin at its edge; refunds at and after their times; the fee ladder; 
 against a waiting payout; no refund at all once the claim is out; requests of every wrong
 shape; holds, expiries and refunds at their exact seconds.
 
-**What the tests found.** Six faults, all in the JavaScript, all fixed:
+**What the tests found.** Seven faults, all in the JavaScript, all fixed:
 
 1. *Bears on the property.* A server that kept answering the buyer's page with an unreadable
    lock, a lock that never confirms, or "taken" followed by errors, held the page in a waiting
@@ -215,10 +223,13 @@ shape; holds, expiries and refunds at their exact seconds.
    refund before anything else (`docs/protocol.md`, step 6).
 2. Two takes of one listing in the same second shared one refund record on the watchtower, so
    the first buyer's refund would have dropped off it.
-3. A seller's lock that fell out of every mempool was not sent again.
-4. The guard against locking twice forgot that a deposit had once been there.
-5. Coins of equal value were not put in a fixed order.
-6. A failed report's error note outlived a later success.
+3. A seller's cancel that crossed with a buyer's fresh hold won, leaving the buyer with a pay
+   address for a cancelled listing. Every write of a listing is now conditional on the state
+   it was read in, and each has a race test.
+4. A seller's lock that fell out of every mempool was not sent again.
+5. The guard against locking twice forgot that a deposit had once been there.
+6. Coins of equal value were not put in a fixed order.
+7. A failed report's error note outlived a later success.
 
 The first is the kind of thing the property's words "whatever the server does" are about, and
 it was in the code through every earlier check in this document. The Rust core, the model and

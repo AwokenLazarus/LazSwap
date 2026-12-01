@@ -1,107 +1,99 @@
-watch.mjs:27 ConditionalE | l.swap.log.length > 50 => true
-watch.mjs:27 EqualityOper | l.swap.log.length > 50 => l.swap.log.length >= 50
-watch.mjs:51 ConditionalE | !paid.sent => false
-watch.mjs:55 ArrowFunctio | () => null => () => undefined
-watch.mjs:100 ConditionalE | !l.swap.refund_kept => true
-watch.mjs:110 ConditionalE | over => true
-watch.mjs:129 ConditionalE | funded => true
-watch.mjs:132 ConditionalE | next === "unfunded" => true
-chain.mjs:7 ObjectLitera | { => {}
-chain.mjs:8 ArrayDeclara | ["https://mempool.lazarus-xbt.xyz", "https://mempool.guide", => []
-chain.mjs:9 ArrayDeclara | ["https://mempool.space", "https://blockstream.info", "https => []
-chain.mjs:18 ArrowFunctio | (...args) => fetch(...args) => () => undefined
-chain.mjs:54 MethodExpres | (await this.#all("/blocks/tip/height", "text")).map(([, h])  => (await this.#all("/blocks/tip/height", "text")
-chain.mjs:55 ConditionalE | heights.length < this.quorum => false
-chain.mjs:59 OptionalChai | block?.mediantime => block.mediantime
-chain.mjs:71 ArrowFunctio | () => null => () => undefined
-chain.mjs:81 ArrayDeclara | [] => ["Stryker was here"]
-chain.mjs:82 ArrayDeclara | [] => ["Stryker was here"]
-chain.mjs:95 ConditionalE | typeof e.spent === "boolean" => true
-chain.mjs:97 ConditionalE | typeof t === "string" => true
-chain.mjs:98 ConditionalE | address => true
-chain.mjs:100 ArrayDeclara | [] => ["Stryker was here"]
-chain.mjs:100 OptionalChai | i?.vout => i.vout
-chain.mjs:119 BooleanLiter | true => false
-chain.mjs:122 OptionalChai | r.reason?.message => r.reason.message
-chain.mjs:130 ArrowFunctio | () => null => () => undefined
-chain.mjs:133 OptionalChai | est?.["1"] => est["1"]
-chain.mjs:133 OptionalChai | est?.["2"] => est["2"]
-chain.mjs:156 ArrowFunctio | () => null => () => undefined
-chain.mjs:177 ArrowFunctio | () => null => () => undefined
-api.mjs:9 ArithmeticOp | 64 * 1024 => 64 / 1024
-api.mjs:15 ArithmeticOp | 2 * 3600 => 2 / 3600
-api.mjs:27 ConditionalE | typeof v !== "string" => false
-api.mjs:48 ConditionalE | token.length < 32 => false
-api.mjs:48 ConditionalE | token.length > 128 => false
-api.mjs:48 ConditionalE | typeof token !== "string" || token.length < 32 || token.leng => false
-api.mjs:62 ConditionalE | typeof terms !== "object" => false
-api.mjs:65 ConditionalE | n <= 0 => false
-api.mjs:65 EqualityOper | n <= 0 => n < 0
-api.mjs:85 OptionalChai | body.listing?.recv_a => body.listing.recv_a
-api.mjs:104 ConditionalE | typeof id !== "string" => false
-api.mjs:104 ConditionalE | typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id) => false
-api.mjs:104 LogicalOpera | typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id) => typeof id !== "string" && !/^[0-9a-f]{18}$/.te
-api.mjs:123 ConditionalE | l.status === "reserved" => true
-api.mjs:143 ConditionalE | l.status === "reserved" => true
-api.mjs:148 ConditionalE | t.n > 0 => true
-api.mjs:148 EqualityOper | t.n > 0 => t.n >= 0
-api.mjs:151 EqualityOper | Object.keys(h.takers).length > 40 => Object.keys(h.takers).length >= 40
-api.mjs:171 ConditionalE | l.status === "reserved" => true
-api.mjs:174 ConditionalE | typeof t !== "object" => false
-api.mjs:174 LogicalOpera | !t || typeof t !== "object" => !t && typeof t !== "object"
-api.mjs:187 ArrayDeclara | [] => ["Stryker was here"]
-api.mjs:191 BooleanLiter | true => false
-api.mjs:194 ConditionalE | email => true
-api.mjs:202 ConditionalE | typeof body.email !== "string" => false
-api.mjs:221 ConditionalE | !e => false
-api.mjs:245 ConditionalE | !lk || typeof lk !== "object" => false
-api.mjs:245 ConditionalE | !lk || typeof lk !== "object" || !f => false
-api.mjs:245 ConditionalE | !lk || typeof lk !== "object" || !f || typeof f !== "object" => false
-api.mjs:245 ConditionalE | typeof f !== "object" => false
-api.mjs:245 ConditionalE | typeof lk !== "object" => false
-api.mjs:245 LogicalOpera | !lk || typeof lk !== "object" => !lk && typeof lk !== "object"
-api.mjs:245 LogicalOpera | !lk || typeof lk !== "object" || !f || typeof f !== "object" => (!lk || typeof lk !== "object" || !f) && typeo
-api.mjs:245 LogicalOpera | !lk || typeof lk !== "object" || !f => (!lk || typeof lk !== "object") && !f
-api.mjs:279 MethodExpres | info.txid.slice(0, 24) => info.txid
-api.mjs:288 MethodExpres | w.lock_a_txid.slice(0, 24) => w.lock_a_txid
-api.mjs:297 ConditionalE | !l.swap.refund_kept => true
-api.mjs:306 ConditionalE | parts.length === 1 => true
-api.mjs:311 ConditionalE | parts.length === 1 => true
-api.mjs:317 ConditionalE | l.status === "reserved" => true
-api.mjs:322 ConditionalE | method === "GET" => true
-api.mjs:322 ConditionalE | parts.length === 3 && method === "GET" => true
-api.mjs:322 ConditionalE | parts[2] === "swap" => true
-api.mjs:322 LogicalOpera | parts.length === 3 && method === "GET" && parts[2] === "swap => parts.length === 3 && method === "GET" || part
-api.mjs:322 LogicalOpera | parts.length === 3 && method === "GET" => parts.length === 3 || method === "GET"
-flow.mjs:43 ConditionalE | x.txid > y.txid => false
-flow.mjs:162 BlockStateme | { if (e.status !== 409) throw e; } => {}
-flow.mjs:162 ConditionalE | e.status !== 409 => false
-flow.mjs:162 EqualityOper | e.status !== 409 => e.status === 409
-flow.mjs:178 ConditionalE | rec.funded => true
-flow.mjs:191 ConditionalE | sw.status === "expired" => true
-flow.mjs:196 ConditionalE | permanent(e) || /^take|missing|invalid/.test(e.message) => true
-flow.mjs:217 ConditionalE | /Short|NoCoins/.test(e.message) => true
-flow.mjs:218 ConditionalE | rec.funded || rec.was_funded => true
-flow.mjs:222 ConditionalE | permanent(e) => false
-flow.mjs:222 ConditionalE | permanent(e) => true
-flow.mjs:244 ConditionalE | !rec.reported => true
-flow.mjs:251 ArrowFunctio | () => null => () => undefined
-flow.mjs:258 ArrowFunctio | () => null => () => undefined
-flow.mjs:289 ConditionalE | e.status !== 409 => false
-flow.mjs:351 EqualityOper | (await a.tip()).mediantime <= rec.refund_time => (await a.tip()).mediantime < rec.refund_time
-flow.mjs:380 ArrowFunctio | (u) => u.confirmed => () => undefined
-flow.mjs:383 ConditionalE | rec.extra_refunds?.[key] => false
-flow.mjs:384 ArrowFunctio | () => null => () => undefined
-flow.mjs:388 OptionalChai | rec.extra_refunds?.[`${u.txid}:${u.vout}`] => rec.extra_refunds[`${u.txid}:${u.vout}`]
-flow.mjs:399 ArrowFunctio | () => null => () => undefined
-flow.mjs:410 ArrowFunctio | () => null => () => undefined
-flow.mjs:427 ArrowFunctio | () => true => () => undefined
-flow.mjs:427 BooleanLiter | true => false
-flow.mjs:427 ConditionalE | x.status === 404 => false
-flow.mjs:429 ConditionalE | ours === null => true
-flow.mjs:452 ConditionalE | !seen => false
-flow.mjs:457 ConditionalE | permanent(e) => true
-flow.mjs:466 ArrowFunctio | () => null => () => undefined
-flow.mjs:481 ArrayDeclara | [] => ["Stryker was here"]
-flow.mjs:481 ObjectLitera | { accepted: 1, errors: [] } => {}
-flow.mjs:489 ConditionalE | rec.role === "seller" => false
+api.mjs:27 ConditionalExp | typeof v !== "string" => false
+api.mjs:48 ConditionalExp | typeof token !== "string" || token.length < 32 || token.length > 128 => false
+api.mjs:48 ConditionalExp | token.length < 32 => false
+api.mjs:48 ConditionalExp | token.length > 128 => false
+api.mjs:62 ConditionalExp | typeof terms !== "object" => false
+api.mjs:65 ConditionalExp | n <= 0 => false
+api.mjs:65 EqualityOperat | n <= 0 => n < 0
+api.mjs:85 OptionalChaini | body.listing?.recv_a => body.listing.recv_a
+api.mjs:87 StringLiteral  | "deposit_pubkey" => ""
+api.mjs:99 StringLiteral  | "kept" => ""
+api.mjs:104 ConditionalExp | typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id) => false
+api.mjs:104 LogicalOperato | typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id) => typeof id !== "string" && !/^[0-9a-f]{18
+api.mjs:104 ConditionalExp | typeof id !== "string" => false
+api.mjs:104 Regex          | /^[0-9a-f]{18}$/ => /[0-9a-f]{18}$/
+api.mjs:104 Regex          | /^[0-9a-f]{18}$/ => /^[0-9a-f]{18}/
+api.mjs:142 StringLiteral  | "auth_hash" => ""
+api.mjs:150 ConditionalExp | t.n > 0 => true
+api.mjs:150 EqualityOperat | t.n > 0 => t.n >= 0
+api.mjs:153 EqualityOperat | Object.keys(h.takers).length > 40 => Object.keys(h.takers).length >= 40
+api.mjs:169 StringLiteral  | "auth_hash" => ""
+api.mjs:176 ConditionalExp | !t || typeof t !== "object" => false
+api.mjs:176 LogicalOperato | !t || typeof t !== "object" => !t && typeof t !== "object"
+api.mjs:176 ConditionalExp | typeof t !== "object" => false
+api.mjs:177 StringLiteral  | "refund_a_tx" => ""
+api.mjs:193 BooleanLiteral | true => false
+api.mjs:196 StringLiteral  | "kept" => ""
+api.mjs:204 ConditionalExp | typeof body.email !== "string" => false
+api.mjs:215 StringLiteral  | "kept" => ""
+api.mjs:217 BlockStatement | { console.log("mail failed", String(err?.message).slice(0, 80)); } => {}
+api.mjs:217 MethodExpressi | String(err?.message).slice(0, 80) => String(err?.message)
+api.mjs:217 OptionalChaini | err?.message => err.message
+api.mjs:223 ConditionalExp | !e => false
+api.mjs:226 BlockStatement | { console.log("mail failed", String(err?.message).slice(0, 80)); } => {}
+api.mjs:226 MethodExpressi | String(err?.message).slice(0, 80) => String(err?.message)
+api.mjs:226 OptionalChaini | err?.message => err.message
+api.mjs:247 ConditionalExp | !lk || typeof lk !== "object" || !f || typeof f !== "object" => false
+api.mjs:247 LogicalOperato | !lk || typeof lk !== "object" || !f || typeof f !== "object" => (!lk || typeof lk !== "object" || !f) &&
+api.mjs:247 ConditionalExp | !lk || typeof lk !== "object" || !f => false
+api.mjs:247 LogicalOperato | !lk || typeof lk !== "object" || !f => (!lk || typeof lk !== "object") && !f
+api.mjs:247 ConditionalExp | !lk || typeof lk !== "object" => false
+api.mjs:247 LogicalOperato | !lk || typeof lk !== "object" => !lk && typeof lk !== "object"
+api.mjs:247 ConditionalExp | typeof lk !== "object" => false
+api.mjs:247 ConditionalExp | typeof f !== "object" => false
+api.mjs:248 StringLiteral  | "refund_b_tx" => ""
+api.mjs:267 StringLiteral  | "script" => ""
+api.mjs:267 StringLiteral  | "lock_txid" => ""
+api.mjs:267 StringLiteral  | "kt" => ""
+api.mjs:267 StringLiteral  | "ks" => ""
+api.mjs:269 StringLiteral  | "refund_tx" => ""
+api.mjs:299 ConditionalExp | !l.swap.refund_kept => true
+api.mjs:306 StringLiteral  | "local" => ""
+api.mjs:307 Regex          | /^\/api\// => /\/api\//
+watch.mjs:27 ConditionalExp | l.swap.log.length > 50 => true
+watch.mjs:27 EqualityOperat | l.swap.log.length > 50 => l.swap.log.length >= 50
+watch.mjs:54 StringLiteral  | "seller refunded" => ""
+watch.mjs:55 ArrowFunction  | () => null => () => undefined
+watch.mjs:92 StringLiteral  | `listing ${l.id}` => ``
+watch.mjs:100 ConditionalExp | !l.swap.refund_kept => true
+watch.mjs:107 StringLiteral  | `refund ${r.id}` => ``
+watch.mjs:109 StringLiteral  | "done" => ""
+watch.mjs:132 ConditionalExp | next === "unfunded" => true
+watch.mjs:142 StringLiteral  | "prune" => ""
+chain.mjs:54 MethodExpressi | (await this.#all("/blocks/tip/height", "text")).map(([, h]) => Number( => (await this.#all("/blocks/tip/height", "
+chain.mjs:54 StringLiteral  | "text" => ""
+chain.mjs:55 ConditionalExp | heights.length < this.quorum => false
+chain.mjs:55 StringLiteral  | "explorers do not answer" => ""
+chain.mjs:57 StringLiteral  | "text" => ""
+chain.mjs:59 OptionalChaini | block?.mediantime => block.mediantime
+chain.mjs:59 StringLiteral  | "explorers gave no block time" => ""
+chain.mjs:68 StringLiteral  | "text" => ""
+chain.mjs:71 ArrowFunction  | () => null => () => undefined
+chain.mjs:81 ArrayDeclarati | [] => ["Stryker was here"]
+chain.mjs:97 ConditionalExp | typeof t === "string" => true
+chain.mjs:100 ArrayDeclarati | [] => ["Stryker was here"]
+chain.mjs:100 OptionalChaini | i?.vout => i.vout
+chain.mjs:105 StringLiteral  | "text" => ""
+chain.mjs:119 BooleanLiteral | true => false
+chain.mjs:130 ArrowFunction  | () => null => () => undefined
+chain.mjs:133 OptionalChaini | est?.["2"] => est["2"]
+chain.mjs:133 OptionalChaini | est?.["1"] => est["1"]
+chain.mjs:138 StringLiteral  | "no fee estimate" => ""
+chain.mjs:156 ArrowFunction  | () => null => () => undefined
+chain.mjs:177 ArrowFunction  | () => null => () => undefined
+flow.mjs:51 Regex          | /^(Refused|TooLate|Terms|AlreadyLocked)/ => /(Refused|TooLate|Terms|AlreadyLocked)/
+flow.mjs:196 ConditionalExp | permanent(e) || /^take|missing|invalid/.test(e.message) => true
+flow.mjs:196 Regex          | /^take|missing|invalid/ => /take|missing|invalid/
+flow.mjs:222 ConditionalExp | permanent(e) => true
+flow.mjs:244 ConditionalExp | !rec.reported => true
+flow.mjs:251 ArrowFunction  | () => null => () => undefined
+flow.mjs:258 ArrowFunction  | () => null => () => undefined
+flow.mjs:351 EqualityOperat | (await a.tip()).mediantime <= rec.refund_time => (await a.tip()).mediantime < rec.refund_
+flow.mjs:383 ConditionalExp | rec.extra_refunds?.[key] => false
+flow.mjs:384 ArrowFunction  | () => null => () => undefined
+flow.mjs:399 ArrowFunction  | () => null => () => undefined
+flow.mjs:410 ArrowFunction  | () => null => () => undefined
+flow.mjs:427 ArrowFunction  | () => true => () => undefined
+flow.mjs:466 ArrowFunction  | () => null => () => undefined
+flow.mjs:481 ObjectLiteral  | { accepted: 1, errors: [] } => {}
+flow.mjs:481 ArrayDeclarati | [] => ["Stryker was here"]
