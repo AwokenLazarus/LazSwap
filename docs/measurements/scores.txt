@@ -40,7 +40,7 @@ All files    |  90.10 |   90.10 |     1932 |        34 |        216 |        0 |
   flow.mjs   |  92.32 |   92.32 |      761 |         8 |         64 |        0 |        0 |
 [32m09:05:08 (283978) INFO MutationTestExecutor[39m Done in 91 minutes 22 seconds.
 
-JavaScript, last run (Stryker 8.7.1 on the lab VM, 2026-12-01, 118 tests):
+JavaScript, last run (Stryker 8.7.1 on the lab VM, 2026-12-01, 115 tests):
 All files    |  93.58 |   93.58 |     2031 |        10 |        140 |        0 |        0 |
    api.mjs   |  90.22 |   90.22 |      643 |         3 |         70 |        0 |        0 |
    watch.mjs |  94.49 |   94.49 |      240 |         0 |         14 |        0 |        0 |

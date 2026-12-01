@@ -196,7 +196,7 @@ the real server and swap code on it.
 | All four | | 2,181 | 2,041 | **93.6%** |
 
 The first run of the same tool, before these tests, scored 61% (page flow 44%). There are now
-118 tests in the three files.
+115 tests in the three files.
 
 Of the 140 survivors, 41 blank the wording of a note, an error or a mail (the tests check the
 wording that tells a user what to do and by when, including every time the page shows, not

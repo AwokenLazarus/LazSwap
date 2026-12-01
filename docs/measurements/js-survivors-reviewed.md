@@ -1,7 +1,7 @@
 # The JavaScript's surviving mutations, line by line
 
 Stryker 8.7.1 on `web/flow.mjs`, `web/chain.mjs`, `server/src/watch.mjs`, `server/src/api.mjs`
-(2,181 mutations, 2,041 caught, 93.6%), run on the lab VM against the 118 tests of `web/test/flow.test.mjs`, `web/test/chain.test.mjs`
+(2,181 mutations, 2,041 caught, 93.6%), run on the lab VM against the 115 tests of `web/test/flow.test.mjs`, `web/test/chain.test.mjs`
 and `server/test/api.test.mjs`. Scores are in `scores.txt`. The survivors are of two kinds.
 
 **Wording.** Mutations that blank the text of a note to the user, an error message or a mail.
