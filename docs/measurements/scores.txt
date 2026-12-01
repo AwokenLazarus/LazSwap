@@ -49,3 +49,10 @@ All files    |  93.58 |   93.58 |     2031 |        10 |        140 |        0 |
 [32m12:51:44 (1719336) INFO MutationTestExecutor[39m Done in 56 minutes 38 seconds.
 killed 2031 + timed out 10 = 2041 of 2181; survived 140 (41 wording, 99 in js-logic-survivors.txt, each reviewed in js-survivors-reviewed.md)
 history: 61.2% -> 71.5 -> 76.7 -> 84.4 -> 87.3 -> 90.1 -> 92.0 -> 92.8 -> 93.2 -> 93.6
+
+Branch claim-ladder (commit 789a867), 2026-12-01, lab VM:
+Rust core: 490 mutants tested: 4 missed, 415 caught, 71 unviable (99.0% of 419). The fourth survivor, the new ladder's
+"more than a tenth" edge, got a test after the run (a_claim_step_costing_exactly_a_tenth...); the other three are those of main.
+JavaScript (117 tests): 2,060 of 2,203 caught (93.5%); flow.mjs 95.7%, chain.mjs 94.0%, watch.mjs 94.5%, api.mjs 90.4%.
+New code's survivors: flow.mjs 488 and 493 (2) are equivalent (a confirmed claim is reported by the next call with the same
+note; the stand-in result is read only when no claim is seen, which that branch excludes); 470 and 494 are wording.

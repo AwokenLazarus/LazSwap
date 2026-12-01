@@ -681,3 +681,20 @@ fn a_claim_ladder_that_is_short_long_or_wrong_is_refused_before_any_secret_is_sh
     assert!(f.finish(&all[1]).is_ok());
     assert_eq!(f.finish(&all[2]).unwrap_err(), Error::Refused("the claim's signature shows no secret"));
 }
+
+#[test]
+fn a_claim_step_costing_exactly_a_tenth_of_the_coin_is_kept_and_one_satoshi_less_coin_drops_it() {
+    let rate = 5000;
+    let ladder_of = |amount_b: u64| {
+        let t = Terms { amount_b, fee_rate_b: rate, ..terms() };
+        let seller = Seller::new(t.clone(), [1; 32], script(2), script(3)).unwrap();
+        let taker = Taker::new(t, [4; 32], [5; 32], seller.listing().unwrap(), script(6), script(7), NOW).unwrap();
+        let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000)).unwrap();
+        let coins = [Utxo { txid: paying(script(9), 1).compute_txid(), vout: 0, value: amount_b + 200_000 }];
+        let visit = seller.clone().lock(&take, &[8u8; 32], &coins, NOW).unwrap();
+        taker.claim_all(&visit.locked, NOW).unwrap().iter().skip(1).map(|c| amount_b - c.output[0].value.to_sat()).collect::<Vec<u64>>()
+    };
+    let fee = ladder_of(10_000_000)[0];
+    assert_eq!(ladder_of(fee * 10), vec![fee], "exactly a tenth: kept (the next step up is far over)");
+    assert_eq!(ladder_of(fee * 10 - 1), Vec::<u64>::new(), "a satoshi over a tenth: dropped");
+}
