@@ -201,3 +201,20 @@ test("the page spends its own deposit, not the dust a stranger buried it under",
   assert.deepEqual(pick([], 1, 20), []);
   assert.deepEqual(pick(dust.slice(0, 400), 1, 20).length, 0, "nothing but dust under 1000 sats");
 });
+
+test("coins are chosen largest first, in a fixed order, and no further than needed", () => {
+  const c = (txid, vout, value) => ({ txid: txid.repeat(64), vout, value });
+  const coins = [c("b", 1, 5000), c("a", 0, 5000), c("b", 0, 5000), c("c", 0, 9000), c("d", 0, 1000), c("e", 0, 999)];
+  // Equal values go by txid, then by output number: the same list whatever order it came in.
+  const order = [c("c", 0, 9000), c("a", 0, 5000), c("b", 0, 5000), c("b", 1, 5000), c("d", 0, 1000)];
+  assert.deepEqual(pick(coins, Infinity, 20), order);
+  assert.deepEqual(pick([...coins].reverse(), Infinity, 20), order);
+  // A coin of exactly 1000 sats is spendable; 999 is dust.
+  assert.equal(pick(coins, Infinity, 20).at(-1).value, 1000);
+  // It stops as soon as the sum reaches what is needed, not one coin later.
+  assert.deepEqual(pick(coins, 9000, 20), order.slice(0, 1));
+  assert.deepEqual(pick(coins, 9001, 20), order.slice(0, 2));
+  assert.deepEqual(pick(coins, 14000, 20), order.slice(0, 2));
+  assert.deepEqual(pick(coins, 14001, 20), order.slice(0, 3));
+  assert.deepEqual(pick(coins, 10 ** 9, 3), order.slice(0, 3));
+});

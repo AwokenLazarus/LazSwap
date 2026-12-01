@@ -128,10 +128,17 @@ export class Ledger {
   async #serve(url, init) {
     const path = url.pathname, method = init.method || "GET";
     const reply = (v) => v === null ? new Response("not found", { status: 404 }) : new Response(typeof v === "string" ? v : JSON.stringify(v), { status: 200 });
+    const liar = this.liars.get(url.origin);
+    // A liar is asked first what it does with a transaction it is handed: one that is down or
+    // refuses never passes it on.
+    if (liar && method === "POST") {
+      const said = liar(path, undefined, method);
+      if (said === "down") throw new Error("connection refused");
+      if (said !== undefined) return reply(said);
+    }
     let honest;
     try { honest = this.#route(method, path, init.body); } catch (e) { return new Response(e.message, { status: 400 }); }
-    const liar = this.liars.get(url.origin);
-    if (!liar) return reply(honest);
+    if (!liar || method === "POST") return reply(honest);
     const said = liar(path, honest, method);
     if (said === "down") throw new Error("connection refused");
     return reply(said);

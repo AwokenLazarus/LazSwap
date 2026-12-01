@@ -40,7 +40,7 @@ const MAX_INPUTS = 20, DUST = 1000;
 export function pick(coins, need, max) {
   const out = [];
   let sum = 0;
-  for (const u of coins.filter((u) => u.value >= DUST).sort((x, y) => y.value - x.value || (x.txid < y.txid ? -1 : 1) || x.vout - y.vout)) {
+  for (const u of coins.filter((u) => u.value >= DUST).sort((x, y) => y.value - x.value || (x.txid < y.txid ? -1 : x.txid > y.txid ? 1 : x.vout - y.vout))) {
     if (out.length >= max || sum >= need) break;
     out.push({ txid: u.txid, vout: u.vout, value: u.value });
     sum += u.value;
@@ -245,11 +245,12 @@ export class Flow {
         try {
           await this.api("POST", `/api/listings/${rec.id}/locked`, { locked: rec.locked, finisher: rec.finisher, refund_b_tx: rec.refund_tx }, rec.token);
           rec.reported = true;
+          delete rec.report_error;
         } catch (e) {
           // Refused as "already": true only if what the server holds is this very lock.
           const sw = e.status === 409 ? await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token).catch(() => null) : null;
           rec.reported = sw?.lock_b_txid === rec.lock_b_tx.txid;
-          if (!rec.reported) rec.report_error = e.message;
+          if (rec.reported) delete rec.report_error; else rec.report_error = e.message;
         }
       }
       const lock = await b.tx(rec.lock_b_tx.txid).catch(() => null);
