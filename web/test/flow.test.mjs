@@ -1640,3 +1640,32 @@ test("small things the page must not trip over", async () => {
   assert.match(out.note, /Funded and on the board/);
   assert.ok(blank);
 });
+
+test("the times the page tells its user are the right times", async () => {
+  const shown = (seconds) => new Date(seconds * 1000).toLocaleString();
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await taken(w, x);
+  // The buyer, waiting: the payment comes back an hour after the refund time (the chain's
+  // median time runs about an hour behind).
+  t = await x.taker.takerStep(t);
+  assert.ok(t.note.includes(`your payment comes back after ${shown(t.refund_time + 3600)}.`), t.note);
+  // The seller, locked: to look in again six hours before the buyer's refund time.
+  let s = await sellerLocks(w, x);
+  s = await x.seller.sellerStep(s);
+  assert.equal(s.pay_deadline, t.refund_time);
+  assert.ok(s.note.includes(`Look in again before ${shown(t.refund_time - 6 * 3600)} to be sure you were paid.`), s.note);
+  // The same hour is named once the buyer has collected.
+  w.ledgers.xbt.mine(2);
+  for (let i = 0; i < 3; i++) t = await x.taker.takerStep(t);
+  s = await x.seller.sellerStep(s);
+  assert.ok(s.note.includes(`look in again before ${shown(t.refund_time - 6 * 3600)}.`), s.note);
+  // The buyer whose swap fell through is told the same return time.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  let t2 = await y.taker.take(y.listing, { receive: y.takerGets, refund: y.takerRefund });
+  w2.pay("btc", t2.lock_a_address, 123_456);
+  w2.ledgers.btc.mine();
+  t2 = await y.taker.takerStep(t2);
+  assert.ok(t2.note.includes(`comes back to your refund address after ${shown(t2.refund_time + 3600)};`), t2.note);
+});
