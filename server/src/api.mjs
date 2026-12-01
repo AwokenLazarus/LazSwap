@@ -122,7 +122,9 @@ async function cancel(env, id, token) {
   // A hold that has run out does not stop a seller from cancelling.
   const lapsed = l.status === "reserved" && l.reserved_until <= env.now();
   if (l.status !== "open" && l.status !== "unfunded" && !lapsed) throw new HttpError(409, `the listing is ${l.status}`);
-  await save(env, l, "cancelled", "open,unfunded,reserved");
+  // Written only if the listing is still in the state it was read in: a hold that arrives
+  // between the read and the write keeps the listing, and the seller is told to try again.
+  await save(env, l, "cancelled", l.status);
   await env.store.delete("email", id);
   return {};
 }

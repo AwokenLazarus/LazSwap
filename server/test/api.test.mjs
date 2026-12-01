@@ -1179,3 +1179,68 @@ test("the watchtower's report counts exactly what happened, and a confirmed payo
   assert.equal((await env2.store.get("listing", c.id)).swap.log.at(-1).what, "payout to the seller: 1 confirmations");
   assert.equal((await env2.store.list("refund", ["pending"])).length, 1);
 });
+
+// ---- every write of a listing is conditional on the state it was read in
+
+// Runs `request` with a second request slipped in between its read and its write of the listing.
+async function raced(env, kindOfWrite, between, request) {
+  const put = env.store.put.bind(env.store);
+  let done = false;
+  env.store.put = async (kind, key, status, doc, from) => {
+    if (kind === "listing" && status === kindOfWrite && !done) { done = true; await between(); }
+    return put(kind, key, status, doc, from);
+  };
+  try { return await request(); } finally { env.store.put = put; }
+}
+
+test("cancel, lock report and reject each refuse to write over a listing that changed meanwhile", async () => {
+  // Cancel, while a buyer's hold lands in between.
+  let env = world();
+  let { id, seller } = await list(env, "seller@example.org");
+  const a = await sha("a".repeat(40));
+  await assert.rejects(raced(env, "cancelled", () => reserveAs(env, id, a), () => post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN)), (e) => e.status === 409 && /changed meanwhile/.test(e.message));
+  assert.equal((await env.store.get("listing", id)).status, "reserved", "the hold stands");
+  assert.ok(await env.store.get("email", id), "and the seller's email is still there for the take that may follow");
+
+  // A lock report, while the seller's other browser rejects the take.
+  env = world();
+  ({ id, seller } = await list(env, null));
+  let t = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(t.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, t.request);
+  let visit = visitOf(seller, t.request.take, env.clock);
+  await assert.rejects(raced(env, "locked", () => post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN), () => post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN)), (e) => e.status === 409);
+  let l = await env.store.get("listing", id);
+  assert.equal(l.status, "open");
+  assert.equal(l.swap, null, "no lock was written onto a listing that is open again");
+
+  // A reject, while the seller's other browser reports its lock.
+  env = world();
+  ({ id, seller } = await list(env, null));
+  t = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(t.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, t.request);
+  visit = visitOf(seller, t.request.take, env.clock);
+  await assert.rejects(raced(env, "open", () => post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN), () => post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN)), (e) => e.status === 409);
+  l = await env.store.get("listing", id);
+  assert.equal(l.status, "locked");
+  assert.equal(l.swap.lock_b_txid, visit.lock_b_tx.txid, "the lock and its finisher are still there");
+  assert.ok(l.swap.finisher);
+});
+
+test("a cancelled listing's email is deleted; each address has its own allowance", async () => {
+  const env = world();
+  const { id } = await list(env, "seller@example.org");
+  assert.ok(await env.store.get("email", id));
+  await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
+  assert.equal(await env.store.get("email", id), null);
+  // One address using up its takes or refund requests does not use up another's, nor the other kind.
+  const env2 = world();
+  for (let i = 0; i < 20; i++) await handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "one").catch(() => {});
+  await assert.rejects(handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "one"), (e) => e.status === 429);
+  await assert.rejects(handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "two"), (e) => e.status === 404);
+  await assert.rejects(handle(env2, "POST", "/api/refunds", {}, "one"), (e) => e.status === 400, "takes used up; refund requests are counted apart");
+  for (let i = 0; i < 9; i++) await handle(env2, "POST", "/api/refunds", {}, "one").catch(() => {});
+  await assert.rejects(handle(env2, "POST", "/api/refunds", {}, "one"), (e) => e.status === 429);
+  await assert.rejects(handle(env2, "POST", "/api/refunds", {}, "two"), (e) => e.status === 400);
+});

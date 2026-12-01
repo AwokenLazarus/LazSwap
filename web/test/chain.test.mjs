@@ -473,3 +473,15 @@ test("the built-in explorers are the three per chain that were agreed, and the d
   const bare = async () => { throw undefined; };
   assert.deepEqual((await new Chain([A], { quorum: 1, fetchFn: bare }).broadcast("00")).errors, ["undefined"]);
 });
+
+test("only ids of exactly 64 hex digits are ever asked about", async () => {
+  const OUT = `/tx/${TX}/outspends`;
+  const ids = ["ab".repeat(33), "zz" + "ab".repeat(32), "ab".repeat(32) + "zz", "ab".repeat(31)];
+  const asked = [];
+  const answers = (id) => ({ ...honest(), [OUT]: [{ spent: false }, { spent: true, txid: id }], "/address/lock/txs": [{ txid: id, vin: [{ txid: TX, vout: 1 }] }] });
+  for (const id of ids) {
+    const spy = async (url, init) => { asked.push(new URL(url).pathname); return net({ [A]: answers(id), [B]: answers(id), [C]: answers(id) })(url, init); };
+    await new Chain([A, B, C], { fetchFn: spy, verifySpend }).spends(TX, 1, "lock");
+  }
+  assert.deepEqual(asked.filter((p) => /\/hex$/.test(p)), [], "none of the malformed ids was fetched");
+});
