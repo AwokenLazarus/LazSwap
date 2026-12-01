@@ -1109,3 +1109,73 @@ test("a buyer who leaves no email leaves no record of one", async () => {
   await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
   assert.equal(env.mails.length, 0);
 });
+
+// ---- a further pass over the survivors: exact messages, exact counts, exact keys
+
+test("a listing that is taken says so, whatever old hold it carries", async () => {
+  const env = world();
+  const { MAX_BODY, UNFUNDED_TTL } = await import("../src/api.mjs");
+  assert.equal(MAX_BODY, 65536);
+  assert.equal(UNFUNDED_TTL, 7200);
+  const { id, seller } = await list(env, null);
+  const a = await sha(TAKER_TOKEN), b = await sha("b".repeat(40));
+  const t = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(t.lockA.hex);
+  const hold = await reserveAs(env, id, a);
+  await post(env, `/api/listings/${id}/take`, t.request);
+  // The record the take leaves: an empty log, the refund on watch under the payment's own key.
+  const kept = await env.store.get("listing", id);
+  assert.deepEqual(kept.swap.log, []);
+  assert.deepEqual((await env.store.list("refund", ["pending"])).map((r) => r.id), [`${id}-${t.lockA.txid.slice(0, 24)}`]);
+  // Long after that hold's time: the listing is taken, and every request is told exactly that.
+  env.clock = hold.reserved_until + 3 * 3600;
+  const is = (e) => e.status === 409 && e.message === "the listing is taken";
+  await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), is);
+  await assert.rejects(reserveAs(env, id, a), is);
+  await assert.rejects(reserveAs(env, id, b, "other"), is);
+  const second = await takeIt(env, id, seller.listing, 23);
+  second.request.auth_hash = b;
+  env.chains.btc.add(second.lockA.hex);
+  await assert.rejects(post(env, `/api/listings/${id}/take`, second.request), is);
+  await assert.rejects(post(env, `/api/listings/${id}/take`, t.request), is, "nor is the same take taken twice");
+  // Paths that are nearly right, on a listing that has a swap to show.
+  for (const [method, path] of [["POST", `/api/listings/${id}/swap`], ["GET", `/api/listings/${id}/take`], ["GET", `/api/listings/${id}/locked`], ["GET", `/api/listings/${id}/swap/more`], ["GET", "/api/health/more"], ["POST", "/api/refunds/more"], ["GET", "/api/listings/more/than/three/parts"]]) {
+    await assert.rejects(handle(env, method, path, {}, "p", SELLER_TOKEN), (e) => e.status === 404 && e.message === "not found", `${method} ${path}`);
+  }
+  assert.equal((await handle(env, "GET", `/api/listings/${id}/swap`, null, "p", SELLER_TOKEN)).you, "seller");
+  // Rejected within the hold's time: the board shows it open at once, not "being taken".
+  const env2 = world();
+  const two = await list(env2, null);
+  const t2 = await takeIt(env2, two.id, two.seller.listing);
+  env2.chains.btc.add(t2.lockA.hex);
+  await reserveAs(env2, two.id, a);
+  await post(env2, `/api/listings/${two.id}/take`, t2.request);
+  await post(env2, `/api/listings/${two.id}/reject`, {}, SELLER_TOKEN);
+  assert.equal((await get(env2, "/api/listings")).listings[0].status, "open");
+  // A refund left by hand is kept under its own transaction's id.
+  const env3 = world();
+  const three = await list(env3, null);
+  const t3 = await takeIt(env3, three.id, three.seller.listing);
+  env3.chains.btc.add(t3.lockA.hex);
+  await post(env3, "/api/refunds", { chain: "btc", lock_txid: t3.lockA.txid, script: t3.taker.lock_a_witness_script, kt: t3.taker.kt, ks: t3.taker.ks, refund_tx: t3.request.refund_a_tx });
+  assert.deepEqual((await env3.store.list("refund", ["pending"])).map((r) => r.id), [`x-${swap({ op: "txid", tx: t3.request.refund_a_tx }).txid.slice(0, 24)}`]);
+});
+
+test("the watchtower's report counts exactly what happened, and a confirmed payout is no error", async () => {
+  const env = world();
+  // One listing nobody funded, one funded.
+  await list(env, null, 21, false);
+  let report = await watch(env);
+  assert.equal(report.funded, 0, "an unfunded listing is not counted as funded");
+  await list(env, null, 31);
+  assert.equal((await watch(env)).funded, 1);
+  // A swap whose payout has one confirmation: looked at, not finished, no error, and its note says so.
+  const env2 = world();
+  const c = await collected(env2);
+  confirm(env2.chains.btc, c.ladder[0].txid, 1);
+  report = await watch(env2);
+  assert.deepEqual(report.errors, []);
+  assert.deepEqual([report.locked, report.done, report.refunds], [1, 0, 0], "a refund still on watch is not counted as struck off");
+  assert.equal((await env2.store.get("listing", c.id)).swap.log.at(-1).what, "payout to the seller: 1 confirmations");
+  assert.equal((await env2.store.list("refund", ["pending"])).length, 1);
+});

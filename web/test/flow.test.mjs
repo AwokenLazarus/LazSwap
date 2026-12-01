@@ -1457,3 +1457,153 @@ test("stray payments: what is refunded, what is ignored, and when the hold has r
   assert.equal(t3.reserved_until, until);
   assert.match(t3.note, /first confirmation/);
 });
+
+// ---- sixth batch: survivors a sharper assertion can reach
+
+test("the seller's page: a failed rejection is an error, a locked listing elsewhere is left alone, and the reasons are told apart", async () => {
+  // The server will not take the rejection of a bad take: the page says so and stays where it is.
+  const w = world();
+  const x = await start(w, "xbt");
+  const t = await taken(w, x);
+  const l = await w.server.store.get("listing", t.id);
+  l.swap.take.claim_a_esig = l.swap.take.claim_a_esig.slice(0, 100) + (l.swap.take.claim_a_esig[100] === "0" ? "1" : "0") + l.swap.take.claim_a_esig.slice(101);
+  await w.server.store.put("listing", t.id, "taken", l);
+  let s = await x.seller.sellerStep(x.s);
+  const real = x.seller.api;
+  x.seller.api = async (method, path, ...rest) => { if (path.endsWith("/reject")) throw Object.assign(new Error("server error"), { status: 500 }); return real(method, path, ...rest); };
+  await assert.rejects(x.seller.sellerStep(structuredClone(s)), /server error/);
+  assert.equal((await x.seller.store.get(`swap/${t.id}`)).phase, "taken", "the record did not move");
+  // "Already not taken" from the server is as good as done.
+  x.seller.api = async (method, path, ...rest) => { if (path.endsWith("/reject")) throw Object.assign(new Error("the listing is open"), { status: 409 }); return real(method, path, ...rest); };
+  assert.equal((await x.seller.sellerStep(structuredClone(s))).phase, "listed");
+
+  // Another browser has locked for this listing: this one waits in "taken", with the server's word for it.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  await taken(w2, y);
+  const other = w2.party();
+  let copy = await y.seller.sellerStep(structuredClone(y.s)); // this browser's record, at "a buyer has paid"
+  copy = structuredClone(copy);
+  await other.store.set(`swap/${y.s.id}`, structuredClone(copy));
+  await sellerLocks(w2, y);
+  const s2 = await other.sellerStep(copy);
+  assert.equal(s2.phase, "taken");
+  assert.equal(s2.lock_b_tx, undefined);
+  assert.match(s2.note, /The listing is locked/);
+
+  // A page that never saw its deposit, finding it short: "top it up", not "already spent".
+  const w3 = world();
+  const z = await start(w3, "xbt");
+  await taken(w3, z);
+  const blind = w3.party();
+  const rec = { ...structuredClone(z.s), funded: false, was_funded: undefined, coins: undefined, phase: "taken" };
+  delete rec.was_funded; delete rec.coins;
+  w3.ledgers.xbt.txs.clear(); w3.ledgers.xbt.spent.clear();
+  const out = await blind.sellerStep(rec);
+  assert.match(out.note, /does not cover the listing\. Top it up/);
+  // A never-funded listing stays never-funded on the record.
+  const w4 = world();
+  const fresh = w4.party();
+  let r4 = await fresh.list({ sell: "xbt", amount: 40_000_000, want: 15_000_000, receive: addr(1).address, refund: addr(2).address });
+  r4 = await fresh.sellerStep(r4);
+  assert.equal(r4.funded, false);
+  assert.equal(r4.was_funded, undefined);
+
+  // A record whose key has already locked once is turned down, not mistaken for a short deposit.
+  const w5 = world();
+  const v = await start(w5, "xbt");
+  await taken(w5, v);
+  let s5 = await v.seller.sellerStep(v.s);
+  const before = structuredClone(s5);
+  s5 = await v.seller.sellerStep(s5);
+  assert.equal(s5.phase, "locking");
+  // The same step again from the newer key state but the older phase (a half-written record).
+  const half = { ...before, state: s5.state };
+  const again = await w5.party().sellerStep.call(Object.assign(w5.party(), { store: v.seller.store, api: v.seller.api }), half);
+  assert.equal(again.phase, "listed");
+  assert.match(again.note, /could not be used \(AlreadyLocked/);
+});
+
+test("the seller's cancel tells a server error from a listing that is merely busy", async () => {
+  const w = world();
+  const x = await start(w, "xbt");
+  const real = x.seller.api;
+  // Only the cancel request fails; the listing itself can still be read, and is open.
+  x.seller.api = async (method, path, ...rest) => { if (path.endsWith("/cancel")) throw Object.assign(new Error("server error"), { status: 500 }); return real(method, path, ...rest); };
+  await assert.rejects(x.seller.cancel(x.s), (e) => e.message === "server error");
+  assert.equal(w.ledgers.xbt.received(x.sellerRefund), 0);
+  // The server says "not now" (409) and shows the listing reserved: the page reports that.
+  await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  x.seller.api = real;
+  await assert.rejects(x.seller.cancel(x.s), /the listing is reserved right now/);
+});
+
+test("the buyer's page: the confirmed payment is the one used; a take that already went through is not lost; a wrong clock at collecting is an error, not the end", async () => {
+  // Two payments of the exact amount, the first still unconfirmed: the confirmed one is the swap's.
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  const first = w.pay("btc", t.lock_a_address, t.amount);
+  w.ledgers.btc.mine();
+  // Put an unconfirmed twin ahead of it in every list the explorers give.
+  const second = w.pay("btc", t.lock_a_address, t.amount);
+  const txs = w.ledgers.btc.txs, a = txs.get(first), b = txs.get(second);
+  txs.delete(first); txs.delete(second); txs.set(second, b); txs.set(first, a);
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "taken", t.note);
+  assert.equal(t.lock_a_txid, first);
+
+  // The take reached the server but the answer was lost: on the next try the server says
+  // "taken", the page asks whose, finds it is its own, and goes on.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  let t2 = await y.taker.take(y.listing, { receive: y.takerGets, refund: y.takerRefund });
+  w2.pay("btc", t2.lock_a_address, t2.amount);
+  w2.ledgers.btc.mine();
+  const real = y.taker.api;
+  let lose = true;
+  y.taker.api = async (method, path, ...rest) => { const out = await real(method, path, ...rest); if (path.endsWith("/take") && lose) { lose = false; throw new Error("timeout"); } return out; };
+  t2 = await y.taker.takerStep(t2);
+  assert.equal(t2.phase, "paid");
+  t2 = await y.taker.takerStep(t2);
+  assert.equal(t2.phase, "taken", t2.note);
+  assert.equal(t2.lost_votes, 0);
+  assert.equal(t2.refund_left, true);
+
+  // "Taken", and then "no such swap" three times: the listing went to someone else or was withdrawn.
+  const w3 = world();
+  const z = await start(w3, "xbt");
+  let t3 = await z.taker.take(z.listing, { receive: z.takerGets, refund: z.takerRefund });
+  w3.pay("btc", t3.lock_a_address, t3.amount);
+  w3.ledgers.btc.mine();
+  const real3 = z.taker.api;
+  z.taker.api = async (method, path, ...rest) => {
+    if (path.endsWith("/take")) throw Object.assign(new Error("the listing is cancelled"), { status: 409 });
+    if (path.endsWith("/swap")) throw Object.assign(new Error("not taken"), { status: 404 });
+    return real3(method, path, ...rest);
+  };
+  for (let i = 0; i < 2; i++) { t3 = await z.taker.takerStep(t3); assert.equal(t3.phase, "paid"); }
+  t3 = await z.taker.takerStep(t3);
+  assert.equal(t3.phase, "lost");
+  assert.match(t3.note, /Someone else took this listing first, or it was withdrawn/);
+
+  // The device's clock is wrong when the time comes to collect: nothing is given up, the page reports it.
+  const w4 = world();
+  const { x: q, t: t4 } = await locked(w4);
+  q.taker.clock = () => w4.clock() + 9 * 3600;
+  await assert.rejects(q.taker.takerStep(structuredClone(t4)), /clock is ahead/);
+  assert.equal((await q.taker.store.get(`swap/${t4.id}`)).phase, "taken");
+  q.taker.clock = () => w4.clock();
+  let r = t4;
+  for (let i = 0; i < 3; i++) r = await q.taker.takerStep(r);
+  assert.equal(r.phase, "claiming");
+});
+
+test("step() goes to the seller's steps for a seller's record and the buyer's for a buyer's", async () => {
+  const w = world();
+  const x = await start(w, "xbt");
+  const s = await x.seller.step(structuredClone(x.s));
+  assert.match(s.note, /Funded and on the board/, "a seller's record got the seller's step");
+  const t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  assert.match((await x.taker.step(structuredClone(t))).note, /Waiting for your payment/);
+});

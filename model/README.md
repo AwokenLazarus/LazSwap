@@ -93,6 +93,27 @@ the Quint text to 50 steps; the simulator ran 100,000 traces each.
 | `seller_skew0_delay17` | seller | none | payout: 17 h | no loss | no violation | no violation |
 | `seller_skew0_delay18` | seller | none | payout: 18 h | **loss** | **counterexample** | *not found* |
 
+**At any resolution.** The model's hours are not what makes these numbers; two inequalities
+are, and they hold for time in minutes or seconds as well. Write `M` for the taker's margin,
+`S` for how far a chain's clock can be ahead, `D` for how long a transaction takes to confirm.
+
+- *Claim against refund B.* The taker sends its claim at a real time `c ≤ tB − M`; it is
+  confirmed by `c + D`. Refund B is valid only when chain B's clock is past `tB`, and that
+  clock is at most real time plus `S`: so not before real time `tB − S`. The claim is safe
+  when it is confirmed no later than that: `c + D ≤ tB − S`, which for the latest `c` is
+  **`D ≤ M − S`**. With `M` = 3 h: 3 h for honest clocks, 1 h for `S` = 2 h. The model's
+  table is this inequality at whole hours (`delay1` safe, `delay2` not).
+- *Payout against refund A.* A malicious taker can claim until the instant the seller's
+  refund is first valid, real time `tB` at the latest (the seller refunds the moment its clock
+  allows). The payout is sent at once and confirmed `D` later; refund A is valid not before
+  `tA − S`. Safe when **`D ≤ (tA − tB) − S`**: 18 h for honest clocks, 16 h for `S` = 2 h.
+  The model says 17 and 15 because its seller notices the refund is due only at the next whole
+  hour, an hour the taker gets to claim in; in the code that gap is the watchtower's
+  one-minute round, not an hour.
+
+So the windows quoted elsewhere (1 h and 15 h in the worst case) are the model's, and are on
+the safe side of the exact ones by up to one hour.
+
 What it says: the taker's 3-hour margin is worth 3 hours of confirmation time with honest
 clocks and 1 hour when the clock has been pushed the full 2 hours ahead. The seller's payout
 has 17 hours with honest clocks and 15 in the worst case: a malicious taker can claim at the

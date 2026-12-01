@@ -424,3 +424,29 @@ test("a payout step that no explorer will take gives way to the next one up, at 
   const one = { tried: [], tx: async () => null, async broadcast(hex) { this.tried.push(hex); return { accepted: 1, errors: ["down", "down"] }; } };
   assert.equal((await payOut(one, ladder, when)).step, 0);
 });
+
+test("an address no explorer has heard of has no coins, and votes without a yes or no are not votes", async () => {
+  // Explorers answer "not found" for an unknown address.
+  const unknown = () => { const h = honest(); delete h["/address/addr/utxo"]; return h; };
+  assert.deepEqual(await chain({ [A]: unknown(), [B]: unknown(), [C]: unknown() }).utxos("addr"), []);
+  assert.deepEqual(await chain({ [A]: unknown(), [B]: unknown(), [C]: honest() }).utxos("addr"), []);
+  // "Unspent" needs two explorers that say so in so many words.
+  const OUT = `/tx/${TX}/outspends`;
+  const vague = { ...honest(), [OUT]: [{}, { txid: "c1".repeat(32) }] }, clear = { ...honest(), [OUT]: [{ spent: false }, { spent: false }] };
+  assert.equal((await chain({ [A]: vague, [B]: vague, [C]: clear }).spends(TX, 1)).unspent, null);
+  assert.equal((await chain({ [A]: vague, [B]: clear, [C]: clear }).spends(TX, 1)).unspent, true);
+  // Without an address the address history is not asked for at all.
+  const asked = [];
+  const spy = async (url, init) => { asked.push(new URL(url).pathname); return net({ [A]: clear, [B]: clear, [C]: clear })(url, init); };
+  await new Chain([A, B, C], { fetchFn: spy, verifySpend }).spends(TX, 1);
+  assert.equal(asked.filter((p) => p.includes("/address/")).length, 0);
+  await new Chain([A, B, C], { fetchFn: spy, verifySpend }).spends(TX, 1, "lock");
+  assert.equal(asked.filter((p) => p === "/api/address/lock/txs").length, 3);
+});
+
+test("coins of equal value come out in one order from every order they can come in", () => {
+  const coins = ["a", "b", "c", "d"].map((t, i) => ({ txid: t.repeat(64), vout: 3 - i, value: 7000 }));
+  const want = ["a", "b", "c", "d"];
+  const orders = (list) => (list.length < 2 ? [list] : list.flatMap((x, i) => orders([...list.slice(0, i), ...list.slice(i + 1)]).map((r) => [x, ...r])));
+  for (const order of orders(coins)) assert.deepEqual(pick(order, Infinity, 9).map((u) => u.txid[0]), want);
+});
