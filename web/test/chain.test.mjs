@@ -450,3 +450,26 @@ test("coins of equal value come out in one order from every order they can come 
   const orders = (list) => (list.length < 2 ? [list] : list.flatMap((x, i) => orders([...list.slice(0, i), ...list.slice(i + 1)]).map((r) => [x, ...r])));
   for (const order of orders(coins)) assert.deepEqual(pick(order, Infinity, 9).map((u) => u.txid[0]), want);
 });
+
+import { EXPLORERS } from "../chain.mjs";
+
+test("the built-in explorers are the three per chain that were agreed, and the default transport is the platform's fetch", async () => {
+  assert.deepEqual(EXPLORERS, {
+    xbt: ["https://mempool.lazarus-xbt.xyz", "https://mempool.guide", "https://mempool.kilombino.com"],
+    btc: ["https://mempool.space", "https://blockstream.info", "https://mempool.emzy.de"],
+  });
+  // With no transport given, requests go through the global fetch (called plainly, as a browser requires).
+  const real = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = function (url, init) { assert.equal(this, undefined, "not called as a method"); seen.push(String(url)); return net({ [A]: honest(), [B]: honest() })(url, init); };
+  try {
+    const c = new Chain([A, B]);
+    assert.equal(c.quorum, 2);
+    assert.equal((await c.tip()).height, 100);
+    assert.ok(seen.length >= 2 && seen.every((u) => u.startsWith("https://")));
+    assert.equal(new Chain([A]).quorum, 1, "one explorer can only agree with itself");
+  } finally { globalThis.fetch = real; }
+  // A transport that fails with nothing at all still gives a readable reason.
+  const bare = async () => { throw undefined; };
+  assert.deepEqual((await new Chain([A], { quorum: 1, fetchFn: bare }).broadcast("00")).errors, ["undefined"]);
+});

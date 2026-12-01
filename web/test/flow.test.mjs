@@ -1607,3 +1607,36 @@ test("step() goes to the seller's steps for a seller's record and the buyer's fo
   const t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
   assert.match((await x.taker.step(structuredClone(t))).note, /Waiting for your payment/);
 });
+
+test("small things the page must not trip over", async () => {
+  // Only a payment too small to refund sits at the address, confirmed: the page keeps waiting.
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  w.pay("btc", t.lock_a_address, 1_500);
+  w.ledgers.btc.mine();
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "pay");
+  assert.match(t.note, /Waiting for your payment of 15000000 sats/);
+  assert.equal(t.extra_refunds, undefined);
+
+  // The seller reported a lock that is not on the chain at all: the buyer's page says so and waits.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  let t2 = await taken(w2, y);
+  const s2 = await sellerLocks(w2, y);
+  const id = s2.lock_b_tx.txid;
+  w2.ledgers.xbt.txs.delete(id);
+  for (const [k, v] of w2.ledgers.xbt.spent) if (v === id) w2.ledgers.xbt.spent.delete(k);
+  t2 = await y.taker.takerStep(t2);
+  assert.equal(t2.phase, "taken");
+  assert.match(t2.note, /Their transaction is not on chain yet/);
+
+  // step() on a seller's record does the seller's work: the note is written anew.
+  const blank = { ...structuredClone(y.s), phase: "listed", note: "" };
+  const w3 = world();
+  const z = await start(w3, "xbt");
+  const out = await z.seller.step({ ...structuredClone(z.s), note: "" });
+  assert.match(out.note, /Funded and on the board/);
+  assert.ok(blank);
+});
