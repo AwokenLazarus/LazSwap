@@ -1,26 +1,47 @@
-# quint verify (Quint 0.35.0, Apalache 0.62.4, OpenJDK 21), 2026-11-30
-# npx quint verify lazswap.qnt --main=<configuration> --invariant=safe --max-steps=70
+# quint verify (Quint 0.35.0, Apalache 0.62.4, OpenJDK 21), 2026-12-01, all twelve configurations
+# npx quint verify lazswap.qnt --main=<configuration> --invariant=safe --max-steps=36
+# (explore.mjs: the farthest reachable state of the configurations with no loss is 33 or 34 steps from the start,
+#  so 36 steps cover every state of the model)
 == both_honest
-The outcome is: NoError                                           I@20:57:57.986
-You may increase --max-steps.
-Use --verbosity to produce more (or less) output.
+The outcome is: NoError
+[ok] No violation found (70372ms).
 == honest_seller
+The outcome is: NoError
+[ok] No violation found (190205ms).
 == honest_taker
-The outcome is: NoError                                           I@22:10:32.939
-You may increase --max-steps.
-Use --verbosity to produce more (or less) output.
+The outcome is: NoError
+[ok] No violation found (120815ms).
+== one_liar_seller
+The outcome is: NoError
+[ok] No violation found (174026ms).
+== one_liar_taker
+The outcome is: NoError
+[ok] No violation found (112186ms).
 == no_u1_clocks
-  ❌ safe
+Found 1 error(s)
+The outcome is: Error
+error: found a counterexample
+== no_u2_seller
+Found 1 error(s)
+The outcome is: Error
 error: found a counterexample
 == no_u2_taker
-  ❌ safe
+Found 1 error(s)
+The outcome is: Error
+error: found a counterexample
+== no_u3_view
+Found 1 error(s)
+The outcome is: Error
+error: found a counterexample
+== no_u3_taker
+Found 1 error(s)
+The outcome is: Error
 error: found a counterexample
 == no_u4_finisher
-  ❌ safe
+Found 1 error(s)
+The outcome is: Error
 error: found a counterexample
-
-# honest_seller did not finish 70 steps in 50 minutes; rerun with --max-steps=36
-# (explore.mjs: the farthest reachable state of this configuration is 33 steps from the start)
-== honest_seller
-The outcome is: NoError                                           I@22:14:24.149
-[ok] No violation found (186227ms).
+== no_margin
+Found 1 error(s)
+The outcome is: Error
+error: found a counterexample

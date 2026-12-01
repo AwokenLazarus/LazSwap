@@ -76,6 +76,13 @@ fuzz_target!(|data: &[u8]| {
                     // What the seller signed for pays the seller, in full.
                     assert_eq!(visit.finisher.claim_a_tx.output[0].script_pubkey, seller_addr);
                     assert!(visit.finisher.claim_a_tx.output[0].value.to_sat() > 299_000);
+                    // Every higher-fee version too: one output, to the seller, and never more
+                    // than a tenth of the coin to the miner.
+                    for bump in &visit.finisher.bumps {
+                        assert_eq!(bump.claim_a_tx.output.len(), 1);
+                        assert_eq!(bump.claim_a_tx.output[0].script_pubkey, seller_addr);
+                        assert!(bump.claim_a_tx.output[0].value.to_sat() >= 270_000);
+                    }
                 }
             }
         }
@@ -93,12 +100,22 @@ fuzz_target!(|data: &[u8]| {
         }
         _ => {
             if let Ok(fin) = serde_json::from_str::<Finisher>(&mutate(&w.finisher, edits)) {
+                let original: Finisher = serde_json::from_str(&w.finisher).unwrap();
                 if let Ok(paid) = fin.finish(&w.claim_b) {
                     // A finisher that still works after being tampered with can only be one whose
                     // payout is untouched: the signatures cover it.
-                    let original: Finisher = serde_json::from_str(&w.finisher).unwrap();
                     assert_eq!(paid.output, original.claim_a_tx.output);
                     assert_eq!(paid.input[0].previous_output, original.claim_a_tx.input[0].previous_output);
+                }
+                // The same for the whole ladder: whatever comes out is one of the payouts the two
+                // parties signed, spending lock A and paying the seller. Nothing new can be made.
+                if let Ok(all) = fin.finish_all(&w.claim_b) {
+                    let signed: Vec<_> = std::iter::once(&original.claim_a_tx).chain(original.bumps.iter().map(|b| &b.claim_a_tx)).collect();
+                    for paid in &all {
+                        assert!(signed.iter().any(|t| t.output == paid.output && t.input[0].previous_output == paid.input[0].previous_output && t.lock_time == paid.lock_time && t.input[0].sequence == paid.input[0].sequence),
+                            "a payout nobody signed came out of a tampered finisher");
+                        assert_eq!(paid.output[0].script_pubkey, seller_addr);
+                    }
                 }
             }
         }

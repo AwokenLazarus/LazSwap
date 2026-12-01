@@ -12,16 +12,18 @@
 const TA_LEN = 16, MIN_LEFT = 10, TB_LEN = 4, TMAX = 26;
 
 export const CONFIGS = {
-  honest_seller:  { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 1 },
-  honest_taker:   { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 1 },
-  both_honest:    { HONEST_T: true,  HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u1_clocks:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: false, CONFIRMS: true,  TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u2_seller:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: false, TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u2_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: false, TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u3_view:     { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: false, FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u3_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: false, FINISHER_LIVE: true,  MARGIN: 1 },
-  no_u4_finisher: { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: true,  FINISHER_LIVE: false, MARGIN: 1 },
-  no_margin:      { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  TRUE_VIEW: true,  FINISHER_LIVE: true,  MARGIN: 0 },
+  honest_seller:  { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
+  honest_taker:   { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
+  both_honest:    { HONEST_T: true,  HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
+  one_liar_seller:{ HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 1, FINISHER_LIVE: true,  MARGIN: 1 },
+  one_liar_taker: { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 1, FINISHER_LIVE: true,  MARGIN: 1 },
+  no_u1_clocks:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: false, CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
+  no_u2_seller:   { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: false, LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
+  no_u2_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: false, LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 1 },
+  no_u3_view:     { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 2, FINISHER_LIVE: true,  MARGIN: 1 },
+  no_u3_taker:    { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 2, FINISHER_LIVE: true,  MARGIN: 1 },
+  no_u4_finisher: { HONEST_T: false, HONEST_S: true,  CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: false, MARGIN: 1 },
+  no_margin:      { HONEST_T: true,  HONEST_S: false, CLOCKS_RUN: true,  CONFIRMS: true,  LIARS: 0,  FINISHER_LIVE: true,  MARGIN: 0 },
 };
 
 const init = () => ({ time: 0, clockA: 0, clockB: 0, lockA: "none", lockB: "none", tA: 0, tB: 0, sigmaS: false, claimSent: false, claimAge: 0,
@@ -29,6 +31,9 @@ const init = () => ({ time: 0, clockA: 0, clockB: 0, lockA: "none", lockB: "none
 
 // Every successor of state `s` under configuration `c`, as [action name, next state].
 export function next(c, s) {
+  // Three explorers, two must agree; `k` of the liars say the lock is there.
+  const sees = (truth, k) => (truth ? 3 - c.LIARS : 0) + k >= 2;
+  const lies = Array.from({ length: c.LIARS + 1 }, (_, k) => k);
   const out = [];
   const to = (name, change) => out.push([name, { ...s, ...change }]);
   const finisherAwake = s.towerUp || (c.HONEST_S && s.sOnline) || !c.HONEST_S;
@@ -44,11 +49,11 @@ export function next(c, s) {
 
   if (s.lockA === "none" && s.time < TMAX) to("takerLocks", { lockA: "locked", tA: s.time + TA_LEN });
   if (s.lockB === "none" && (s.sOnline || !c.HONEST_S)
-    && ((s.lockA === "locked" && s.tA - s.time >= MIN_LEFT) || (!c.TRUE_VIEW && s.lockA === "none") || !c.HONEST_S))
+    && (lies.some((k) => sees(s.lockA === "locked", k) && (s.lockA !== "locked" || s.tA - s.time >= MIN_LEFT)) || !c.HONEST_S))
     to("sellerVisits", { lockB: "locked", tB: s.time + TB_LEN, sigmaS: true, tA: s.lockA === "none" ? s.time + TA_LEN : s.tA });
   if (!c.HONEST_S && s.lockB === "none" && !s.sigmaS) to("sellerPretends", { sigmaS: true, tB: s.time + TB_LEN });
-  if (s.sigmaS && !s.claimSent && (s.lockB === "locked" || (!c.TRUE_VIEW && s.lockB === "none"))
-    && ((c.HONEST_T && s.tOnline && s.time + c.MARGIN <= s.tB) || (!c.HONEST_T && s.lockB === "locked")))
+  if (s.sigmaS && !s.claimSent
+    && ((c.HONEST_T && s.tOnline && lies.some((k) => sees(s.lockB === "locked", k)) && s.time + c.MARGIN <= s.tB) || (!c.HONEST_T && s.lockB === "locked")))
     to("takerClaims", { claimSent: true, claimAge: 0 });
   if (claimPending) to("claimConfirms", { lockB: "claimed" });
   if (s.lockB === "locked" && s.clockB > s.tB && ((c.HONEST_S && sellerRefunder && !s.claimSent) || !c.HONEST_S)) to("sellerRefunds", { lockB: "refunded" });

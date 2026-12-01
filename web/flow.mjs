@@ -174,6 +174,8 @@ export class Flow {
     if (rec.phase === "listed") {
       const coins = await this.deposit(rec);
       rec.funded = coins.filter((u) => u.confirmed).reduce((s, u) => s + u.value, 0) >= rec.deposit_sats;
+      // Remembered for good: a deposit that was once there and is gone was spent, not missing.
+      if (rec.funded) rec.was_funded = true;
       const l = await this.api("GET", `/api/listings/${rec.id}`);
       if (l.status === "taken") return this.save(this.note(rec, "taken", "A buyer has paid. Checking their payment."));
       if (l.status === "cancelled" || l.status === "expired") return this.save(this.note(rec, l.status, `The listing is ${l.status}. If coins are still at its deposit address you can take them back.`));
@@ -213,7 +215,7 @@ export class Flow {
         // lock, made in another browser or before a backup was restored. Topping it up would
         // let this page lock a second time for one buyer, so the page says so and stops.
         if (/Short|NoCoins/.test(e.message)) {
-          return this.save(this.note(rec, null, rec.funded
+          return this.save(this.note(rec, null, rec.funded || rec.was_funded
             ? "The deposit for this listing has already been spent. If you opened this listing in another browser, or restored an older backup, the swap is running there: continue in that browser or restore your latest backup. Do not send more coins to this address."
             : "The deposit does not cover the listing. Top it up to continue."));
         }

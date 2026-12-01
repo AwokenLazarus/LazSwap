@@ -1,6 +1,8 @@
-honest_seller      79424 states  no loss reachable  (completes: true, unwinds: true)
-honest_taker      251984 states  no loss reachable  (completes: true, unwinds: true)
-both_honest        67344 states  no loss reachable  (completes: true, unwinds: true)
+honest_seller      79424 states  no loss reachable  (completes: true, unwinds: true, farthest state: 33 steps)
+honest_taker      251984 states  no loss reachable  (completes: true, unwinds: true, farthest state: 34 steps)
+both_honest        67344 states  no loss reachable  (completes: true, unwinds: true, farthest state: 34 steps)
+one_liar_seller    79424 states  no loss reachable  (completes: true, unwinds: true, farthest state: 33 steps)
+one_liar_taker    251984 states  no loss reachable  (completes: true, unwinds: true, farthest state: 34 steps)
 no_u1_clocks     8041384 states  LOSS in 22 steps
    takerLocks     time  0  clocks A  0 B  0  lock A locked   (refund after 16)  lock B none     (refund after 0)
    sellerVisits   time  0  clocks A  0 B  0  lock A locked   (refund after 16)  lock B locked   (refund after 4)

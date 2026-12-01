@@ -297,6 +297,92 @@ fn u2_a_stuck_payout_is_replaced_up_the_ladder() {
     });
 }
 
+/// U2 under real pressure. Needs nodes whose blocks are small (`LAZSWAP_NODE_ARGS=-blockmaxweight=12000`,
+/// see scripts/regtest-nodes.sh) and `LAZSWAP_SMALL_BLOCKS=1`: then a few dozen ordinary
+/// payments at 5 sat/vB are more than a block holds, and it is the node's own block building,
+/// not this test, that leaves the 2 sat/vB payout out. The payout at the next step of the
+/// ladder (6 sat/vB) outbids the crowd and is mined.
+#[test]
+fn u2_a_fee_spike_leaves_the_payout_out_until_it_moves_up_the_ladder() {
+    if std::env::var("LAZSWAP_SMALL_BLOCKS").is_err() {
+        eprintln!("skipped: LAZSWAP_SMALL_BLOCKS is not set (needs nodes started with a small -blockmaxweight)");
+        return;
+    }
+    both_ways(|a, b| {
+        let s = setup(a, b, 1);
+        let claim_b = s.taker.claim(&s.visit.locked, a.time()).unwrap();
+        b.send(&claim_b);
+        b.mine(1);
+        let ladder = s.visit.finisher.finish_all(&claim_b).unwrap();
+        let low = ladder[0].compute_txid().to_string();
+        // The crowd: 160 one-input payments at 5 sat/vB, 40 more before each block. Each is
+        // smaller than the payout, so that the node cannot slip the payout into space left over
+        // at the end of a block (which it does when it can: block building takes whatever
+        // still fits). Their coins are made first, eight to a transaction, and confirmed.
+        let keys: Vec<[u8; 32]> = (0..160).map(|n| key(&format!("crowd {n}"))).collect();
+        let mut coins = Vec::new();
+        for batch in keys.chunks(8) {
+            let outs: serde_json::Map<String, Value> = batch.iter().map(|k| {
+                let spk = sign::p2wpkh_script(&sign::pubkey(k).unwrap());
+                (Address::from_script(&spk, Network::Regtest).unwrap().to_string(), json!(0.001))
+            }).collect();
+            let txid = a.rpc("sendmany", json!(["", outs]));
+            a.mine(1);
+            assert_eq!(a.confirmations(txid.as_str().unwrap()), 1, "the coins for the crowd fit in a block");
+            let tx: Transaction = deserialize(&hex::decode(a.rpc("getrawtransaction", json!([txid])).as_str().unwrap()).unwrap()).unwrap();
+            for k in batch {
+                let spk = sign::p2wpkh_script(&sign::pubkey(k).unwrap());
+                let vout = tx.output.iter().position(|o| o.script_pubkey == spk).unwrap() as u32;
+                coins.push((*k, Utxo { txid: tx.compute_txid(), vout, value: 100_000 }));
+            }
+        }
+        assert_eq!(a.confirmations(&a.send(&ladder[0])), 0);
+        let coins = std::cell::RefCell::new(coins);
+        let crowd = |n: usize| {
+            for _ in 0..n {
+                let (k, coin) = coins.borrow_mut().pop().unwrap();
+                let tx = wallet::sweep(a.chain, &k, &[coin], script("crowd out"), 5000).unwrap();
+                assert!(tx.vsize() < ladder[0].vsize());
+                a.send(&tx);
+            }
+        };
+        let mut left_out = Vec::new();
+        for _ in 0..3 {
+            crowd(40);
+            let block = a.mine(1).remove(0);
+            let mined = a.rpc("getblock", json!([block, 1]));
+            left_out.push((mined["nTx"].as_u64().unwrap(), mined["weight"].as_u64().unwrap(), a.confirmations(&low)));
+        }
+        let waiting = a.rpc("getmempoolinfo", json!([]))["size"].as_u64().unwrap();
+        if left_out.iter().any(|(_, _, conf)| *conf > 0) {
+            // The XBT node (Bitcoin Knots) by default fills the first 100,000 bytes of a block by
+            // coin age and value, not by fee (-blockprioritysize). A payout spends a large coin,
+            // so there it can be mined ahead of a crowd that pays more. Bitcoin Core has no such rule.
+            println!("U2 fee spike {:?}: payout {low} at 2 sat/vB was MINED despite {waiting} transactions waiting at 5 sat/vB (transactions, weight, payout confirmations per block: {left_out:?}): the node did not order this block by fee alone", a.chain);
+            assert!(a.chain == Chain::Xbt && std::env::var("LAZSWAP_XBT_FEE_ONLY").is_err(), "a node that orders by fee mined the low payout past the crowd: {left_out:?}");
+            return;
+        }
+        assert!(a.known(&low), "it is still waiting in the mempool");
+        // Up one step: the node takes it in place of the first, and its next block includes it.
+        assert_eq!(a.refuses(&ladder[1]), None);
+        let high = a.send(&ladder[1]);
+        crowd(40);
+        let block = a.mine(1).remove(0);
+        let mined = a.rpc("getblock", json!([block, 1]));
+        println!("U2 fee spike {:?}: payout {low} at 2 sat/vB left out of 3 blocks in a row (transactions, weight per block: {:?}; {waiting} still waiting); the 6 sat/vB step {high} was mined in the next block ({} transactions, {} conf)",
+            a.chain, left_out.iter().map(|(n, w, _)| (*n, *w)).collect::<Vec<_>>(), mined["nTx"], a.confirmations(&high));
+        assert_eq!(a.confirmations(&high), 1);
+        assert!(!a.known(&low));
+        // Clear the crowd so the next test starts from an empty mempool.
+        for _ in 0..40 {
+            if a.rpc("getmempoolinfo", json!([]))["size"].as_u64().unwrap() == 0 {
+                break;
+            }
+            a.mine(1);
+        }
+    });
+}
+
 /// U2, the second remedy. A payout that pays too little to be mined can be pulled in by the seller's
 /// own wallet spending its output with a higher fee. The node takes the pair.
 #[test]
