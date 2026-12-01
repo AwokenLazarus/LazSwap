@@ -92,7 +92,13 @@ module timing {
     time' = time, aheadA' = aheadA, aheadB' = aheadB, claimAt' = claimAt, claimed' = claimed, refundedB' = refundedB, payoutAt' = payoutAt, paid' = paid,
   }
 
-  action step = any { tick, takerClaims, claimConfirms, sellerRefunds, finisherPays, payoutConfirms, takerRefunds }
+  // At the end of time nothing more happens (so that a checker does not take the end for a deadlock).
+  action rest = all {
+    time == END,
+    time' = time, aheadA' = aheadA, aheadB' = aheadB, claimAt' = claimAt, claimed' = claimed, refundedB' = refundedB, payoutAt' = payoutAt, paid' = paid, refundedA' = refundedA,
+  }
+
+  action step = any { tick, takerClaims, claimConfirms, sellerRefunds, finisherPays, payoutConfirms, takerRefunds, rest }
 
   // The taker showed the secret and coin B went back to the seller. The seller's coin B was
   // collected and coin A went back to the taker.

@@ -21,10 +21,14 @@ What is in it:
 - **A malicious counterparty,** who does anything the chains allow, in any order.
 - **Transactions that wait:** with the confirmation assumption off, a published transaction
   may sit unconfirmed for ever.
+- **A deep reorg:** with that switch on, a lock is rewound after the other party has acted on
+  it (lock A after the seller locked; lock B after the taker showed the secret).
 
 **The property checked** (`safe`): an honest seller never ends with lock B claimed and lock A
 refunded or absent; an honest taker never ends with lock A claimed and lock B refunded or
-absent.
+absent; and neither is left, at the end of time with nothing still on its way, with its coin
+sitting in a lock past its refund time and no coin from the other side ("neither coin" also
+means a coin locked for good).
 
 Each assumption of the specification is a switch. With all of them on, the other party is
 malicious and the order of events is the adversary's. Then each is switched off in turn.
@@ -58,11 +62,42 @@ Three ways, which agree wherever they overlap.
 | `no_u2_taker` | same | taker | **loss**, 11 steps | **counterexample** | violation |
 | `no_u3_view` | two explorers of three lie to the seller | seller | **loss**, 3 steps | **counterexample** | violation |
 | `no_u3_taker` | two explorers of three lie to the taker | taker | **loss**, 5 steps | **counterexample** | violation |
+| `no_u3_reorg_seller` | lock A may be rewound after the seller locked | seller | **loss**, 5 steps | **counterexample** | violation |
+| `no_u3_reorg_taker` | lock B may be rewound after the taker claimed | taker | **loss**, 6 steps | **counterexample** | violation |
 | `no_u4_finisher` | nobody with the finisher need be awake | seller | **loss**, 23 steps | **counterexample** | violation |
+| `no_u4_taker` | the server withholds and the taker's page never comes back | taker | **loss** (coin stuck), 28 steps | **counterexample** | violation |
 | `no_margin` | the taker claims with no margin before `tB` | taker | **loss**, 13 steps | **counterexample** | violation |
 
 In the five configurations with no loss, both normal endings (swap completed, swap unwound)
 are reachable, so the property does not hold merely because nothing can happen.
+
+## The timing model
+
+`lazswap.qnt` counts time in 3-hour ticks and cannot see inside one. `timing.qnt` starts where
+both locks are confirmed and follows only the two races, hour by hour, with a chain's clock
+allowed to run up to `SKEW` hours ahead of real time (real nodes accept blocks stamped just
+under two hours ahead and no further). `timing.mjs` walks every state; `quint verify` checks
+the Quint text to 50 steps; the simulator ran 100,000 traces each.
+
+| Configuration | Who is honest | Clock ahead | Confirms within | `timing.mjs` | `quint verify` | Simulator |
+|---|---|---|---|---|---|---|
+| `taker_skew2_delay0` | taker | 2 h | claim: at once | no loss | no violation | no violation |
+| `taker_skew2_delay1` | taker | 2 h | claim: 1 h | no loss | no violation | no violation |
+| `taker_skew2_delay2` | taker | 2 h | claim: 2 h | **loss** | **counterexample** | *not found* |
+| `taker_skew0_delay2` | taker | none | claim: 2 h | no loss | no violation | no violation |
+| `taker_skew0_delay3` | taker | none | claim: 3 h | no loss | no violation | no violation |
+| `taker_margin2_skew2` | taker, with a 2 h margin | 2 h | claim: at once | no loss | no violation | no violation |
+| `seller_skew2_delay15` | seller | 2 h | payout: 15 h | no loss | no violation | no violation |
+| `seller_skew2_delay16` | seller | 2 h | payout: 16 h | **loss** | **counterexample** | *not found* |
+| `seller_skew2_delay17` | seller | 2 h | payout: 17 h | **loss** | **counterexample** | *not found* |
+| `seller_skew0_delay17` | seller | none | payout: 17 h | no loss | no violation | no violation |
+| `seller_skew0_delay18` | seller | none | payout: 18 h | **loss** | **counterexample** | *not found* |
+
+What it says: the taker's 3-hour margin is worth 3 hours of confirmation time with honest
+clocks and 1 hour when the clock has been pushed the full 2 hours ahead. The seller's payout
+has 17 hours with honest clocks and 15 in the worst case: a malicious taker can claim at the
+very moment the seller's refund becomes valid (an hour past `tB` by the clock), and push chain
+A's clock too. The simulator found none of the four losses.
 
 ## What each loss is
 
@@ -88,14 +123,15 @@ that needs a new one.
 
 - **The code.** It models the protocol. That `flow.mjs` and `protocol2.rs` implement these
   rules is argued by their tests, not by this.
-- **Finer time.** A tick is three hours. The median-time lag (about an hour) and the two hours
-  by which a miner may shift a timestamp are below its resolution; they are tested on real
-  nodes instead (`taker/tests/regtest_attacks.rs`).
-- **Lost state.** A party that loses its browser storage and has no backup is outside the
-  property (U6).
-- **Reorgs.** Not modelled as such. A reorg deeper than the confirmations waited for has the
-  same effect as two lying explorers (the party acted on a lock that is then not there) and is
-  shown on real nodes instead.
+- **Finer time in the whole protocol.** `lazswap.qnt` has 3-hour ticks; the hour-by-hour model
+  covers only the two races, from confirmed locks. Minutes are not modelled anywhere.
+- **Lost state, as such.** A page that loses its record is, to the model, a page that never
+  comes back. With the server up nothing is lost (the pages may stay closed for ever in the
+  no-loss configurations); with the server withholding as well it is `no_u4_taker`.
+- **Reorgs shallower than the confirmations waited for.** The model has "buried" locks and a
+  switch for a reorg that goes deeper; it does not count confirmations. That the page waits for
+  them is tested in `web/test/flow.test.mjs`, and what a deep reorg does on real nodes in
+  `taker/tests/regtest_attacks.rs`.
 - **Fees, griefing, price.** Not part of the property. The fee ladder for the seller's payout
   is inside "a published transaction confirms within its bound" (U2) and is not modelled
   step by step.

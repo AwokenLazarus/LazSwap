@@ -1,47 +1,32 @@
-# quint verify (Quint 0.35.0, Apalache 0.62.4, OpenJDK 21), 2026-12-01, all twelve configurations
-# npx quint verify lazswap.qnt --main=<configuration> --invariant=safe --max-steps=36
-# (explore.mjs: the farthest reachable state of the configurations with no loss is 33 or 34 steps from the start,
-#  so 36 steps cover every state of the model)
-== both_honest
-The outcome is: NoError
-[ok] No violation found (70372ms).
-== honest_seller
-The outcome is: NoError
-[ok] No violation found (190205ms).
-== honest_taker
-The outcome is: NoError
-[ok] No violation found (120815ms).
-== one_liar_seller
-The outcome is: NoError
-[ok] No violation found (174026ms).
-== one_liar_taker
-The outcome is: NoError
-[ok] No violation found (112186ms).
-== no_u1_clocks
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
-== no_u2_seller
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
-== no_u2_taker
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
-== no_u3_view
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
-== no_u3_taker
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
-== no_u4_finisher
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
-== no_margin
-Found 1 error(s)
-The outcome is: Error
-error: found a counterexample
+# quint verify (Quint 0.35.0, Apalache 0.62.4, OpenJDK 21), 2026-12-01
+# lazswap.qnt: npx quint verify lazswap.qnt --main=<configuration> --invariant=safe --max-steps=36
+# (the farthest reachable state of the no-loss configurations is 33 or 34 steps from the start: explore.mjs)
+both_honest              [ok] No violation found
+honest_seller            [ok] No violation found
+honest_taker             [ok] No violation found
+one_liar_seller          [ok] No violation found
+one_liar_taker           [ok] No violation found
+no_u1_clocks             error: found a counterexample
+no_u2_seller             error: found a counterexample
+no_u2_taker              error: found a counterexample
+no_u3_view               error: found a counterexample
+no_u3_taker              error: found a counterexample
+no_u3_reorg_seller       error: found a counterexample
+no_u3_reorg_taker        error: found a counterexample
+no_u4_finisher           error: found a counterexample
+no_u4_taker              error: found a counterexample
+no_margin                error: found a counterexample
+
+# timing.qnt: npx quint verify timing.qnt --main=<configuration> --invariant=safe --max-steps=50
+# (40 hours and at most seven other steps)
+taker_skew2_delay0       [ok] No violation found
+taker_skew2_delay1       [ok] No violation found
+taker_skew2_delay2       error: found a counterexample
+taker_skew0_delay2       [ok] No violation found
+taker_skew0_delay3       [ok] No violation found
+taker_margin2_skew2      [ok] No violation found
+seller_skew2_delay15     [ok] No violation found
+seller_skew2_delay16     error: found a counterexample
+seller_skew2_delay17     error: found a counterexample
+seller_skew0_delay17     [ok] No violation found
+seller_skew0_delay18     error: found a counterexample

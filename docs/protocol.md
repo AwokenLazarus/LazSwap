@@ -88,11 +88,15 @@ miner more. At most one can confirm. On XBT every signature uses hash type `0x21
 - **[U1] Both chains keep making blocks with honest timestamps.** `tB` is judged by chain B and
   `tA` by chain A. If chain B stalls for 18 h while chain A does not, T can refund A and still
   claim B. Miners may also stamp blocks up to 2 h ahead; the 3 h margin in step 4 covers that.
-- **[U2] A transaction with a fee fixed up to 48 h earlier confirms within its window:** claim B
-  within the 3 h or more before `tB`, payout A within the 18 h or more before `tA`. For payout
-  A the fee that must suffice is the highest version's, up to 10 times the agreed rate. Claim B
-  has one version. Beyond that, the recipient's own wallet can bump either by spending its
-  output.
+- **[U2] A transaction with a fee fixed up to 48 h earlier confirms within its window.** The
+  windows, hour by hour (`model/timing.qnt`): claim B must confirm within 3 h of being sent if
+  chain B's clock is honest, and within 1 h if miners have pushed it the full 2 h ahead.
+  Payout A must confirm within 17 h of the claim with honest clocks and within 15 h in the
+  worst case (a claim at the last moment and chain A's clock 2 h ahead). For payout A the fee
+  that must suffice is the highest version's, up to 10 times the agreed rate; real nodes with a
+  full mempool refused the lower versions and took that one. Claim B has one version. Beyond
+  that, the recipient's own wallet can bump either by spending its output. Pushing a chain's
+  clock ahead takes six of its last eleven blocks, which a minority miner gets only by luck.
 - **[U3] At least two of three explorers per chain tell the truth and answer,** and no reorg
   is deeper than `CA` / `CB`. A deeper reorg of lock A after S has locked, or of lock B after T
   has claimed, breaks the property.
