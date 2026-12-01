@@ -428,3 +428,58 @@ fn a_ladder_that_is_short_long_or_wrong_is_refused() {
     assert_eq!(damaged.finish(&w.claim_b).unwrap(), whole[0]);
     assert_eq!(damaged.finish_all(&w.claim_b).unwrap(), vec![whole[0].clone(), whole[2].clone()]);
 }
+
+#[test]
+fn a_ladder_step_costing_exactly_a_tenth_of_the_coin_is_kept_and_one_satoshi_less_coin_drops_it() {
+    // What the first higher step costs is found from a large swap, where it is certainly kept.
+    let rate = 5000;
+    let ladder_of = |amount_a: u64| {
+        let t = Terms { amount_a, fee_rate_a: rate, ..terms() };
+        let seller = Seller::new(t.clone(), [1; 32], script(2), script(3)).unwrap();
+        let taker = Taker::new(t, [4; 32], [5; 32], seller.listing().unwrap(), script(6), script(7), NOW).unwrap();
+        let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), amount_a)).unwrap();
+        let visit = seller.clone().lock(&take, &[8u8; 32], &utxos(), NOW).unwrap();
+        visit.finisher.bumps.iter().map(|b| amount_a - b.claim_a_tx.output[0].value.to_sat()).collect::<Vec<u64>>()
+    };
+    let fee = ladder_of(10_000_000)[0];
+    assert_eq!(ladder_of(fee * 10), vec![fee], "exactly a tenth: kept (the next step up is far over)");
+    assert_eq!(ladder_of(fee * 10 - 1), Vec::<u64>::new(), "a satoshi over a tenth: dropped");
+}
+
+#[test]
+fn a_spend_of_another_output_with_the_same_script_and_value_is_not_a_spend_of_the_lock() {
+    let w = world();
+    // The buyer paid the lock twice, the same amount: two outputs, one script.
+    let script_a = w.taker.lock_a_script().unwrap();
+    let mut second = paying(script_a.to_p2wsh(), 300_000);
+    second.lock_time = LockTime::from_consensus(7); // another transaction, so another outpoint
+    let refund_of_second = w.taker.refund(&second).unwrap();
+    let (kt, ks) = (w.take.kt, w.listing.ks);
+    // It is a real refund of the second payment, by the same key...
+    assert_eq!(classify_spend(Chain::Btc, &second, &script_a, &kt, &ks, &kt, &refund_of_second), Ok(SpendKind::Refund));
+    // ...and says nothing about the first.
+    assert_eq!(classify_spend(Chain::Btc, &w.lock_a_tx, &script_a, &kt, &ks, &kt, &refund_of_second).unwrap_err(), Error::Refused("not a spend of that lock"));
+
+    // The seller hands in, as its refund, a refund of a second lock B it made beside the real one.
+    let tb = w.visit.locked.refund_b_time;
+    let script_b = w.taker.lock_b_script(tb).unwrap();
+    let mut twin = paying(script_b.to_p2wsh(), 80_000_000);
+    twin.lock_time = LockTime::from_consensus(7);
+    let mut refund = swap2::refund_tx(&twin, &script_b, tb, script(3), 2000).unwrap();
+    let hash = Chain::Xbt.sighash_p2wsh(&refund, &script_b, 80_000_000).unwrap();
+    refund.input[0].witness = swap2::refund_witness(&Chain::Xbt.sign(&[1u8; 32], &hash).unwrap(), &script_b);
+    assert_eq!(check_locked(&terms(), &w.listing, &w.take, &w.visit.locked, &w.visit.finisher, &refund).unwrap_err(), Error::Refused("the refund does not spend the seller's lock"));
+}
+
+#[test]
+fn a_refund_that_switches_its_own_time_lock_off_is_refused_though_the_seller_signed_it() {
+    let w = world();
+    let tb = w.visit.locked.refund_b_time;
+    let script_b = w.taker.lock_b_script(tb).unwrap();
+    let mut refund = swap2::refund_tx(&w.visit.lock_b_tx, &script_b, tb, script(3), 2000).unwrap();
+    refund.input[0].sequence = Sequence::MAX;
+    let hash = Chain::Xbt.sighash_p2wsh(&refund, &script_b, 80_000_000).unwrap();
+    refund.input[0].witness = swap2::refund_witness(&Chain::Xbt.sign(&[1u8; 32], &hash).unwrap(), &script_b);
+    // Validly signed, right lock, right time: only the sequence is wrong (a node would refuse it for ever).
+    assert_eq!(check_locked(&terms(), &w.listing, &w.take, &w.visit.locked, &w.visit.finisher, &refund).unwrap_err(), Error::Refused("the refund's time is not the lock's"));
+}

@@ -139,3 +139,24 @@ pub fn claim_witness(sig_t: &[u8], sig_s: &[u8], script: &Script) -> Witness {
 pub fn refund_witness(sig_owner: &[u8], script: &Script) -> Witness {
     Witness::from_slice(&[sig_owner, &[], script.as_bytes()])
 }
+
+#[cfg(test)]
+mod size {
+    use super::*;
+
+    /// The size this module predicts is the size the transaction has once the witness is on
+    /// it, for small witness items and for ones past 252 bytes, whose length takes three bytes.
+    #[test]
+    fn vsize_is_the_real_size_for_short_and_long_witness_items() {
+        let outpoint = OutPoint { txid: bitcoin::Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([7; 32])), vout: 1 };
+        for items in [vec![0, 72, 72, 1, 80], vec![72, 0, 80], vec![0, 72, 72, 1, 252], vec![0, 72, 72, 1, 253], vec![0, 72, 72, 1, 300], vec![253, 253, 600]] {
+            let mut tx = spend(outpoint, 0, vec![TxOut { value: Amount::from_sat(1), script_pubkey: ScriptBuf::from(vec![0u8; 22]) }]);
+            let predicted = vsize(&tx, &items);
+            let parts: Vec<Vec<u8>> = items.iter().map(|n| vec![0xaa; *n]).collect();
+            tx.input[0].witness = Witness::from_slice(&parts);
+            assert_eq!(predicted, tx.vsize() as u64, "{items:?}");
+        }
+        assert_eq!(fee_for(2000, 150), 300);
+        assert_eq!(fee_for(2001, 150), 301, "rounded up");
+    }
+}

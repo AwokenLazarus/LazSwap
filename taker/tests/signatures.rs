@@ -125,3 +125,33 @@ fn only_strict_der_is_read() {
     long.push(0x01);
     assert_eq!(verdict(&long), Error::InvalidSignature);
 }
+
+#[test]
+fn keys_points_and_inputs_are_checked_where_they_come_in() {
+    use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut};
+    // A compressed point: prefix 2 or 3, and on the curve.
+    assert_eq!(sign::check_pubkey(&sign::pubkey(&KEY).unwrap()), Ok(()));
+    for bad in [[0u8; 33], [4u8; 33], [0xffu8; 33]] {
+        assert_eq!(sign::check_pubkey(&bad), Err(Error::InvalidKey));
+    }
+    let mut off_curve = sign::pubkey(&KEY).unwrap();
+    off_curve[0] = 5;
+    assert_eq!(sign::check_pubkey(&off_curve), Err(Error::InvalidKey));
+    // The message for an input needs the spent output of every input, and an input that exists.
+    let pubkey = sign::pubkey(&KEY).unwrap();
+    let out = TxOut { value: Amount::from_sat(1000), script_pubkey: sign::p2wpkh_script(&pubkey) };
+    let tx = Transaction { version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![TxIn { previous_output: OutPoint::null(), ..Default::default() }, TxIn::default()], output: vec![TxOut { value: Amount::from_sat(1), script_pubkey: ScriptBuf::new() }] };
+    for chain in [Chain::Btc, Chain::Xbt] {
+        assert!(chain.sighash_p2wpkh_input(&tx, 0, &pubkey, &[out.clone(), out.clone()]).is_ok());
+        assert!(chain.sighash_p2wpkh_input(&tx, 1, &pubkey, &[out.clone(), out.clone()]).is_ok());
+        assert_eq!(chain.sighash_p2wpkh_input(&tx, 0, &pubkey, &[out.clone()]), Err(Error::Sighash), "one spent output for two inputs");
+        assert_eq!(chain.sighash_p2wpkh_input(&tx, 2, &pubkey, &[out.clone(), out.clone()]), Err(Error::Sighash), "no such input");
+        assert_eq!(chain.sighash_p2wpkh_input(&tx, 0, &pubkey, &[out.clone(), out.clone(), out.clone()]), Err(Error::Sighash));
+    }
+    // Errors of the XBT message have words.
+    use lazswap_taker::sighash::Error as SighashError;
+    for e in [SighashError::NotUnified, SighashError::SpentOutputsMismatch, SighashError::InputOutOfRange, SighashError::SingleWithoutOutput] {
+        assert!(e.to_string().len() > 10, "{e:?}");
+    }
+}
