@@ -398,3 +398,29 @@ test("a server error from an explorer is no answer; a 404 is the answer 'nothing
   await w.tx(TX); await w.broadcast("00");
   assert.ok(signals >= 9);
 });
+
+test("a payout step that no explorer will take gives way to the next one up, at once", async () => {
+  const ladder = [{ txid: "t0", hex: "h0" }, { txid: "t1", hex: "h1" }, { txid: "t2", hex: "h2" }];
+  // A mempool that takes nothing under its floor: the first `refused` steps are turned away.
+  const full = (refused) => ({ tried: [], tx: async () => null, async broadcast(hex) { this.tried.push(hex); return Number(hex[1]) < refused ? { accepted: 0, errors: ["mempool min fee not met"] } : { accepted: 2, errors: [] }; } });
+  const when = { firstSent: 0, now: 0, refundTime: 10 ** 6 };
+  let c = full(2);
+  assert.deepEqual(await payOut(c, ladder, when), { txid: "t2", confirmations: 0, step: 2, sent: { accepted: 2, errors: [] } });
+  assert.deepEqual(c.tried, ["h0", "h1", "h2"]);
+  c = full(1);
+  assert.equal((await payOut(c, ladder, when)).step, 1);
+  assert.deepEqual(c.tried, ["h0", "h1"]);
+  // Taken at once: nothing higher is tried.
+  c = full(0);
+  assert.equal((await payOut(c, ladder, when)).step, 0);
+  assert.deepEqual(c.tried, ["h0"]);
+  // Nobody takes anything (the explorers are down): the top is reached and reported as unsent.
+  c = full(9);
+  const out = await payOut(c, ladder, when);
+  assert.equal(out.step, 2);
+  assert.equal(out.sent.accepted, 0);
+  assert.deepEqual(c.tried, ["h0", "h1", "h2"]);
+  // One explorer taking it is enough to stay on the step.
+  const one = { tried: [], tx: async () => null, async broadcast(hex) { this.tried.push(hex); return { accepted: 1, errors: ["down", "down"] }; } };
+  assert.equal((await payOut(one, ladder, when)).step, 0);
+});

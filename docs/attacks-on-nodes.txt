@@ -53,3 +53,17 @@ U2 fee spike Xbt: payout ad3beb19e4593035150b2669fae2435851490558a89fdbc7d02a12e
 ## XBT node ordering by fee alone (-blockprioritysize=0)
 U2 fee spike Btc: payout 779c7d7c86ebdf779ef24378ba38242192ccacf34746253a1602132d834ceec6 at 2 sat/vB left out of 3 blocks in a row (transactions, weight per block: [(10, 4825), (10, 4825), (10, 4825)]; 94 still waiting); the 6 sat/vB step 7387280115787c7e544dd22565fbe472a5899f6efb5338e5dde05830692a3397 was mined in the next block (9 transactions, 1 conf)
 U2 fee spike Xbt: payout de7c8492a60c4778b2e42a4d786b520351341a398686cb1e4f31982570f2a7f1 at 2 sat/vB left out of 3 blocks in a row (transactions, weight per block: [(10, 5177), (10, 5176), (10, 5177)]; 94 still waiting); the 6 sat/vB step 78b79ff993381872c0fe4303c228f8250c0772799a2ce0a06431374c0f2879d7 was mined in the next block (9 transactions, 1 conf)
+
+# Eviction from a full mempool, on a pair of nodes with -maxmempool=5 -blockmaxweight=12000
+# LAZSWAP_SMALL_MEMPOOL=1 LAZSWAP_A=<btc|xbt> cargo test --test regtest_attacks u2_a_full_mempool -- --nocapture   (2026-12-01, a fresh pair per direction)
+
+U2 eviction Btc: after 42 transactions of ~78 kvB at 8 sat/vB (4968168 bytes of 5000000 in use) the node evicted payout d69fec3c90ddf02c12414149cee2f9e2bc1a918c3312ac7dd40bc13f5a343c9a and takes nothing under 8.1 sat/vB. The ladder now: step 1 at 2.0 sat/vB: refused (mempool min fee not met); step 2 at 6.0 sat/vB: refused (mempool min fee not met); step 3 at 20.1 sat/vB: accepted
+U2 eviction Btc: the top step 5cdcca2f5aad32e1ccab33f687ae7693bbdd09f2ec1ddb344a243294e69f1ead was mined in the next block (1 conf)
+U2 eviction Xbt: after 42 transactions of ~78 kvB at 8 sat/vB (4965648 bytes of 5000000 in use) the node evicted payout 776dc6202a08bae225d14878689492f733179795097a07a164a55e5a95b67e2e and takes nothing under 9 sat/vB. The ladder now: step 1 at 2.0 sat/vB: refused (mempool min fee not met); step 2 at 6.0 sat/vB: refused (mempool min fee not met); step 3 at 20.1 sat/vB: accepted
+U2 eviction Xbt: the top step d944f56deacaabfdbfc713a16faf9aa39e2dbcc3f61e9dee221c9ebb18c91da4 was mined in the next block (1 conf)
+
+# Pinning
+# cargo test --test regtest_attacks nobody_but_the_seller -- --nocapture   (2026-12-01)
+
+pinning Btc: a child of payout 5e6e75127fdf3a8543d2ee7a535435b1daced9c699b5be6d30d0d7058b66cbef signed by the buyer's key: refused (mempool-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)). The seller's own child 85266ba52da26c4ca86ea641f76f6d8414a15232f4f1878d04cd82b5d3a94a6f (4400 sats): accepted; against parent and child the ladder: step 2 (900 sats): refused (insufficient fee); step 3 (3000 sats): refused (insufficient fee). Mined: payout 1 conf, child 1 conf
+pinning Xbt: a child of payout cb14c5f5944647f8cd10ca662b860a2797b501a8af905ea5eef0db6799ab1cc3 signed by the buyer's key: refused (mempool-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)). The seller's own child 7b5da7261a284b47cc0690ece3ef709965176f6246cfc871b871720381dd1bde (4400 sats): accepted; against parent and child the ladder: step 2 (900 sats): refused (insufficient fee); step 3 (3000 sats): refused (insufficient fee). Mined: payout 1 conf, child 1 conf

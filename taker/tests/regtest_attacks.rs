@@ -157,8 +157,15 @@ fn nodes() -> Option<(Node, Node)> {
 
 fn both_ways(run: impl Fn(&Node, &Node)) {
     let Some((btc, xbt)) = nodes() else { return };
-    run(&btc, &xbt);
-    run(&xbt, &btc);
+    // LAZSWAP_A=btc or xbt runs one direction only (chain A is where the payout is), for tests
+    // that leave a node's mempool unusable for a second run.
+    let only = std::env::var("LAZSWAP_A").ok();
+    if only.as_deref() != Some("xbt") {
+        run(&btc, &xbt);
+    }
+    if only.as_deref() != Some("btc") {
+        run(&xbt, &btc);
+    }
 }
 
 /// U1. Chain B stops making blocks; chain A goes on. Past tA the taker refunds lock A, and lock
@@ -380,6 +387,104 @@ fn u2_a_fee_spike_leaves_the_payout_out_until_it_moves_up_the_ladder() {
             }
             a.mine(1);
         }
+    });
+}
+
+/// U2: eviction. Needs nodes with a small mempool (`LAZSWAP_NODE_ARGS="-maxmempool=5 -blockmaxweight=12000"`)
+/// and `LAZSWAP_SMALL_MEMPOOL=1`. The payout waits at 2 sat/vB while large transactions at
+/// 8 sat/vB fill the node's memory. The node throws the payout out and raises the fee below
+/// which it takes nothing. What the ladder can then do is the node's to say, step by step.
+#[test]
+fn u2_a_full_mempool_evicts_the_payout_and_the_ladder_gets_back_in() {
+    if std::env::var("LAZSWAP_SMALL_MEMPOOL").is_err() {
+        eprintln!("skipped: LAZSWAP_SMALL_MEMPOOL is not set (needs nodes started with -maxmempool=5)");
+        return;
+    }
+    both_ways(|a, b| {
+        let s = setup(a, b, 1);
+        let claim_b = s.taker.claim(&s.visit.locked, a.time()).unwrap();
+        b.send(&claim_b);
+        b.mine(1);
+        let ladder = s.visit.finisher.finish_all(&claim_b).unwrap();
+        let low = a.send(&ladder[0]);
+        // Transactions of about 78,000 vbytes each (2,500 outputs), at 8 sat/vB.
+        let mut n = 0u32;
+        let mut filled = 0;
+        while a.known(&low) && filled < 120 {
+            let outs: serde_json::Map<String, Value> = (0..2500).map(|_| {
+                n += 1;
+                let spk = sign::p2wpkh_script(&sign::pubkey(&key(&format!("flood {n}"))).unwrap());
+                (Address::from_script(&spk, Network::Regtest).unwrap().to_string(), json!(0.00001))
+            }).collect();
+            a.rpc("sendmany", json!(["", outs, 0, "", [], true, null, "unset", 8]));
+            filled += 1;
+        }
+        let info = a.rpc("getmempoolinfo", json!([]));
+        let floor = (info["mempoolminfee"].as_f64().unwrap() * 1e5 * 100.0).round() / 100.0;
+        assert!(!a.known(&low), "the payout was not evicted after {filled} large transactions: {info}");
+        let verdicts: Vec<String> = ladder.iter().enumerate().map(|(i, t)| {
+            let rate = (s.terms.amount_a - t.output[0].value.to_sat()) as f64 / t.vsize() as f64;
+            format!("step {} at {rate:.1} sat/vB: {}", i + 1, a.refuses(t).map_or("accepted".into(), |why| format!("refused ({why})")))
+        }).collect();
+        println!("U2 eviction {:?}: after {filled} transactions of ~78 kvB at 8 sat/vB ({} bytes of {} in use) the node evicted payout {low} and takes nothing under {floor} sat/vB. The ladder now: {}",
+            a.chain, info["usage"], info["maxmempool"], verdicts.join("; "));
+        assert!(a.refuses(&ladder[0]).is_some(), "the evicted payout is not taken back at its old fee");
+        assert_eq!(a.refuses(&ladder[2]), None, "the highest step is above the floor");
+        let top = a.send(&ladder[2]);
+        // Blocks here are small, so the crowd takes long to clear; the top step outbids it.
+        a.mine(1);
+        println!("U2 eviction {:?}: the top step {top} was mined in the next block ({} conf)", a.chain, a.confirmations(&top));
+        assert_eq!(a.confirmations(&top), 1);
+        // Leave the node as it was found: the crowd is dropped by restarting the pair, not mined here.
+    });
+}
+
+/// Pinning. A transaction is "pinned" when someone hangs descendants on it so that replacing
+/// it costs more than the replacement pays. Who can hang anything on the payout? Its one
+/// output pays the seller, so: only the seller. The buyer, the server and strangers cannot,
+/// and the node says so. The seller's own child does pin the ladder (the node refuses a
+/// higher step that pays less than parent and child together), but that child is the seller
+/// paying for its own payout, and the pair confirms.
+#[test]
+fn nobody_but_the_seller_can_pin_the_payout() {
+    both_ways(|a, b| {
+        let seller_key = key("seller wallet");
+        let seller_spk = sign::p2wpkh_script(&sign::pubkey(&seller_key).unwrap());
+        let now = sync(a, b);
+        let terms = Terms { chain_a: a.chain, chain_b: b.chain, amount_a: 30_000_000, amount_b: 80_000_000, fee_rate_a: FEE_RATE, fee_rate_b: FEE_RATE, service_fee: None };
+        let (funder, deposit) = (key("funder"), key("deposit"));
+        let mut seller = Seller::new(terms.clone(), key("ks"), seller_spk.clone(), script("seller refund")).unwrap();
+        let deposit_coin = b.coin(&deposit, terms.amount_b + 10_000);
+        let taker_key = key("kt");
+        let taker = Taker::new(terms.clone(), taker_key, key("y"), seller.listing().unwrap(), script("taker recv"), script("taker refund"), now).unwrap();
+        let funding = a.coin(&funder, terms.amount_a + 50_000);
+        let lock_a_tx = wallet::pay(a.chain, &funder, &[funding], taker.lock_a_script().unwrap().to_p2wsh(), terms.amount_a, FEE_RATE, script("change")).unwrap();
+        a.send(&lock_a_tx);
+        a.mine(1);
+        let (take, _) = taker.take(&lock_a_tx).unwrap();
+        let visit = seller.lock(&take, &deposit, &[deposit_coin], now).unwrap();
+        b.send(&visit.lock_b_tx);
+        b.mine(1);
+        let claim_b = taker.claim(&visit.locked, now).unwrap();
+        b.send(&claim_b);
+        let ladder = visit.finisher.finish_all(&claim_b).unwrap();
+        let payout = a.send(&ladder[0]);
+        let coin = Utxo { txid: ladder[0].compute_txid(), vout: 0, value: ladder[0].output[0].value.to_sat() };
+        // The buyer (or anyone without the seller's key) tries to spend the payout's output.
+        let by_buyer = wallet::sweep(a.chain, &taker_key, &[coin.clone()], script("pin"), 50_000).unwrap();
+        let why = a.refuses(&by_buyer).expect("only the seller's key spends the payout's output");
+        // The seller's own child, paying 40 sat/vB.
+        let child = wallet::sweep(a.chain, &seller_key, &[coin], script("seller elsewhere"), 40_000).unwrap();
+        let child_txid = a.send(&child);
+        let child_fee = ladder[0].output[0].value.to_sat() - child.output[0].value.to_sat();
+        let steps: Vec<String> = ladder.iter().skip(1).enumerate().map(|(i, t)| {
+            let fee = terms.amount_a - t.output[0].value.to_sat();
+            format!("step {} ({fee} sats): {}", i + 2, a.refuses(t).map_or("accepted".into(), |w| format!("refused ({w})")))
+        }).collect();
+        a.mine(1);
+        println!("pinning {:?}: a child of payout {payout} signed by the buyer's key: refused ({why}). The seller's own child {child_txid} ({child_fee} sats): accepted; against parent and child the ladder: {}. Mined: payout {} conf, child {} conf",
+            a.chain, steps.join("; "), a.confirmations(&payout), a.confirmations(&child_txid));
+        assert_eq!((a.confirmations(&payout), a.confirmations(&child_txid)), (1, 1));
     });
 }
 

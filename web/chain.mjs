@@ -178,7 +178,13 @@ export async function payOut(chain, ladder, { firstSent, now, refundTime }) {
   let best = -1;
   seen.forEach((t, n) => { if (t?.confirmations > 0 && (best < 0 || t.confirmations > seen[best].confirmations)) best = n; });
   if (best >= 0) return { txid: ladder[best].txid, confirmations: seen[best].confirmations, step: best, sent: null };
-  const step = ladderStep(ladder.length, now - firstSent, refundTime - now);
-  const sent = await chain.broadcast(ladder[step].hex);
+  // The step that is due by the clock. If no explorer will take it (a full mempool takes
+  // nothing under its floor, as real nodes showed), the next step up is tried at once.
+  let step = ladderStep(ladder.length, now - firstSent, refundTime - now);
+  let sent = await chain.broadcast(ladder[step].hex);
+  while (!sent.accepted && step + 1 < ladder.length) {
+    step += 1;
+    sent = await chain.broadcast(ladder[step].hex);
+  }
   return { txid: ladder[step].txid, confirmations: 0, step, sent };
 }
