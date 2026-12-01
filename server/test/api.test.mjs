@@ -439,3 +439,191 @@ test("listings nobody funds stay off the board, are few, and do not last", async
   const mine = await list(env, null, 33, false);
   assert.deepEqual(await post(env, `/api/listings/${mine.id}/cancel`, {}, SELLER_TOKEN), {});
 });
+
+// A swap up to the point where the taker has collected lock B and the watchtower has sent
+// the seller's payout once, unconfirmed.
+async function collected(env) {
+  const { id, seller } = await list(env);
+  const { taker, lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  env.clock += 600;
+  const visit = visitOf(seller, request.take, env.clock);
+  env.chains.xbt.add(visit.lock_b_tx.hex);
+  await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
+  const claim = swap({ op: "taker_claim", state: taker.state, locked: visit.locked, now: env.clock });
+  env.chains.xbt.add(claim.claim_b_tx.hex, { confirmations: 0 });
+  await watch(env);
+  const ladder = swap({ op: "finish", finisher: visit.finisher, seen: claim.claim_b_tx.hex }).claim_a_txs;
+  return { id, request, visit, ladder };
+}
+
+test("a payout that does not confirm is sent again at a higher fee, and never refunded against", async () => {
+  const env = world();
+  const { id, request, ladder } = await collected(env);
+  assert.equal(ladder.length, 2, "30,000 sats at 5 sat/vB: the agreed fee and three times it");
+  assert.deepEqual(env.chains.btc.sent, [ladder[0].hex]);
+  assert.match((await env.store.get("listing", id)).swap.log.at(-1).what, /fee step 1 of 2/);
+
+  // Under two hours: the same step again. Two hours on, unconfirmed: the next one.
+  env.clock += 2 * 3600 - 700;
+  await watch(env);
+  assert.equal(env.chains.btc.sent.at(-1), ladder[0].hex);
+  env.clock += 800;
+  await watch(env);
+  assert.equal(env.chains.btc.sent.at(-1), ladder[1].hex);
+  assert.equal((await env.store.get("listing", id)).swap.claim_a_txid, ladder[1].txid);
+  assert.match((await env.store.get("listing", id)).swap.log.at(-1).what, /fee step 2 of 2/);
+
+  // Past the taker's refund time with the payout still waiting: the watchtower does not send
+  // the taker's refund against it. It goes on sending the payout.
+  env.clock = env.chains.btc.time = env.chains.xbt.time = request.take.refund_a_time + 3600 + 1;
+  await watch(env);
+  await watch(env);
+  assert.ok(!env.chains.btc.sent.includes(request.refund_a_tx), "no refund against a payout that is on its way");
+  assert.equal(env.chains.btc.sent.at(-1), ladder[1].hex);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 1, "and the refund stays on watch, in case the payout never lands");
+
+  // Whichever step confirms ends it: here the first one, though a higher one was sent later.
+  confirm(env.chains.btc, ladder[0].txid, 2);
+  const before = env.chains.btc.sent.length;
+  await watch(env);
+  const l = await env.store.get("listing", id);
+  assert.equal(l.outcome, "completed");
+  assert.equal(l.status, "done");
+  assert.equal(l.swap.claim_a_txid, ladder[0].txid);
+  assert.equal(env.chains.btc.sent.length, before, "nothing more is sent once a payout is buried");
+  await watch(env);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 0);
+});
+
+test("with little time left the highest fee goes out at once", async () => {
+  const env = world();
+  // The taker collects late: under six hours before its own refund time.
+  const { id, seller } = await list(env);
+  const { taker, lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  const visit = visitOf(seller, request.take, env.clock);
+  env.chains.xbt.add(visit.lock_b_tx.hex);
+  await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
+  const claim = swap({ op: "taker_claim", state: taker.state, locked: visit.locked, now: env.clock });
+  // The claim reaches the watchtower only now.
+  env.clock = request.take.refund_a_time - 6 * 3600 + 1;
+  env.chains.xbt.add(claim.claim_b_tx.hex, { confirmations: 2 });
+  await watch(env);
+  const ladder = swap({ op: "finish", finisher: visit.finisher, seen: claim.claim_b_tx.hex }).claim_a_txs;
+  assert.deepEqual(env.chains.btc.sent, [ladder.at(-1).hex]);
+});
+
+test("a seller's lock that never appears is given up on, and taken back up if it turns up", async () => {
+  const env = world();
+  const { id, seller } = await list(env);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  const visit = visitOf(seller, request.take, env.clock);
+  // The seller reports its lock and never publishes it.
+  await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
+  const status = async () => (await env.store.get("listing", id)).status;
+  env.clock += 2 * 3600;
+  await watch(env);
+  assert.equal(await status(), "locked", "two hours exactly is not yet too long");
+  env.clock += 1;
+  await watch(env);
+  assert.equal(await status(), "abandoned");
+  assert.match((await env.store.get("listing", id)).swap.log.at(-1).what, /not on chain/);
+  // Still watched: it turns up late, and is a locked swap again.
+  env.clock += 3600;
+  env.chains.xbt.add(visit.lock_b_tx.hex);
+  await watch(env);
+  assert.equal(await status(), "locked");
+
+  // One that never turns up is watched until two days past the taker's refund time, no longer.
+  const env2 = world();
+  const two = await list(env2);
+  const t2 = await takeIt(env2, two.id, two.seller.listing);
+  env2.chains.btc.add(t2.lockA.hex);
+  await post(env2, `/api/listings/${two.id}/take`, t2.request);
+  await post(env2, `/api/listings/${two.id}/locked`, lockedBody(visitOf(two.seller, t2.request.take, env2.clock)), SELLER_TOKEN);
+  env2.clock += 2 * 3600 + 1;
+  await watch(env2);
+  env2.clock = t2.request.take.refund_a_time + 2 * 86400;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "abandoned", "at the limit, not past it");
+  env2.clock += 1;
+  await watch(env2);
+  const gone = await env2.store.get("listing", two.id);
+  assert.equal(gone.status, "expired");
+  assert.equal(gone.outcome, "seller's lock never appeared");
+});
+
+test("refunds go out after their time and not at it; a taken listing ends when its buyer's lock runs out", async () => {
+  const env = world();
+  const { id, seller } = await list(env);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, { ...request, email: "buyer@example.org" });
+  // The chain's median time (an hour behind its tip in this world) exactly at the refund time: not yet.
+  env.clock = request.take.refund_a_time;
+  env.chains.btc.time = request.take.refund_a_time + 3600;
+  await watch(env);
+  assert.equal(env.chains.btc.sent.length, 0);
+  assert.equal((await env.store.get("listing", id)).status, "taken", "at its refund time the listing is still taken");
+  assert.ok(await env.store.get("email", `${id}/taker`));
+  env.clock += 1;
+  env.chains.btc.time += 1;
+  await watch(env);
+  assert.deepEqual(env.chains.btc.sent, [request.refund_a_tx]);
+  const l = await env.store.get("listing", id);
+  assert.equal(l.status, "expired");
+  assert.equal(l.outcome, "seller never answered");
+  assert.equal(await env.store.get("email", `${id}/taker`), null, "the buyer's address is dropped with the listing");
+  assert.equal(await env.store.get("email", id), null);
+
+  // The seller's refund likewise: after its time, not at it.
+  const env2 = world();
+  const two = await list(env2);
+  const t2 = await takeIt(env2, two.id, two.seller.listing);
+  env2.chains.btc.add(t2.lockA.hex);
+  await post(env2, `/api/listings/${two.id}/take`, t2.request);
+  const visit = visitOf(two.seller, t2.request.take, env2.clock);
+  env2.chains.xbt.add(visit.lock_b_tx.hex);
+  await post(env2, `/api/listings/${two.id}/locked`, lockedBody(visit), SELLER_TOKEN);
+  env2.clock = visit.locked.refund_b_time;
+  env2.chains.xbt.time = visit.locked.refund_b_time + 3600;
+  await watch(env2);
+  assert.equal(env2.chains.xbt.sent.length, 0);
+  env2.chains.xbt.time += 1;
+  await watch(env2);
+  assert.deepEqual(env2.chains.xbt.sent, [visit.refund_b_tx.hex]);
+
+  // A refund whose lock has left the chain is forgotten a week after its time, not before.
+  const env3 = world();
+  const three = await list(env3);
+  const t3 = await takeIt(env3, three.id, three.seller.listing);
+  env3.chains.btc.add(t3.lockA.hex);
+  await post(env3, `/api/listings/${three.id}/take`, t3.request);
+  env3.clock = env3.chains.btc.time = t3.request.take.refund_a_time + 7 * 86400;
+  await watch(env3);
+  assert.equal((await env3.store.list("refund", ["pending"])).length, 1);
+  env3.clock += 1;
+  await watch(env3);
+  assert.equal((await env3.store.list("refund", ["pending"])).length, 0);
+});
+
+test("a taken listing whose refund was never put on watch gets it put there", async () => {
+  const env = world();
+  const { id, seller } = await list(env);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  // As if the server had stopped between writing the take and keeping the refund.
+  const l = await env.store.get("listing", id);
+  l.swap.refund_kept = false;
+  await env.store.put("listing", id, "taken", l);
+  for (const r of await env.store.list("refund", ["pending"])) await env.store.delete("refund", r.id);
+  await watch(env);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 1);
+  assert.equal((await env.store.get("listing", id)).swap.refund_kept, true);
+});
