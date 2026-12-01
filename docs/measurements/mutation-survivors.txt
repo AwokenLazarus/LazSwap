@@ -1,20 +1,3 @@
-src/curve.rs:27:26: replace || with && in point
-src/curve.rs:87:19: replace < with == in parse_der_int
 src/curve.rs:87:19: replace < with <= in parse_der_int
-src/curve.rs:91:32: replace || with && in parse_der_int
 src/ecdsa_adaptor.rs:127:35: replace || with && in encrypt
-src/protocol2.rs:234:48: replace > with >= in bumps_a
-src/protocol2.rs:404:26: replace || with && in Seller::lock
-src/protocol2.rs:476:23: replace match guard only.previous_output == outpoint with true in Finisher::secret
-src/protocol2.rs:508:22: replace || with && in check_take
-src/protocol2.rs:563:19: replace match guard only.previous_output == outpoint with true in check_locked
-src/protocol2.rs:566:73: replace || with && in check_locked
-src/protocol2.rs:592:19: replace match guard only.previous_output == outpoint with true in classify_spend
 src/sighash.rs:21:44: replace | with ^
-src/sighash.rs:46:9: replace <impl std::fmt::Display for Error>::fmt -> std::fmt::Result with Ok(Default::default())
-src/sign.rs:70:42: replace || with && in Chain::sighash_input
-src/sign.rs:139:5: replace check_pubkey -> Result<(), Error> with Ok(())
-src/swap2.rs:83:69: replace + with - in vsize
-src/swap2.rs:83:93: replace * with / in vsize
-src/swap2.rs:83:86: replace > with == in vsize
-src/swap2.rs:83:86: replace > with >= in vsize

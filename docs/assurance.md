@@ -46,6 +46,15 @@ counterparty; and transactions that may never confirm. Details and raw output in
 | Nobody holding the finisher is awake (U4) | loss, 23 steps | counterexample | violation |
 | The buyer claims with no margin | loss, 13 steps | counterexample | violation |
 
+**Since extended** to fifteen configurations (an explicit reorg past the confirmations waited
+for, against each party: loss; the server withholding while the buyer's page never returns:
+the buyer's coin stuck, which the property now counts as a loss) and a second model,
+`model/timing.qnt`, of the two races hour by hour with a chain's clock up to two hours ahead.
+All 26 configurations of the two models agree between the exhaustive walk and Quint's own
+checker (`model/README.md`). The timing model's numbers: the buyer's claim must confirm within
+3 hours with honest clocks and within 1 hour if the clock has been pushed the full 2 hours;
+the seller's payout within 17 hours, or 15 in the worst case.
+
 All twelve configurations were checked three ways. The two exhaustive methods agree on every
 one. In the five with no loss both normal endings are reachable, and their farthest state is
 33 or 34 steps from the start, so Apalache's depth of 36 covers the whole model. Every
@@ -109,39 +118,45 @@ coins it spends also exist there. This does not touch the property (each party s
 coin it swapped for); it can cost a party who pays from coins older than the fork their twin
 coins, and the page warns of it.
 
-Not exercised: eviction from a full mempool (300 MB by default) and transaction pinning.
+**Eviction** (a pair of nodes with a 5 MB mempool): after 42 transactions of about 78,000
+vbytes each at 8 sat/vB, both nodes threw the 2 sat/vB payout out and took nothing under about
+8 sat/vB. Offered the ladder, each refused step one (2 sat/vB) and step two (6 sat/vB) with
+`mempool min fee not met`, accepted step three (20 sat/vB), and mined it in the next block.
+Since then whoever finishes a swap tries the next step at once when no explorer takes the one
+that is due.
+
+**Pinning.** A child of the payout signed by the buyer's key: refused by both nodes (the
+payout's one output pays the seller, so only the seller's key spends it). The seller's own
+child at a high fee: accepted, and it does hold off the ladder's higher steps (`insufficient
+fee`), but parent and child confirm together, which is what the seller wanted.
+
+Not exercised: a mempool of the default 300 MB under real network load, and anything that
+needs the real XBT network's miners.
 
 ## 5. How good the tests are
 
 **Mutation testing** (`cargo-mutants` 27.1.0) on every file of the swap core but the JSON
 wrapper (`swap2.rs`, `protocol2.rs`, `ecdsa_adaptor.rs`, `sign.rs`, `sighash.rs`, `wallet.rs`,
-`curve.rs`): 473 mutations, 66 do not compile, **387 of 407 caught (95.1%)**.
+`curve.rs`), fee ladder included: 473 mutations, 66 do not compile, **404 of 407 caught
+(99.3%)**.
 
-The first run, before this work, caught 192 of 333 (57.7%): the public checks the server runs,
-the judging of spends, and all fee arithmetic were exercised only from JavaScript or only by a
-node accepting the result. `taker/tests/protocol2_checks.rs`, `taker/tests/fees.rs` and
-`taker/tests/signatures.rs` were written to close that. Deleting the first protocol also
-deleted the only tests of signature encoding, which mutation testing showed at once (91.2%);
-`signatures.rs` replaced them.
+How it got there, the same code each time, more tests: 192 of 333 (57.7%) before this work,
+when the public checks the server runs, the judging of spends and all fee arithmetic were
+exercised only from JavaScript or by a node accepting the result; 387 of 407 (95.1%) after
+`protocol2_checks.rs`, `fees.rs` and `signatures.rs`; 404 after going back to the twenty
+survivors that had first been written off as "redundant by reading". Seventeen of those twenty
+could be told apart by a test after all. Two guarded against a malformed signature stopping
+the program. Three (the "is this the lock's outpoint" guards) matter exactly when two outputs
+share a script and a value, as when a buyer pays twice: a refund of one is then not a spend
+of the other.
 
-The 20 survivors (`docs/measurements/mutation-survivors.txt`):
+The three that remain, each with the reason no test can tell it apart:
 
-| Where | Mutation | Why it survives |
+| Where | Mutation | Why it cannot be caught |
 |---|---|---|
-| `ecdsa_adaptor.rs` `encrypt` | zero check weakened | fires with probability about 2⁻²⁵⁶; unreachable by any test |
-| `protocol2.rs` `Finisher::secret`, `check_locked`, `classify_spend` | "is this the lock's outpoint" guard removed | the signature check that follows covers the outpoint; the guard is redundant |
-| `protocol2.rs` `Seller::lock`, `check_take` | "is this a time, not a height" weakened | the next line (lock no longer than agreed) refuses the same inputs |
-| `protocol2.rs` `check_locked` | "refund sequence is not final" weakened | a seller who signs such a refund can only harm its own refund |
-| `protocol2.rs` `bumps_a` | "more than a tenth" to "a tenth or more" | differs only when a fee is exactly a tenth of the coin |
-| `sign.rs` `sighash_input` | input-count guard weakened | callers always pass matching lists |
-| `sign.rs` `check_pubkey` | point check removed | every caller's next step parses the point again |
-| `curve.rs` `point` | prefix check weakened | the curve library refuses the same bytes |
-| `curve.rs` `parse_der_int` (3) | length guards weakened | the outer length check has already refused such input |
-| `sighash.rs` (2) | an error's text; `\|` to `^` on disjoint bits | cosmetic; equivalent |
-| `swap2.rs` `vsize` (4) | size of witness items over 252 bytes | no witness item in the swap is that long |
-
-None of the survivors is a check whose absence loses a coin. Eight are guards made redundant
-by another check, which is a judgement, not a proof.
+| `curve.rs` `parse_der_int` | "fewer than 2 bytes left" to "2 or fewer" | with exactly two bytes left the next line refuses anyway: a value needs at least one byte after its tag and length |
+| `ecdsa_adaptor.rs` `encrypt` | "r is zero or s is zero" to "and" | differs only when exactly one of two 256-bit values comes out zero: about 1 in 2²⁵⁵ |
+| `sighash.rs` | `0x01 \| 0x20` to `0x01 ^ 0x20` | the same number, 0x21 |
 
 **Fuzzing** (libFuzzer through `cargo-fuzz`, overflow checks on). Three rounds; the last, on
 the final code, 20 minutes per target with the fee ladder's checks in the fuzzer.
@@ -163,31 +178,32 @@ the real server and swap code on it.
 
 | File | What it is | Mutations | Caught | Score |
 |---|---|---|---|---|
-| `web/flow.mjs` | the page's steps for both users | 833 | 727 | 87.3% |
-| `web/chain.mjs` | reading the chains through explorers, the two-of-three rule | 369 | 328 | 88.9% |
-| `server/src/watch.mjs` | the watchtower | 254 | 236 | 92.9% |
-| `server/src/api.mjs` | the server's requests | 717 | 607 | 84.7% |
-| All four | | 2,173 | 1,898 | **87.3%** |
+| `web/flow.mjs` | the page's steps for both users | 833 | 769 | 92.3% |
+| `web/chain.mjs` | reading the chains through explorers, the two-of-three rule | 378 | 337 | 89.2% |
+| `server/src/watch.mjs` | the watchtower | 254 | 237 | 93.3% |
+| `server/src/api.mjs` | the server's requests | 717 | 623 | 86.9% |
+| All four | | 2,182 | 1,966 | **90.1%** |
 
 The first run of the same tool, before these tests, scored 61% (page flow 44%).
 
-Of the 275 survivors, 123 change only the wording of a message, a log note or a pattern for
-one. The other 152 are listed in `docs/measurements/js-logic-survivors.txt`. Read one by one
-they fall into: checks of a request's shape whose failure is caught a line later by a
-stricter check or by the swap code; limits at their exact edge (`>` against `>=`) where either
-side is safe, or where the node refuses the difference; fallbacks for an explorer's missing
-error text; routing that is looser than it need be but leads to a handler that still asks for
-the caller's token; and constants a test reads from the code instead of stating. None that I
-could find removes a check the property rests on. That is one person's reading of 152 lines,
-not a proof, and one survivor found late (the buyer's page must not refund once its claim is
-out) was real enough to get its own test after the last run.
+Of the 216 survivors, 109 change only the wording of a message, a log note or a pattern for
+one. The other 107 are listed in `docs/measurements/js-logic-survivors.txt` and read one by
+one, in fifteen groups, in `docs/measurements/js-survivors-reviewed.md`: fallbacks of `null`
+against `undefined`, a request's shape checked twice, edges where either side is safe, writes
+that repeat a write, bookkeeping, routes looser than they need be, and paths where the page
+shows another message after nothing was signed. None that I could find removes a check the
+property rests on. That is one person's reading of 107 lines, not a proof; the Rust core shows
+what such a reading is worth, since seventeen of its twenty "redundant" survivors turned out
+to be testable. One JavaScript survivor of an earlier run was real too (the buyer's page must
+not refund once its claim is out) and has its test.
 
 Those tests cover, by name: three outcomes in each direction; one explorer per chain lying in
 seven ways (silent, down, inventing spends, denying them, racing ahead, refusing or swallowing
 transactions) with the swap still completing; two liars stopping a swap without loss; a
 server silent after the take; a reload at every step; a crash just before the buyer's claim;
 the claim margin at its edge; refunds at and after their times; the fee ladder; no refund
-against a waiting payout; no refund at all once the claim is out.
+against a waiting payout; no refund at all once the claim is out; requests of every wrong
+shape; holds, expiries and refunds at their exact seconds.
 
 **What the tests found.** Six faults, all in the JavaScript, all fixed:
 
@@ -223,10 +239,10 @@ the real-node tests could not have found it: it lives in the page's handling of 
    majority miner is outside the property by definition.
 4. **U3, explorers.** Two of three explorers per chain must be honest and reachable. They are
    run by few parties. A user cannot check this.
-5. **The model is small.** Time moves in 3-hour ticks, fees and the ladder are folded into one
-   "confirms within its bound" switch, a reorg is not modelled as such (it is shown on real
-   nodes instead), and a reload that loses the saved record is outside it. It was checked
-   three ways; what it leaves out was not.
+5. **The models are small.** The protocol model moves in 3-hour ticks and the hour-by-hour one
+   covers only the two races; minutes are nowhere. Fees and the ladder are one "confirms within
+   its bound" switch. Confirmations are not counted: a lock is buried or, with the reorg switch
+   on, rewound. Both were checked three ways; what they leave out was not.
 6. **The browser.** Key storage, a second device signing twice (U8), a restored old backup,
    and the served page itself: whoever controls the site can serve a page that steals keys.
    Nothing here addresses that.

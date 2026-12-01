@@ -1095,3 +1095,17 @@ test("holds and cancellations at their exact seconds", async () => {
   assert.equal(takers.length, 40);
   assert.ok(takers.includes(a) && !takers.includes("0".repeat(64)), "the oldest name made way");
 });
+
+test("a buyer who leaves no email leaves no record of one", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  assert.equal(await env.store.get("email", `${id}/taker`), null);
+  assert.equal(await env.store.get("email", id), null);
+  const visit = visitOf(seller, request.take, env.clock);
+  env.chains.xbt.add(visit.lock_b_tx.hex);
+  await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
+  assert.equal(env.mails.length, 0);
+});

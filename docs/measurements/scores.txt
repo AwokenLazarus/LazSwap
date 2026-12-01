@@ -27,3 +27,15 @@ history the same day: 67.9% (three files, before new tests) -> 61.2% (flow.mjs a
 
 fuzzing, third round (final code, ladder checks in the fuzzer), 1200 s per target, crashes: 0
 api_call 17303323 runs; swap_messages 321041 runs; adaptor_bytes 953343 runs
+
+Rust core, final (cargo-mutants 27.1.0 on the lab VM, 2026-12-01, commit c3212a7, unit tests only):
+473 mutants tested: 3 missed, 404 caught, 66 unviable (99.3% of 407)
+history: 192/333 -> 316/333 -> 387/407 (ladder added, old protocol deleted) -> 398/407 -> 404/407
+
+JavaScript, final (Stryker 8.7.1 on the lab VM, 2026-12-01, commit 6890d35, 101 tests; the VM was shared with two other jobs, hence 34 time-outs, which count as caught):
+All files    |  90.10 |   90.10 |     1932 |        34 |        216 |        0 |        0 |
+   api.mjs   |  86.89 |   86.89 |      607 |        16 |         94 |        0 |        0 |
+   watch.mjs |  93.31 |   93.31 |      232 |         5 |         17 |        0 |        0 |
+  chain.mjs  |  89.15 |   89.15 |      332 |         5 |         41 |        0 |        0 |
+  flow.mjs   |  92.32 |   92.32 |      761 |         8 |         64 |        0 |        0 |
+[32m09:05:08 (283978) INFO MutationTestExecutor[39m Done in 91 minutes 22 seconds.
