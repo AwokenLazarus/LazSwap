@@ -51,9 +51,12 @@ for, against each party: loss; the server withholding while the buyer's page nev
 the buyer's coin stuck, which the property now counts as a loss) and a second model,
 `model/timing.qnt`, of the two races hour by hour with a chain's clock up to two hours ahead.
 All 26 configurations of the two models agree between the exhaustive walk and Quint's own
-checker (`model/README.md`). The timing model's numbers: the buyer's claim must confirm within
-3 hours with honest clocks and within 1 hour if the clock has been pushed the full 2 hours;
-the seller's payout within 17 hours, or 15 in the worst case.
+checker (`model/README.md`). The timing model was then run at every resolution from one hour down to
+one minute (7.6 million states in the largest run), and at each the safe bounds are exactly
+what two inequalities give: the buyer's claim must confirm within 3 hours with honest clocks
+and within 1 hour if the clock has been pushed the full 2 hours; the seller's payout within
+18 hours of the claim, or 16 in the worst case (one tick less in the model, whose seller takes
+a tick to notice its refund is due).
 
 All twelve configurations were checked three ways. The two exhaustive methods agree on every
 one. In the five with no loss both normal endings are reachable, and their farthest state is
@@ -253,10 +256,10 @@ the real-node tests could not have found it: it lives in the page's handling of 
    majority miner is outside the property by definition.
 4. **U3, explorers.** Two of three explorers per chain must be honest and reachable. They are
    run by few parties. A user cannot check this.
-5. **The models are small.** The protocol model moves in 3-hour ticks and the hour-by-hour one
-   covers only the two races; minutes are nowhere. Fees and the ladder are one "confirms within
-   its bound" switch. Confirmations are not counted: a lock is buried or, with the reorg switch
-   on, rewound. Both were checked three ways; what they leave out was not.
+5. **The models are small.** The protocol model moves in 3-hour ticks; only the two races are
+   checked to the minute. Fees and the ladder are one "confirms within its bound" switch.
+   Confirmations are not counted: a lock is buried or, with the reorg switch on, rewound. Both
+   models were checked three ways; what they leave out was not.
 6. **The browser.** Key storage, a second device signing twice (U8), a restored old backup,
    and the served page itself: whoever controls the site can serve a page that steals keys.
    Nothing here addresses that.

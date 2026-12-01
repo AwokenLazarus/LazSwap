@@ -111,8 +111,26 @@ are, and they hold for time in minutes or seconds as well. Write `M` for the tak
   hour, an hour the taker gets to claim in; in the code that gap is the watchtower's
   one-minute round, not an hour.
 
-So the windows quoted elsewhere (1 h and 15 h in the worst case) are the model's, and are on
-the safe side of the exact ones by up to one hour.
+**Checked down to the minute.** `timing-fine.mjs` is the same model with any number of ticks
+to the hour. For each resolution it finds by search the longest confirmation delay with no
+loss reachable (`timing-fine-results.txt`):
+
+| Tick | Claim, honest clocks | Claim, clock 2 h ahead | Payout, honest clocks | Payout, clock 2 h ahead | States in the largest run |
+|---|---|---|---|---|---|
+| 60 min | 180 min | 60 min | 1,020 min | 900 min | 2,975 |
+| 30 min | 180 | 60 | 1,050 | 930 | 10,135 |
+| 15 min | 180 | 60 | 1,065 | 945 | 37,127 |
+| 10 min | 180 | 60 | 1,070 | 950 | 81,015 |
+| 5 min | 180 | 60 | 1,075 | 955 | 314,055 |
+| 3 min | 180 | 60 | 1,077 | 957 | 861,319 |
+| 2 min | 180 | 60 | 1,078 | 958 | 1,925,559 |
+| 1 min | 180 | 60 | 1,079 | 959 | 7,652,679 |
+
+At every resolution the claim's bound is exactly `M − S` and the payout's exactly
+`(tA − tB) − S` less one tick, as the inequalities say; at one minute that is 3 h and 1 h for
+the claim, 17 h 59 min and 15 h 59 min for the payout. (To keep the finer runs small the
+adversary sets a clock only to its extremes; at 60, 30 and 15 minutes the search was repeated
+with every clock value and gave the same bounds.)
 
 What it says: the taker's 3-hour margin is worth 3 hours of confirmation time with honest
 clocks and 1 hour when the clock has been pushed the full 2 hours ahead. The seller's payout
@@ -144,8 +162,9 @@ that needs a new one.
 
 - **The code.** It models the protocol. That `flow.mjs` and `protocol2.rs` implement these
   rules is argued by their tests, not by this.
-- **Finer time in the whole protocol.** `lazswap.qnt` has 3-hour ticks; the hour-by-hour model
-  covers only the two races, from confirmed locks. Minutes are not modelled anywhere.
+- **Finer time in the whole protocol.** `lazswap.qnt` has 3-hour ticks. The two races, where
+  time decides who wins, are checked down to one minute; the rest of the protocol (who is
+  online when, what the explorers say) is checked only at 3 hours.
 - **Lost state, as such.** A page that loses its record is, to the model, a page that never
   comes back. With the server up nothing is lost (the pages may stay closed for ever in the
   no-loss configurations); with the server withholding as well it is `no_u4_taker`.
