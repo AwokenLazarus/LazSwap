@@ -166,3 +166,25 @@ fn keys_points_and_inputs_are_checked_where_they_come_in() {
         assert!(e.to_string().len() > 10, "{e:?}");
     }
 }
+
+/// Two of the three mutations no test catches, shown equivalent by trying every case in which
+/// they could differ, so that "cannot be caught" is checked and not only argued.
+#[test]
+fn two_surviving_mutations_are_equivalent_by_exhaustion() {
+    use lazswap_taker::sighash::{SIGHASH_ALL, SIGHASH_UNIFIED, SWAP_HASH_TYPE};
+    // `SIGHASH_ALL | SIGHASH_UNIFIED` against `^`: the same byte.
+    assert_eq!(SIGHASH_ALL | SIGHASH_UNIFIED, SIGHASH_ALL ^ SIGHASH_UNIFIED);
+    assert_eq!(SWAP_HASH_TYPE, 0x21);
+    // In reading one value of a signature, "fewer than 2 bytes left" against "2 or fewer"
+    // differ only when exactly two bytes are left for that value. Every such signature (all
+    // 65,536 pairs of final bytes, after a first value that is well formed) is refused by the
+    // code as it stands; the mutated code refuses them by construction. So they agree everywhere.
+    let pubkey = sign::pubkey(&KEY).unwrap();
+    for a in 0..=255u8 {
+        for b in 0..=255u8 {
+            // 30 <len> 02 04 01 01 01 01 <a> <b>: the second value has exactly two bytes.
+            let der = [0x30, 0x08, 0x02, 0x04, 1, 1, 1, 1, a, b, 0x01];
+            assert_eq!(Chain::Btc.verify(&pubkey, &msg(0), &der), Err(Error::InvalidSignature), "{a:02x} {b:02x}");
+        }
+    }
+}

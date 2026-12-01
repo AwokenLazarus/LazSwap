@@ -158,7 +158,10 @@ the program. Three (the "is this the lock's outpoint" guards) matter exactly whe
 share a script and a value, as when a buyer pays twice: a refund of one is then not a spend
 of the other.
 
-The three that remain, each with the reason no test can tell it apart:
+The three that remain, each with the reason no test can tell it apart. For the first and the
+third the reason is itself checked by a test that tries every case in which the mutated code
+could differ (`two_surviving_mutations_are_equivalent_by_exhaustion`: all 65,536 two-byte
+endings; one byte compared with itself). The second rests on arithmetic alone:
 
 | Where | Mutation | Why it cannot be caught |
 |---|---|---|
