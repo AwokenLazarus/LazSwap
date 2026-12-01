@@ -218,3 +218,183 @@ test("coins are chosen largest first, in a fixed order, and no further than need
   assert.deepEqual(pick(coins, 14001, 20), order.slice(0, 3));
   assert.deepEqual(pick(coins, 10 ** 9, 3), order.slice(0, 3));
 });
+
+// ---- what explorers send is never trusted to be well formed
+
+import { lockSpends } from "../chain.mjs";
+
+test("the tip is the highest block two explorers have reached, whatever order they answer in", async () => {
+  const at = (h, hash) => ({ ...honest(), "/blocks/tip/height": String(h), [`/block-height/${h}`]: hash });
+  const H102 = "00".repeat(31) + "02", H105 = "00".repeat(31) + "05";
+  const block = (hash, t) => ({ [`/block/${hash}`]: { id: hash, timestamp: t, mediantime: t - 100 } });
+  // 105, 102, 100: two have reached 102. Every explorer knows the block at that height.
+  const mk = (h, hash) => ({ ...at(h, hash), "/block-height/102": H102, ...block(H102, 1200), ...block(H105, 1500), ...block(HASH, 1000) });
+  for (const order of [[105, 102, 100], [100, 105, 102], [102, 100, 105]]) {
+    const hashes = { 105: H105, 102: H102, 100: HASH };
+    const c = chain({ [A]: mk(order[0], hashes[order[0]]), [B]: mk(order[1], hashes[order[1]]), [C]: mk(order[2], hashes[order[2]]) });
+    assert.deepEqual(await c.tip(), { height: 102, hash: H102, time: 1200, mediantime: 1100 }, String(order));
+  }
+  // Heights that are not numbers are not answers.
+  const junk = { ...honest(), "/blocks/tip/height": "soon" };
+  assert.equal((await chain({ [A]: junk, [B]: honest(), [C]: honest() }).tip()).height, 100);
+  await assert.rejects(chain({ [A]: junk, [B]: junk, [C]: honest() }).tip(), NoQuorum);
+  await assert.rejects(chain({ [A]: { ...honest(), "/blocks/tip/height": "1.5" }, [B]: { ...honest(), "/blocks/tip/height": "" }, [C]: honest() }).tip(), NoQuorum);
+  // A block without times, or with times that are not whole numbers, is not a tip.
+  for (const bad of [null, {}, { id: HASH, timestamp: 1000 }, { id: HASH, mediantime: 900 }, { id: HASH, timestamp: "1000", mediantime: 900 }, { id: HASH, timestamp: 1000, mediantime: 9.5 }]) {
+    const b = { ...honest(), [`/block/${HASH}`]: bad };
+    await assert.rejects(chain({ [A]: b, [B]: b, [C]: b }).tip(), NoQuorum, JSON.stringify(bad));
+  }
+  // Explorers that agree on the hash but not on its times do not make a tip.
+  const t2 = { ...honest(), [`/block/${HASH}`]: { id: HASH, timestamp: 1001, mediantime: 900 } }, t3 = { ...honest(), [`/block/${HASH}`]: { id: HASH, timestamp: 1000, mediantime: 901 } };
+  await assert.rejects(chain({ [A]: honest(), [B]: t2, [C]: t3 }).tip(), NoQuorum);
+});
+
+test("a transaction's status must be whole and agreed to count as confirmed", async () => {
+  const withStatus = (s) => ({ ...honest(), [`/tx/${TX}/status`]: s });
+  const conf = async (s) => (await chain({ [A]: withStatus(s), [B]: withStatus(s), [C]: withStatus(s) }).tx(TX)).confirmations;
+  assert.equal(await conf({ confirmed: true, block_height: 100, block_hash: HASH }), 1);
+  assert.equal(await conf({ confirmed: true, block_height: 0, block_hash: HASH }), 101, "the genesis block is a block");
+  assert.equal(await conf({ confirmed: true, block_height: 101, block_hash: HASH }), 0, "a block past the tip gives no confirmations, never a negative number");
+  for (const s of [{ confirmed: "true", block_height: 98 }, { confirmed: true }, { confirmed: true, block_height: -1 }, { confirmed: true, block_height: "98" }, { confirmed: true, block_height: 98.5 }, { confirmed: false, block_height: 98 }, null, "ok"]) {
+    assert.equal(await conf(s), 0, JSON.stringify(s));
+  }
+  // Explorers that cannot agree on the status: the transaction exists, unconfirmed.
+  const c = chain({ [A]: withStatus({ confirmed: true, block_height: 98, block_hash: HASH }), [B]: withStatus({ confirmed: true, block_height: 97, block_hash: HASH }), [C]: withStatus({ confirmed: true, block_height: 98, block_hash: "11".repeat(32) }) });
+  assert.deepEqual(await c.tx(TX), { txid: TX, hex: "0200", confirmations: 0, blockHash: null });
+  // Bytes come back trimmed.
+  const sp = { ...honest(), [`/tx/${TX}/hex`]: "0200\n" };
+  assert.equal((await chain({ [A]: sp, [B]: sp, [C]: honest() }).tx(TX)).hex, "0200");
+});
+
+test("coin lists that are missing, malformed or disagree", async () => {
+  const withList = (l) => ({ ...honest(), "/address/addr/utxo": l });
+  const list = (l) => chain({ [A]: withList(l), [B]: withList(l), [C]: withList(l) }).utxos("addr");
+  assert.deepEqual(await list([]), []);
+  assert.deepEqual(await list([{ txid: TX, vout: 1, value: 7 }]), [{ txid: TX, vout: 1, value: 7, confirmed: false }], "no status is unconfirmed");
+  assert.deepEqual(await list([{ txid: TX, vout: 1, value: 7, status: { confirmed: "yes" } }]), [{ txid: TX, vout: 1, value: 7, confirmed: false }]);
+  // The same coins in another order are the same answer; another value or state is not.
+  const two = [{ txid: TX, vout: 0, value: 5000, status: { confirmed: true } }, { txid: TX, vout: 1, value: 6000, status: { confirmed: true } }];
+  assert.equal((await chain({ [A]: withList(two), [B]: withList([...two].reverse()), [C]: "down" }).utxos("addr")).length, 2);
+  await assert.rejects(chain({ [A]: withList(two), [B]: withList([two[0], { ...two[1], value: 6001 }]), [C]: "down" }).utxos("addr"), NoQuorum);
+  await assert.rejects(chain({ [A]: withList(two), [B]: withList([two[0], { ...two[1], status: { confirmed: false } }]), [C]: "down" }).utxos("addr"), NoQuorum);
+  await assert.rejects(chain({ [A]: withList(two), [B]: withList([two[0]]), [C]: "down" }).utxos("addr"), NoQuorum);
+});
+
+test("what explorers offer as a spend is filtered before it is judged", async () => {
+  const OUT = `/tx/${TX}/outspends`, S1 = "c1".repeat(32), S2 = "c2".repeat(32);
+  const real = `spend:${TX}:1`;
+  const base = (extra) => ({ ...honest(), ...extra });
+  // Entries of the wrong shape say nothing either way.
+  let c = chain({ [A]: base({ [OUT]: [{ spent: false }, { spent: "true", txid: S1 }] }), [B]: base({ [OUT]: [{ spent: false }, null] }), [C]: base({ [OUT]: "nope" }) });
+  assert.deepEqual(await c.spends(TX, 1), { unspent: null, candidates: [] });
+  // Two say unspent: unspent. Two say spent: spent. One each: unknown.
+  const yes = { [OUT]: [{ spent: false }, { spent: true, txid: S1 }], [`/tx/${S1}/hex`]: real }, no = { [OUT]: [{ spent: false }, { spent: false }] };
+  assert.equal((await chain({ [A]: base(no), [B]: base(no), [C]: base(yes) }).spends(TX, 1)).unspent, true);
+  assert.equal((await chain({ [A]: base(yes), [B]: base(yes), [C]: base(no) }).spends(TX, 1)).unspent, false);
+  assert.equal((await chain({ [A]: base(yes), [B]: base(no), [C]: "down" }).spends(TX, 1)).unspent, null);
+  // One explorer's candidate is enough to be looked at: it proves itself by its bytes.
+  assert.deepEqual((await chain({ [A]: base(no), [B]: base(no), [C]: base(yes) }).spends(TX, 1)).candidates, [{ txid: "ef".repeat(32), hex: real }]);
+  // Ids that are not ids are not fetched; bytes that do not spend the output are dropped; so are absurdly long ones.
+  const odd = (id, hex) => base({ [OUT]: [{ spent: false }, { spent: true, txid: id }], ...(hex !== undefined ? { [`/tx/${id}/hex`]: hex } : {}) });
+  for (const [id, hex] of [[42, real], ["zz".repeat(32), real], [S1.slice(2), real], [S1, "0200"], [S1, `spend:${TX}:0`]]) {
+    c = chain({ [A]: odd(id, hex), [B]: odd(id, hex), [C]: odd(id, hex) });
+    assert.deepEqual((await c.spends(TX, 1)).candidates, [], JSON.stringify([id, String(hex).length]));
+  }
+  // Absurdly long bytes are not even handed to the check (19,999 characters are; 20,000 are not).
+  const lenient = (hex, txid, vout) => (hex.startsWith(`spend:${txid}:${vout}`) ? "ef".repeat(32) : null);
+  for (const [pad, n] of [[19_999, 1], [20_000, 0], [50_000, 0]]) {
+    const hex = real.padEnd(pad, "f");
+    const ex = { [A]: odd(S1, hex), [B]: odd(S1, hex), [C]: odd(S1, hex) };
+    assert.equal((await new Chain([A, B, C], { fetchFn: net(ex), verifySpend: lenient }).spends(TX, 1)).candidates.length, n, String(pad));
+  }
+  // The address history is a second place to find the spender, and only entries that name the output count.
+  const hist = (txs) => base({ ...no, "/address/lock/txs": txs, [`/tx/${S2}/hex`]: real });
+  const found = async (txs) => (await chain({ [A]: hist(txs), [B]: base(no), [C]: base(no) }).spends(TX, 1, "lock")).candidates.length;
+  assert.equal(await found([{ txid: S2, vin: [{ txid: TX, vout: 1 }] }]), 1);
+  assert.equal(await found([{ txid: S2, vin: [{ txid: "99".repeat(32), vout: 0 }, { txid: TX, vout: 1 }] }]), 1);
+  for (const txs of [[{ txid: S2, vin: [{ txid: TX, vout: 0 }] }], [{ txid: S2, vin: [{ txid: "99".repeat(32), vout: 1 }] }], [{ txid: S2 }], [{ txid: S2, vin: "x" }], [{ txid: S2, vin: [null] }], [null], "none", [{ txid: "nope", vin: [{ txid: TX, vout: 1 }] }]]) {
+    assert.equal(await found(txs), 0, JSON.stringify(txs));
+  }
+  assert.equal((await chain({ [A]: hist([{ txid: S2, vin: [{ txid: TX, vout: 1 }] }]), [B]: base(no), [C]: base(no) }).spends(TX, 1)).candidates.length, 0, "without an address the history is not read");
+  // A flood of candidate ids is cut off at twelve.
+  const many = Array.from({ length: 30 }, (_, n) => ({ txid: n.toString(16).padStart(64, "0"), vin: [{ txid: TX, vout: 1 }] }));
+  const asked = [];
+  const flood = { ...base(no), "/address/lock/txs": many };
+  const counting = async (url, init) => { const u = new URL(url); if (/\/hex$/.test(u.pathname) && !u.pathname.includes(TX)) asked.push(u.pathname); return net({ [A]: flood, [B]: base(no), [C]: base(no) })(url, init); };
+  await new Chain([A, B, C], { fetchFn: counting, verifySpend }).spends(TX, 1, "lock");
+  assert.equal(new Set(asked).size, 12);
+  // spends() cannot work without a way to check bytes.
+  await assert.rejects(new Chain([A, B, C], { fetchFn: net({ [A]: honest(), [B]: honest(), [C]: honest() }) }).spends(TX, 0), /verifySpend/);
+});
+
+test("a lock's spend is the best-confirmed transaction of each kind that proves itself", async () => {
+  const lock = { chain: "btc", txid: TX, vout: 0, address: "lock", hex: "lockhex", script: "s", kt: "kt", ks: "ks", owner: "ks" };
+  const tx = (id, confirmations) => ({ txid: id, hex: `hex-${id}`, confirmations });
+  const fake = (candidates, confs) => ({ spends: async () => ({ unspent: false, candidates }), tx: async (id) => { if (confs[id] === "down") throw new Error("no quorum"); return { confirmations: confs[id] }; } });
+  // The swap code's verdict per candidate: by its bytes.
+  const judge = (req) => { if (req.seen.includes("junk")) throw new Error("Refused"); return { kind: req.seen.includes("refund") ? "refund" : "claim" }; };
+  const cands = [{ txid: "claim-a", hex: "claim-a" }, { txid: "junk", hex: "junk" }, { txid: "claim-b", hex: "claim-b" }, { txid: "refund-a", hex: "refund-a" }, { txid: "claim-c", hex: "claim-c" }];
+  let out = await lockSpends(fake(cands, { "claim-a": 1, "claim-b": 3, "claim-c": 3, "refund-a": 0 }), judge, lock);
+  assert.deepEqual(out, { unspent: false, claim: { txid: "claim-b", hex: "claim-b", confirmations: 3 }, refund: { txid: "refund-a", hex: "refund-a", confirmations: 0 } });
+  // A candidate whose depth cannot be read counts as unconfirmed, and is still reported.
+  out = await lockSpends(fake(cands.slice(0, 1), { "claim-a": "down" }), judge, lock);
+  assert.deepEqual(out.claim, { txid: "claim-a", hex: "claim-a", confirmations: 0 });
+  assert.equal(out.refund, null);
+  out = await lockSpends(fake([{ txid: "junk", hex: "junk" }], {}), judge, lock);
+  assert.deepEqual(out, { unspent: false, claim: null, refund: null });
+  assert.ok(tx);
+});
+
+test("payOut reports the deepest confirmed step when more than one is in a block", async () => {
+  const ladder = [{ txid: "t0", hex: "h0" }, { txid: "t1", hex: "h1" }, { txid: "t2", hex: "h2" }];
+  const c = (seen) => ({ sent: [], tx: async (id) => seen[id] ?? null, async broadcast(hex) { this.sent.push(hex); return { accepted: 1, errors: [] }; } });
+  const when = { firstSent: 0, now: 0, refundTime: 10 ** 6 };
+  // (After a reorg two steps can each have been seen confirmed by different readings.)
+  assert.equal((await payOut(c({ t0: { confirmations: 1 }, t1: { confirmations: 4 }, t2: { confirmations: 2 } }), ladder, when)).txid, "t1");
+  assert.equal((await payOut(c({ t0: { confirmations: 2 }, t1: { confirmations: 2 } }), ladder, when)).txid, "t0", "equal depth: the first");
+  assert.equal((await payOut(c({ t2: { confirmations: 1 } }), ladder, when)).step, 2);
+  const fresh = c({ t0: { confirmations: 0 }, t1: {} });
+  assert.equal((await payOut(fresh, ladder, when)).confirmations, 0);
+  assert.deepEqual(fresh.sent, ["h0"]);
+});
+
+test("broadcast counts who took it and says why the others did not; the fee rate is a median of real numbers", async () => {
+  const ok = honest(), no = { ...honest(), reject: true };
+  let r = await chain({ [A]: ok, [B]: no, [C]: "down" }).broadcast("00");
+  assert.equal(r.accepted, 1);
+  assert.deepEqual(r.errors.sort(), ["bad-txns", "connection refused"]);
+  // "Already known" is a yes; a long refusal is cut short.
+  const already = async (url, init) => (init?.method === "POST" ? new Response("Transaction already in block chain", { status: 400 }) : net({ [A]: ok })(url, init));
+  assert.equal((await new Chain([A], { quorum: 1, fetchFn: already }).broadcast("00")).accepted, 1);
+  const long = async () => new Response("x".repeat(900), { status: 400 });
+  assert.equal((await new Chain([A], { quorum: 1, fetchFn: long }).broadcast("00")).errors[0].length, 200);
+  const odd = async () => { throw "plain string"; };
+  assert.deepEqual((await new Chain([A], { quorum: 1, fetchFn: odd }).broadcast("00")).errors, ["plain string"]);
+
+  const fee = (v1, est) => ({ ...honest(), "/v1/fees/recommended": v1, ...(est !== undefined ? { "/fee-estimates": est } : {}) });
+  assert.equal(await chain({ [A]: fee({ fastestFee: 2 }), [B]: fee({ fastestFee: 9 }), [C]: fee({ fastestFee: 4 }) }).feeRate(), 4000, "the median of three");
+  assert.equal(await chain({ [A]: fee({ fastestFee: 2 }), [B]: fee({ fastestFee: 9 }), [C]: "down" }).feeRate(), 2000, "of two, the lower");
+  assert.equal(await chain({ [A]: fee({ fastestFee: 2.4 }), [B]: fee({ fastestFee: 2.4 }), [C]: "down" }).feeRate(), 2400);
+  // No recommended fee, or a zero one: the block-target estimates, the two-block one first.
+  assert.equal(await chain({ [A]: fee({ fastestFee: 0 }, { 1: 8, 2: 5 }), [B]: fee(null, { 1: 8, 2: 5 }), [C]: "down" }).feeRate(), 5000);
+  assert.equal(await chain({ [A]: fee({}, { 1: 8 }), [B]: fee("?", { 1: 8 }), [C]: "down" }).feeRate(), 8000);
+  // Nothing usable from two of three: no answer.
+  for (const est of [{}, { 2: 0 }, { 2: -1 }, { 2: "fast" }, null]) await assert.rejects(chain({ [A]: fee(null, est), [B]: fee(null, est), [C]: fee({ fastestFee: 3 }) }).feeRate(), NoQuorum, JSON.stringify(est));
+  await assert.rejects(chain({ [A]: fee(null), [B]: fee({ fastestFee: -2 }), [C]: fee({ fastestFee: 3 }) }).feeRate(), NoQuorum);
+});
+
+test("a server error from an explorer is no answer; a 404 is the answer 'nothing'", async () => {
+  const broken = async (url, init) => (new URL(url).origin === A ? new Response("oops", { status: 500 }) : net({ [B]: honest(), [C]: honest() })(url, init));
+  const c = new Chain([A, B, C], { fetchFn: broken, verifySpend });
+  assert.equal((await c.tip()).height, 100);
+  const two = async (url) => (new URL(url).origin === C ? new Response("not found", { status: 404 }) : new Response("oops", { status: 502 }));
+  await assert.rejects(new Chain([A, B, C], { fetchFn: two }).tx(TX), NoQuorum, "one 'nothing' and two failures is not 'nothing'");
+  const gone = async () => new Response("not found", { status: 404 });
+  assert.equal(await new Chain([A, B, C], { fetchFn: gone }).tx(TX), null);
+  // Every request carries a time limit.
+  let signals = 0;
+  const watch = async (url, init) => { if (init?.signal instanceof AbortSignal) signals++; return net({ [A]: honest(), [B]: honest(), [C]: honest() })(url, init); };
+  const w = new Chain([A, B, C], { fetchFn: watch });
+  await w.tx(TX); await w.broadcast("00");
+  assert.ok(signals >= 9);
+});

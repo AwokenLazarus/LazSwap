@@ -627,3 +627,259 @@ test("a taken listing whose refund was never put on watch gets it put there", as
   assert.equal((await env.store.list("refund", ["pending"])).length, 1);
   assert.equal((await env.store.get("listing", id)).swap.refund_kept, true);
 });
+
+// ---- limits and edges that mutation testing found untested
+
+const ip = (n) => `ip-${n}`;
+const reserveAs = (env, id, who, from = "x") => handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: who }, from, null);
+
+test("holds: who may hold, how often, and when a hold ends", async () => {
+  const env = world();
+  const { id } = await list(env, null);
+  const a = await sha("a".repeat(40)), b = await sha("b".repeat(40));
+  const first = await reserveAs(env, id, a);
+  assert.equal(first.reserved_until, env.clock + 45 * 60);
+  // The holder extends twice more (three holds in all), then no further.
+  env.clock += 60;
+  await reserveAs(env, id, a);
+  env.clock += 60;
+  const third = await reserveAs(env, id, a);
+  await assert.rejects(reserveAs(env, id, a), (e) => e.status === 429 && /held too often/.test(e.message));
+  // At the very second the hold ends it is free again, though the watchtower has not run.
+  env.clock = third.reserved_until - 1;
+  await assert.rejects(reserveAs(env, id, b), (e) => e.status === 409);
+  assert.equal((await get(env, "/api/listings")).listings[0].status, "reserved");
+  env.clock = third.reserved_until;
+  assert.equal((await get(env, "/api/listings")).listings[0].status, "open", "the board shows it open the moment the hold has run out");
+  await reserveAs(env, id, b);
+  // The watchtower releases a lapsed hold at its end, not before.
+  const env2 = world();
+  const two = await list(env2, null);
+  const held = await reserveAs(env2, two.id, a);
+  env2.clock = held.reserved_until - 1;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "reserved");
+  env2.clock = held.reserved_until;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "open");
+  // Having let a hold lapse, the same taker waits two hours; another taker does not.
+  env2.clock = held.reserved_until + 2 * 3600 - 45 * 60 - 1;
+  await assert.rejects(reserveAs(env2, two.id, a), (e) => e.status === 429 && /recently without paying/.test(e.message));
+  env2.clock += 1;
+  await reserveAs(env2, two.id, a);
+  // A listing is held at most twelve times a day by everyone together; the count starts again a day on.
+  const env3 = world();
+  const three = await list(env3, null);
+  let last;
+  for (let n = 0; n < 12; n++) {
+    last = await reserveAs(env3, three.id, await sha(String(n).padStart(40, "h")), ip(n));
+    env3.clock = last.reserved_until;
+  }
+  await assert.rejects(reserveAs(env3, three.id, await sha("z".repeat(40)), ip(99)), (e) => e.status === 429 && /held too often today/.test(e.message));
+  const day0 = (await env3.store.get("listing", three.id)).holds.day;
+  env3.clock = day0 + 86400;
+  await assert.rejects(reserveAs(env3, three.id, await sha("z".repeat(40)), ip(98)), (e) => e.status === 429, "a day exactly is not yet a new day");
+  env3.clock = day0 + 86401;
+  await reserveAs(env3, three.id, await sha("z".repeat(40)), ip(97));
+  assert.equal((await env3.store.get("listing", three.id)).holds.n, 1);
+  // One address may ask six times an hour.
+  const env4 = world();
+  const four = await list(env4, null);
+  for (let n = 0; n < 6; n++) await reserveAs(env4, four.id, a, "same").catch((e) => assert.notEqual(e.message, "too many requests, try later"));
+  await assert.rejects(reserveAs(env4, four.id, a, "same"), (e) => e.status === 429 && /too many requests/.test(e.message));
+  await assert.rejects(reserveAs(env4, "nope", a), (e) => e.status === 404);
+  await assert.rejects(handle(env4, "POST", `/api/listings/${four.id}/reserve`, { auth_hash: "zz" }, "y"), (e) => e.status === 400);
+});
+
+test("what a request must look like: hex, tokens, terms, paths", async () => {
+  const env = world();
+  const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  let n = 0;
+  const refused = async (change, why) => assert.rejects(handle(env, "POST", "/api/listings", change(structuredClone(good)), ip(n++)), (e) => e.status === 400 && why.test(e.message), why.source);
+  await refused((g) => { g.auth_hash = g.auth_hash.slice(2); return g; }, /auth_hash: 32 bytes/);
+  await refused((g) => { g.auth_hash += "00"; return g; }, /auth_hash/);
+  await refused((g) => { g.auth_hash = g.auth_hash.toUpperCase(); return g; }, /auth_hash/);
+  await refused((g) => { g.auth_hash = 5; return g; }, /auth_hash/);
+  await refused((g) => { g.listing.ks = g.listing.ks.slice(2); return g; }, /listing.ks/);
+  await refused((g) => { g.listing.recv_a = ""; return g; }, /listing.recv_a/);
+  await refused((g) => { g.listing.recv_a = "0"; return g; }, /listing.recv_a/);
+  await refused((g) => { g.listing.recv_a = "00".repeat(35); return g; }, /listing.recv_a/);
+  await refused((g) => { g.deposit_proof = "00".repeat(81); return g; }, /deposit_proof/);
+  await refused((g) => { g.deposit_sats = g.terms.amount_b - 1; return g; }, /deposit_sats/);
+  await refused((g) => { g.deposit_sats = 1.5e7 + 0.5; return g; }, /deposit_sats/);
+  await refused((g) => { g.terms = null; return g; }, /terms/);
+  await refused((g) => { g.terms = "x"; return g; }, /terms/);
+  await refused((g) => { g.terms.chain_a = "xbt"; return g; }, /pair/);
+  await refused((g) => { g.terms.chain_b = "ltc"; return g; }, /pair/);
+  for (const field of ["amount_a", "amount_b", "fee_rate_a", "fee_rate_b"]) for (const v of [0, -5, 1.5, "7", null]) await refused((g) => { g.terms[field] = v; return g; }, /terms/);
+  await refused((g) => { g.email = "a@b"; return g; }, /email/);
+  await refused((g) => { g.email = `${"a".repeat(250)}@b.io`; return g; }, /email/);
+  await refused((g) => { g.email = 7; return g; }, /email/);
+  // What the caller sends beyond the known fields is not kept.
+  const made = await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, service_fee: { ppm: 99, min_sats: 1, script: "00" }, extra: 1 }, funded: true, status: "open" }, ip(n++));
+  const kept = await env.store.get("listing", made.id);
+  assert.equal(kept.terms.service_fee, null);
+  assert.equal(kept.terms.extra, undefined);
+  assert.equal(kept.funded, false);
+  assert.equal(kept.status, "unfunded");
+  // Both pairs are accepted.
+  const other = swap({ op: "seller_new", terms: { ...terms, chain_a: "xbt", chain_b: "btc" }, seed: key(22), recv_a: addr(1).script, refund_b: addr(2).script });
+  await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, chain_a: "xbt", chain_b: "btc" }, listing: other.listing, deposit_pubkey: other.deposit_pubkey, deposit_proof: other.deposit_proof, deposit_sats: other.deposit_sats }, ip(n++));
+
+  // A token is 32 to 128 characters; anything else is nobody.
+  const id = made.id;
+  for (const token of [null, "", "s".repeat(31), "s".repeat(129), 12345678901234567890123456789012n, SELLER_TOKEN + "x"]) {
+    await assert.rejects(handle(env, "POST", `/api/listings/${id}/cancel`, {}, "t", token), (e) => e.status === 403, String(token).length + " characters");
+  }
+  const long = "L".repeat(128), short = "S".repeat(32);
+  for (const [token, seed] of [[long, 23], [short, 24]]) {
+    const s = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+    const { id: mine } = await handle(env, "POST", "/api/listings", { ...good, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(token) }, ip(n++));
+    assert.deepEqual(await handle(env, "POST", `/api/listings/${mine}/cancel`, {}, "t", token), {});
+  }
+
+  // Paths and methods that are not the API's.
+  for (const [method, path] of [["GET", "/api/nothing"], ["POST", "/api/health"], ["GET", "/api/refunds"], ["DELETE", "/api/listings"], ["GET", `/api/listings/${id}/take`], ["POST", `/api/listings/${id}`], ["POST", `/api/listings/${id}/unknown`], ["POST", `/api/listings/${id}/cancel/more`], ["GET", `/api/listings/${id}/swap/more`], ["GET", "/api/listings/ZZZ"], ["GET", `/api/listings/${id}0`]]) {
+    await assert.rejects(handle(env, method, path, {}, "p", SELLER_TOKEN), (e) => e.status === 404, `${method} ${path}`);
+  }
+  assert.equal((await handle(env, "GET", `/api/listings/${id}`, null, "p")).id, id);
+  assert.equal((await handle(env, "GET", `/api/listings/${id}/`, null, "p")).id, id, "a trailing slash is the same path");
+});
+
+test("the board, the health report and the rate limits", async () => {
+  const env = world();
+  assert.deepEqual(await get(env, "/api/health"), { now: env.clock, open: true, watch_age: null, watch: null });
+  const { id } = await list(env, null);
+  // (The worker writes each run's report where the health check reads it.)
+  await env.store.put("meta", "watch", "last", { updated: env.clock, report: await watch(env) });
+  env.clock += 90;
+  const health = await get(env, "/api/health");
+  assert.equal(health.watch_age, 90);
+  assert.equal(health.watch.funded, 1);
+  assert.deepEqual(health.watch.errors, []);
+  env.open = 0;
+  assert.equal((await get(env, "/api/health")).open, false);
+  env.open = true;
+  // A listing is on the board until the second it expires, and the watchtower then ends it.
+  const l = await env.store.get("listing", id);
+  env.clock = l.expires - 1;
+  assert.equal((await get(env, "/api/listings")).listings.length, 1);
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).status, "open");
+  env.clock = l.expires;
+  assert.equal((await get(env, "/api/listings")).listings.length, 0);
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).status, "expired");
+  // Reading is limited to 600 an hour from one address; listing to 10; taking to 20; leaving refunds to 10.
+  const env2 = world();
+  for (let i = 0; i < 600; i++) await handle(env2, "GET", "/api/listings", null, "reader");
+  await assert.rejects(handle(env2, "GET", "/api/listings", null, "reader"), (e) => e.status === 429);
+  await handle(env2, "GET", "/api/listings", null, "another");
+  const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
+  const body = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  for (let i = 0; i < 10; i++) await handle(env2, "POST", "/api/listings", body, "lister");
+  await assert.rejects(handle(env2, "POST", "/api/listings", body, "lister"), (e) => e.status === 429);
+  for (let i = 0; i < 20; i++) await handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "taker").catch((e) => assert.equal(e.status, 404));
+  await assert.rejects(handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "taker"), (e) => e.status === 429);
+  for (let i = 0; i < 10; i++) await handle(env2, "POST", "/api/refunds", {}, "refunder").catch((e) => assert.equal(e.status, 400));
+  await assert.rejects(handle(env2, "POST", "/api/refunds", {}, "refunder"), (e) => e.status === 429);
+  // The hour over, the count starts again.
+  env2.clock += 3600;
+  await handle(env2, "GET", "/api/listings", null, "reader");
+});
+
+test("the watchtower's notes, counts and housekeeping", async () => {
+  const env = world();
+  const { id, ladder } = await collected(env);
+  assert.ok(ladder.length);
+  // Notes are kept short and few: the last fifty, 200 characters each.
+  for (let i = 0; i < 60; i++) { env.clock += 60; await watch(env); }
+  const log = (await env.store.get("listing", id)).swap.log;
+  assert.equal(log.length, 50);
+  assert.ok(log.every((n) => n.what.length <= 200 && typeof n.at === "number"));
+  assert.ok(log.at(-1).at > log[0].at, "the newest are the ones kept");
+  // An explorer's long refusal is cut down in the note.
+  env.chains.btc.broadcast = async () => ({ accepted: 0, errors: ["x".repeat(900)] });
+  env.clock += 60;
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).swap.log.at(-1).what.length, 200);
+  // The report counts what the run looked at and what it finished.
+  const env2 = world();
+  await list(env2, null, 21);
+  await list(env2, null, 31);
+  const c = await collected(env2);
+  let report = await watch(env2);
+  assert.equal(report.locked, 1);
+  assert.equal(report.done, 0);
+  assert.equal(report.funded, 2, "the two listings on the board; the one being swapped is no longer counted");
+  confirm(env2.chains.btc, c.ladder[0].txid, 2);
+  const runs = [await watch(env2), await watch(env2), await watch(env2)];
+  assert.deepEqual(runs.map((r) => r.done), [1, 0, 0], "finished once");
+  assert.deepEqual(runs.map((r) => r.locked), [1, 0, 0], "and not looked at again");
+  assert.equal(runs.reduce((n, r) => n + r.refunds, 0), 1, "the buyer's refund is struck off once, when its lock is spent for good");
+  // A chain that cannot be read is reported, shortly, and changes nothing.
+  const env3 = world();
+  const three = await list(env3, null);
+  env3.chains.xbt.utxos = async () => { throw new Error("y".repeat(500)); };
+  report = await watch(env3);
+  assert.equal(report.errors.length, 1);
+  assert.ok(report.errors[0].startsWith(`funds ${three.id}: yyy`) && report.errors[0].length <= 150);
+  assert.equal((await env3.store.get("listing", three.id)).status, "open", "a listing whose funds could not be read stays where it was");
+  assert.equal((await env3.store.get("listing", three.id)).funded, true);
+  // Old rate-limit counters are cleared in the first minute of each hour, and only then.
+  const env4 = world();
+  let pruned = 0;
+  env4.store.prune = async (now) => { pruned++; assert.equal(now, env4.clock); };
+  for (const [second, expected] of [[0, 1], [59, 2], [60, 2], [1800, 2], [3599, 2]]) {
+    env4.clock = Math.floor(NOW / 3600) * 3600 + 3600 + second;
+    await watch(env4);
+    assert.equal(pruned, expected, `at second ${second}`);
+  }
+});
+
+test("a listing leaves the board when its deposit does, and its two-hour clock starts then", async () => {
+  const env = world();
+  const { UNFUNDED_TTL } = await import("../src/api.mjs");
+  const { id, seller } = await list(env, null);
+  env.clock += 10 * 3600; // long funded
+  await watch(env);
+  env.chains.xbt.coins.set(seller.deposit_address, []);
+  env.clock += 60;
+  await watch(env);
+  let l = await env.store.get("listing", id);
+  assert.equal(l.status, "unfunded");
+  assert.equal(l.unfunded_since, env.clock);
+  // Exactly two hours after the deposit left: still there. One second more: ended.
+  env.clock = l.unfunded_since + UNFUNDED_TTL;
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).status, "unfunded");
+  env.clock += 1;
+  await watch(env);
+  l = await env.store.get("listing", id);
+  assert.equal(l.status, "expired");
+  assert.equal(l.outcome, "never funded");
+  // A new listing's clock runs from its making.
+  const env2 = world();
+  const two = await list(env2, "seller@example.org", 21, false);
+  env2.clock += UNFUNDED_TTL;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "unfunded");
+  assert.ok(await env2.store.get("email", two.id));
+  env2.clock += 1;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "expired");
+  assert.equal(await env2.store.get("email", two.id), null, "its email goes with it");
+  // Funded in time: on the board, with no clock running.
+  const env3 = world();
+  const three = await list(env3, null, 21, false);
+  env3.clock += UNFUNDED_TTL - 5;
+  env3.chains.xbt.coins.set(three.seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: three.seller.deposit_sats - 1, confirmed: true }]);
+  await watch(env3);
+  assert.equal((await env3.store.get("listing", three.id)).status, "unfunded", "one satoshi short is not funded");
+  env3.chains.xbt.coins.set(three.seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: three.seller.deposit_sats, confirmed: true }]);
+  await watch(env3);
+  env3.clock += 10 * UNFUNDED_TTL;
+  await watch(env3);
+  assert.equal((await env3.store.get("listing", three.id)).status, "open");
+});
