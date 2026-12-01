@@ -53,6 +53,8 @@
       <label>Pay me at (address for the coin I receive) <input name="receive" placeholder="bc1…" required spellcheck="false"></label>
       <label>Refund address (for the coin I am selling) <input name="refund" placeholder="bc1…" required spellcheck="false"></label>
       <p class="hint">XBT and BTC addresses look the same. Use an address from a wallet on the right chain for each. Only addresses starting with bc1 are accepted.</p>
+      <label>Email me when a buyer pays (optional) <input name="email" type="email" placeholder="you@example.org" autocomplete="off" spellcheck="false"></label>
+      <p class="hint">Used for that one message and then deleted. It is never shown to the buyer or on the board. Without it, check back here yourself: a buyer's payment waits two days for you.</p>
       <button type="submit" class="primary">Post listing</button>
       <p id="sell-out" class="out"></p>
     </form>

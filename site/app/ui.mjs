@@ -90,6 +90,8 @@ function takeForm(l) {
     el("h3", { textContent: `Buy ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}` }),
     el("label", { textContent: `Send my ${NAME[t.chain_b]} to` }, el("input", { name: "receive", placeholder: "bc1…", required: true, spellcheck: false })),
     el("label", { textContent: `Refund address for my ${NAME[t.chain_a]}` }, el("input", { name: "refund", placeholder: "bc1…", required: true, spellcheck: false })),
+    el("label", { textContent: "Email me when the seller has locked the coins (optional)" }, el("input", { name: "email", type: "email", placeholder: "you@example.org", autocomplete: "off", spellcheck: false })),
+    el("p", { className: "hint", textContent: "Used for that one message and then deleted. Once the seller has locked, this page must be open within about 8 hours to collect. Without an email, keep this page open or look in every few hours." }),
     el("p", { className: "hint", textContent: `You will pay ${coins(t.amount_a)} ${NAME[t.chain_a]} plus your wallet's own network fee. The listing is held for you for 45 minutes. If the seller never answers, your payment returns after two days.` }),
     el("button", { type: "submit", className: "primary", textContent: "Hold this listing and show me where to pay" }),
     el("p", { className: "out" }));
@@ -98,7 +100,7 @@ function takeForm(l) {
     const out = form.querySelector(".out"), btn = form.querySelector("button");
     btn.disabled = true; out.className = "out"; out.textContent = "Working…";
     try {
-      await exclusive(l.id, () => flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim() }));
+      await exclusive(l.id, () => flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim(), email: form.email.value.trim() || undefined }));
       await backup();
       $("take").hidden = true;
       show("mine");
@@ -119,7 +121,7 @@ $("sell-form").addEventListener("submit", async (e) => {
     const sell = f.sell.value, other = sell === "xbt" ? "btc" : "xbt";
     const amount = sats(f.amount.value), want = sats(f.want.value);
     if (amount > CAP[sell] || want > CAP[other]) throw new Error(`During the beta a listing is limited to ${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} BTC.`);
-    await flow.list({ sell, amount, want, receive: f.receive.value.trim(), refund: f.refund.value.trim() });
+    await flow.list({ sell, amount, want, receive: f.receive.value.trim(), refund: f.refund.value.trim(), email: f.email.value.trim() || undefined });
     await backup();
     f.reset(); out.textContent = "";
     show("mine");

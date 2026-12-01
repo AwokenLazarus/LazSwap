@@ -270,7 +270,7 @@ export class Flow {
 
   // Holds a listing and makes the address to pay. `receive` is an address on the listing's
   // coin's chain, `refund` one on the chain the taker pays from.
-  async take(listing, { receive, refund }) {
+  async take(listing, { receive, refund, email }) {
     // One record per listing: a second take must never write over the keys of a first.
     if (await this.store.get(`swap/${listing.id}`)) throw new Error("this browser already has a swap for this listing: see My swaps");
     const { terms } = listing;
@@ -288,7 +288,7 @@ export class Flow {
     const made = this.swap({ op: "taker_new", terms, seed, listing: listing.listing, recv_b: receiveScript, refund_a: refundScript, now, network: this.network });
     // Saved before the address is shown: the key to the refund is in `state`.
     const rec = { id: listing.id, role: "taker", created: this.clock(), token, terms, state: made.state, lock_a_address: made.lock_a_address, lock_a_script: made.lock_a_script, amount: made.amount,
-      lock_a_witness_script: made.lock_a_witness_script, kt: made.kt, ks: made.ks, refund_time: this.swap({ op: "taker_take_time", state: made.state }).refund_a_time, reserved_until: held.reserved_until };
+      lock_a_witness_script: made.lock_a_witness_script, kt: made.kt, ks: made.ks, refund_time: this.swap({ op: "taker_take_time", state: made.state }).refund_a_time, reserved_until: held.reserved_until, email: email || undefined };
     return this.save(this.note(rec, "pay", `Send exactly ${made.amount} sats to the address shown.`));
   }
 
@@ -370,7 +370,7 @@ export class Flow {
     }
     if (rec.phase === "paid") {
       try {
-        await this.api("POST", `/api/listings/${rec.id}/take`, { take: rec.take, refund_a_tx: rec.refund_tx, auth_hash: await sha256hex(rec.token) });
+        await this.api("POST", `/api/listings/${rec.id}/take`, { take: rec.take, refund_a_tx: rec.refund_tx, auth_hash: await sha256hex(rec.token), email: rec.email });
       } catch (e) {
         if (e.status === 409) {
           // Taken already: by this page in an earlier try, or by someone else.

@@ -84,11 +84,7 @@ async function createListing(env, body, ip) {
   try { deposit_script = env.swap({ op: "listing_check", listing, deposit_pubkey, deposit_proof }).deposit_script; } catch (e) { throw bad(`listing: ${e.message}`); }
   const auth = hex(body.auth_hash, 32, "auth_hash");
   if (!Number.isSafeInteger(body.deposit_sats) || body.deposit_sats < terms.amount_b) throw bad("deposit_sats");
-  let email = null;
-  if (body.email != null) {
-    if (typeof body.email !== "string" || body.email.length > 254 || !/^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/.test(body.email)) throw bad("email");
-    email = body.email;
-  }
+  const email = emailOf(body);
   const now = env.now();
   const id = newId();
   const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
@@ -160,6 +156,7 @@ async function reserve(env, id, body, ip) {
 // that fails any of it never touches the listing.
 async function take(env, id, body, ip) {
   await limit(env, `take/${ip}`, 20, 3600);
+  const email = emailOf(body);
   const l = await getListing(env, id);
   const taker = hex(body.auth_hash, 32, "auth_hash");
   const now = env.now();
@@ -186,9 +183,21 @@ async function take(env, id, body, ip) {
   // The taker's refund goes on the watchtower's list at once, whatever happens to the listing.
   await keepRefund(env, l);
   l.swap.refund_kept = true;
+  // The taker's address, if it left one, is kept only until the seller has locked. It is
+  // accepted here and nowhere earlier: by now the taker has paid on chain.
+  if (email) await env.store.put("email", takerMail(id), "kept", { updated: now, email });
   await notifySeller(env, l);
   return {};
 }
+
+// An address to send one alert to, or null. Never shown to anyone.
+function emailOf(body) {
+  if (body.email == null) return null;
+  if (typeof body.email !== "string" || body.email.length > 254 || !/^[^\s@<>"',;]+@[^\s@<>"',;]+\.[^\s@<>"',;]+$/.test(body.email)) throw bad("email");
+  return body.email;
+}
+
+export const takerMail = (id) => `${id}/taker`;
 
 // One mail per listing, ever: the address was typed by whoever made the listing, and is not
 // to be mailed again and again by someone taking and re-taking it.
@@ -198,6 +207,15 @@ async function notifySeller(env, l) {
   await env.store.put("email", l.id, "kept", { ...e, sent: env.now(), updated: env.now() });
   const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next 18 hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the taker is refunded after two days and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+}
+
+// The buyer's turn: the seller has locked, and the buyer's page has a few hours to collect.
+async function notifyTaker(env, l) {
+  const e = await env.store.get("email", takerMail(l.id));
+  if (!e) return;
+  await env.store.delete("email", takerMail(l.id));
+  const text = `The seller has locked the coins for your LazSwap swap.\n\nOpen LazSwap in the browser you took the listing with, within the next 8 hours, so that your page can collect them:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do not, the seller's coins return to the seller and your payment returns to you after its waiting time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  try { await env.mail(e.email, "Your LazSwap swap is ready to collect", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // Either party reads the swap's messages with its token.
@@ -227,6 +245,7 @@ async function locked(env, id, body, token) {
     lock_b_script: checked.lock_b_script, lock_b_vout: env.swap({ op: "find_output", tx: lockB.hex, script: checked.lock_b_script }).vout, lock_b_tx: lockB.hex, locked_at: env.now() });
   await save(env, l, "locked", "taken");
   await env.store.delete("email", id);
+  await notifyTaker(env, l);
   return {};
 }
 

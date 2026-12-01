@@ -89,7 +89,8 @@ test("a swap runs through the server, and the watchtower pays the seller", async
   env.chains.btc.add(lockA.hex, { confirmations: 0 });
   await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 425);
   confirm(env.chains.btc, lockA.txid, 1);
-  await post(env, `/api/listings/${id}/take`, request);
+  await assert.rejects(post(env, `/api/listings/${id}/take`, { ...request, email: "not an address" }), /email/);
+  await post(env, `/api/listings/${id}/take`, { ...request, email: "buyer@example.org" });
   assert.equal(env.mails.length, 1);
   assert.equal(env.mails[0].to, "seller@example.org");
   assert.match(env.mails[0].text, /never asks for keys/);
@@ -109,6 +110,13 @@ test("a swap runs through the server, and the watchtower pays the seller", async
   await assert.rejects(post(env, `/api/listings/${id}/locked`, lockedBody(visit), TAKER_TOKEN), /not your listing/);
   await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
   assert.equal(await env.store.get("email", id), null, "the email is dropped once it has served");
+  // The buyer is told its turn has come, once, and its address is dropped too.
+  assert.equal(env.mails.length, 2);
+  assert.equal(env.mails[1].to, "buyer@example.org");
+  assert.match(env.mails[1].text, /within the next 8 hours/);
+  assert.match(env.mails[1].text, /never asks for keys/);
+  assert.equal(await env.store.get("email", `${id}/taker`), null);
+  assert.equal(JSON.stringify(await get(env, `/api/listings/${id}/swap`, SELLER_TOKEN)).includes("example.org"), false, "neither party sees the other's email");
 
   // Nothing to do yet: the taker has not collected, and no refund is due.
   await watch(env);

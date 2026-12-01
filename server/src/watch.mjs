@@ -11,7 +11,7 @@
 // ignored. When the chain cannot be read it tries again next minute; a refund that is due is
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
-import { keepRefund } from "./api.mjs";
+import { keepRefund, takerMail } from "./api.mjs";
 import { lockSpends, payOut } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
@@ -99,7 +99,7 @@ export async function watch(env) {
   for (const l of await env.store.oldest("listing", ["taken"], PER_RUN)) {
     if (!l.swap.refund_kept) { await keepRefund(env, l); l.swap.refund_kept = true; }
     const expired = now > l.swap.refund_a_time;
-    if (expired) l.outcome = "seller never answered";
+    if (expired) { l.outcome = "seller never answered"; await env.store.delete("email", takerMail(l.id)); await env.store.delete("email", l.id); }
     await put(l, expired ? "expired" : "taken", "taken");
   }
 
