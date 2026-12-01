@@ -165,22 +165,27 @@ export async function lockSpends(chain, swap, lock) {
 export const BUMP_AFTER = 2 * 3600;
 export const BUMP_ALL_BEFORE = 6 * 3600;
 
-export function ladderStep(steps, waited, left) {
-  if (left < BUMP_ALL_BEFORE) return steps - 1;
-  return Math.max(0, Math.min(steps - 1, Math.floor(waited / BUMP_AFTER)));
+// The buyer's claim has a ladder of its own, on a shorter clock: its window is three hours.
+export const CLAIM_BUMP_AFTER = 30 * 60;
+export const CLAIM_BUMP_ALL_BEFORE = 2 * 3600;
+
+export function ladderStep(steps, waited, left, after = BUMP_AFTER, allBefore = BUMP_ALL_BEFORE) {
+  if (left < allBefore) return steps - 1;
+  return Math.max(0, Math.min(steps - 1, Math.floor(waited / after)));
 }
 
-// Sees to the seller's payout. `ladder` is what the swap code's "finish" returns as
-// claim_a_txs. If one of them is confirmed, reports it and sends nothing. Otherwise sends the
-// step that is due and reports that one.
-export async function payOut(chain, ladder, { firstSent, now, refundTime }) {
+// Sees to a transaction that exists at several fees: the seller's payout (`ladder` is what
+// the swap code's "finish" returns as claim_a_txs) or the buyer's claim (claim_b_txs, with
+// `after` and `allBefore` set to the claim's shorter clock). If one of them is confirmed,
+// reports it and sends nothing. Otherwise sends the step that is due and reports that one.
+export async function payOut(chain, ladder, { firstSent, now, refundTime, after = BUMP_AFTER, allBefore = BUMP_ALL_BEFORE }) {
   const seen = await Promise.all(ladder.map((t) => chain.tx(t.txid).catch(() => null)));
   let best = -1;
   seen.forEach((t, n) => { if (t?.confirmations > 0 && (best < 0 || t.confirmations > seen[best].confirmations)) best = n; });
   if (best >= 0) return { txid: ladder[best].txid, confirmations: seen[best].confirmations, step: best, sent: null };
   // The step that is due by the clock. If no explorer will take it (a full mempool takes
   // nothing under its floor, as real nodes showed), the next step up is tried at once.
-  let step = ladderStep(ladder.length, now - firstSent, refundTime - now);
+  let step = ladderStep(ladder.length, now - firstSent, refundTime - now, after, allBefore);
   let sent = await chain.broadcast(ladder[step].hex);
   while (!sent.accepted && step + 1 < ladder.length) {
     step += 1;

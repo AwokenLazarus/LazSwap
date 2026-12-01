@@ -45,6 +45,11 @@ pub const FEE_RATE_RANGE: std::ops::RangeInclusive<u64> = 1_000..=1_000_000;
 /// that pays more. A step is left out if its rate is over the range or its fee would be more
 /// than a tenth of the coin. The higher fee comes out of the seller's payout.
 pub const PAYOUT_BUMPS: [u64; 2] = [3, 10];
+/// The taker's claim of lock B is signed by the seller at the agreed rate and at the same
+/// multiples, under the same two limits, so that the taker can replace a claim that is not
+/// confirming: its window is short, and its secret is out from the first one it sends. The
+/// higher fee comes out of what the taker receives.
+pub const CLAIM_BUMPS: [u64; 2] = PAYOUT_BUMPS;
 /// The smallest amount either side may swap.
 pub const MIN_AMOUNT: u64 = 20_000;
 
@@ -174,6 +179,9 @@ pub struct Locked {
     pub lock_b_tx: Transaction,
     /// The seller's signature on the payout of lock B to the taker.
     pub claim_b_esig: Esig,
+    /// The same for the claim at each higher fee of its ladder ([`CLAIM_BUMPS`]).
+    #[serde(default)]
+    pub claim_b_bumps: Vec<Esig>,
 }
 
 /// All it takes to pay the seller once the taker has collected. Holds no secret, and the one
@@ -200,6 +208,10 @@ pub struct Finisher {
     pub lock_b_tx: Transaction,
     pub lock_b_script: ScriptBuf,
     pub claim_b_esig: Esig,
+    /// The seller's encrypted signatures on the higher-fee claims: the secret is taken from
+    /// whichever version of the claim is seen.
+    #[serde(default)]
+    pub claim_b_bumps: Vec<Esig>,
 }
 
 /// The seller's payout at one higher fee: the transaction and both parties' signatures on it,
@@ -285,6 +297,37 @@ fn coin_b(terms: &Terms, kt: &[u8; 33], ks: &[u8; 33], recv_b: &ScriptBuf, refun
     let claim = swap2::claim_tx(lock_b_tx, &script, recv_b.clone(), terms.fee_rate_b, None)?;
     let hash = terms.chain_b.sighash_p2wsh(&claim, &script, value)?;
     Ok((script, claim, hash))
+}
+
+/// The claim of lock B at each higher fee of its ladder, with what a signature on it signs.
+fn bumps_b(terms: &Terms, script: &ScriptBuf, recv_b: &ScriptBuf, lock_b_tx: &Transaction) -> Result<Vec<(Transaction, [u8; 32])>, Error> {
+    let mut out = Vec::new();
+    for times in CLAIM_BUMPS {
+        let rate = terms.fee_rate_b.saturating_mul(times);
+        if !FEE_RATE_RANGE.contains(&rate) {
+            continue;
+        }
+        let Ok(claim) = swap2::claim_tx(lock_b_tx, script, recv_b.clone(), rate, None) else { continue };
+        let paid: u64 = claim.output.iter().map(|o| o.value.to_sat()).sum();
+        if terms.amount_b.saturating_sub(paid) > terms.amount_b / 10 {
+            continue;
+        }
+        let hash = terms.chain_b.sighash_p2wsh(&claim, script, terms.amount_b)?;
+        out.push((claim, hash));
+    }
+    Ok(out)
+}
+
+/// Checks the seller's encrypted signatures on the claim's ladder: one for each step, no more, no fewer.
+fn check_bumps_b(terms: &Terms, script: &ScriptBuf, ks: &[u8; 33], y: &[u8; 33], recv_b: &ScriptBuf, locked: &Locked) -> Result<Vec<(Transaction, [u8; 32])>, Error> {
+    let ladder = bumps_b(terms, script, recv_b, &locked.lock_b_tx)?;
+    if ladder.len() != locked.claim_b_bumps.len() {
+        return Err(Error::Refused("the seller's signatures for higher fees"));
+    }
+    for ((_, hash), esig) in ladder.iter().zip(&locked.claim_b_bumps) {
+        ecdsa_adaptor::verify(&esig.0, ks, hash, y).map_err(|_| Error::Refused("the seller's signatures for higher fees"))?;
+    }
+    Ok(ladder)
 }
 
 fn is_time(t: u32) -> bool {
@@ -382,18 +425,32 @@ impl Taker {
     }
 
     /// Takes the seller's lock, which the caller has seen confirmed. Returns the transaction
-    /// that pays it to the taker. `now` is the clock's time.
+    /// that pays it to the taker, at the agreed fee. `now` is the clock's time.
     pub fn claim(&self, locked: &Locked, now: u32) -> Result<Transaction, Error> {
+        let mut all = self.claim_all(locked, now)?;
+        Ok(all.swap_remove(0))
+    }
+
+    /// The same, followed by the claim at each higher fee of its ladder. They spend the same
+    /// coin, so at most one confirms; a later one is for replacing an earlier one that is not
+    /// confirming. Every one is checked before any is handed out: the first to be published
+    /// shows the secret, and the others must then be good.
+    pub fn claim_all(&self, locked: &Locked, now: u32) -> Result<Vec<Transaction>, Error> {
         if !is_time(locked.refund_b_time) || locked.refund_b_time < now.saturating_add(CLAIM_MARGIN_SECS) {
             return Err(Error::TooLate("too close to the seller's refund to collect safely"));
         }
-        let kt = sign::pubkey(&self.kt)?;
-        let (script, mut claim, hash) = coin_b(&self.terms, &kt, &self.listing.ks, &self.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
-        ecdsa_adaptor::verify(&locked.claim_b_esig.0, &self.listing.ks, &hash, &sign::pubkey(&self.y)?).map_err(|_| Error::Refused("the seller's signature"))?;
-        let sig_s = self.terms.chain_b.decrypt(&self.y, &locked.claim_b_esig.0)?;
-        let sig_t = self.terms.chain_b.sign(&self.kt, &hash)?;
-        claim.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, &sig_s, &script);
-        Ok(claim)
+        let (kt, y) = (sign::pubkey(&self.kt)?, sign::pubkey(&self.y)?);
+        let (script, claim, hash) = coin_b(&self.terms, &kt, &self.listing.ks, &self.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
+        ecdsa_adaptor::verify(&locked.claim_b_esig.0, &self.listing.ks, &hash, &y).map_err(|_| Error::Refused("the seller's signature"))?;
+        let ladder = check_bumps_b(&self.terms, &script, &self.listing.ks, &y, &self.recv_b, locked)?;
+        let mut out = Vec::new();
+        for ((mut tx, hash), esig) in std::iter::once((claim, hash)).chain(ladder).zip(std::iter::once(&locked.claim_b_esig).chain(&locked.claim_b_bumps)) {
+            let sig_s = self.terms.chain_b.decrypt(&self.y, &esig.0)?;
+            let sig_t = self.terms.chain_b.sign(&self.kt, &hash)?;
+            tx.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, &sig_s, &script);
+            out.push(tx);
+        }
+        Ok(out)
     }
 }
 
@@ -475,6 +532,10 @@ impl Seller {
         let lock_b_tx = wallet::pay(self.terms.chain_b, deposit_key, utxos, lock_b_script.to_p2wsh(), self.terms.amount_b, self.terms.fee_rate_b, self.refund_b.clone())?;
         let (_, _, claim_b_hash) = coin_b(&self.terms, &take.kt, &ks, &take.recv_b, refund_b_time, &lock_b_tx)?;
         let claim_b_esig = Esig(ecdsa_adaptor::encrypt(&self.ks, &take.y, &claim_b_hash, None)?);
+        let mut claim_b_bumps = Vec::new();
+        for (_, hash) in bumps_b(&self.terms, &lock_b_script, &take.recv_b, &lock_b_tx)? {
+            claim_b_bumps.push(Esig(ecdsa_adaptor::encrypt(&self.ks, &take.y, &hash, None)?));
+        }
 
         let mut refund_b_tx = swap2::refund_tx(&lock_b_tx, &lock_b_script, refund_b_time, self.refund_b.clone(), self.terms.fee_rate_b)?;
         let refund_hash = self.terms.chain_b.sighash_p2wsh(&refund_b_tx, &lock_b_script, self.terms.amount_b)?;
@@ -495,9 +556,10 @@ impl Seller {
             lock_b_tx: lock_b_tx.clone(),
             lock_b_script,
             claim_b_esig: claim_b_esig.clone(),
+            claim_b_bumps: claim_b_bumps.clone(),
         };
         self.locked = true;
-        Ok(SellerVisit { locked: Locked { refund_b_time, lock_b_tx: lock_b_tx.clone(), claim_b_esig }, lock_b_tx, finisher, refund_b_tx })
+        Ok(SellerVisit { locked: Locked { refund_b_time, lock_b_tx: lock_b_tx.clone(), claim_b_esig, claim_b_bumps }, lock_b_tx, finisher, refund_b_tx })
     }
 }
 
@@ -550,7 +612,14 @@ impl Finisher {
         };
         // The seller's signature is the second of the two, and only a claim carries five items.
         let sig_s = witness.nth(2).filter(|_| witness.len() == 5).ok_or(Error::Refused("not a claim of lock B"))?;
-        Ok(self.chain_b.recover(&self.y, &self.claim_b_esig.0, sig_s)?)
+        // The claim seen may be any version of the ladder: the secret comes out of the one
+        // encrypted signature this signature is a decryption of.
+        for esig in std::iter::once(&self.claim_b_esig).chain(&self.claim_b_bumps) {
+            if let Ok(y) = self.chain_b.recover(&self.y, &esig.0, sig_s) {
+                return Ok(y);
+            }
+        }
+        Err(Error::Refused("the claim's signature shows no secret"))
     }
 
     /// One payout, with both signatures checked, so that what comes out is known to be valid.
@@ -612,6 +681,7 @@ pub fn check_locked(terms: &Terms, listing: &Listing, take: &Take, locked: &Lock
     }
     let (lock_b_script, _, claim_b_hash) = coin_b(terms, &take.kt, &listing.ks, &take.recv_b, locked.refund_b_time, &locked.lock_b_tx)?;
     ecdsa_adaptor::verify(&locked.claim_b_esig.0, &listing.ks, &claim_b_hash, &take.y).map_err(|_| Error::Refused("the seller's signature"))?;
+    check_bumps_b(terms, &lock_b_script, &listing.ks, &take.y, &take.recv_b, locked)?;
 
     let (lock_a_script, claim_a_tx, claim_a_hash) = coin_a(terms, &take.kt, listing, take.refund_a_time, &take.lock_a_tx)?;
     let same = finisher.chain_a == terms.chain_a
@@ -625,7 +695,8 @@ pub fn check_locked(terms: &Terms, listing: &Listing, take: &Take, locked: &Lock
         && finisher.claim_a_esig == take.claim_a_esig
         && finisher.lock_b_tx == locked.lock_b_tx
         && finisher.lock_b_script == lock_b_script
-        && finisher.claim_b_esig == locked.claim_b_esig;
+        && finisher.claim_b_esig == locked.claim_b_esig
+        && finisher.claim_b_bumps == locked.claim_b_bumps;
     if !same {
         return Err(Error::Refused("the finisher does not match the swap"));
     }

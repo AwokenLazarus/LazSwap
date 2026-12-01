@@ -297,6 +297,16 @@ fn terms_are_held_to_their_limits_exactly() {
     assert_eq!(out[0].script_pubkey, script(2));
 }
 
+/// The seller's encrypted signatures on the higher-fee claims of a lock, made from the public
+/// pieces and the seller's key (which these tests hold).
+fn claim_bumps(lock_b_tx: &Transaction, script_b: &ScriptBuf, recv_b: &ScriptBuf, y: &[u8; 33]) -> Vec<Esig> {
+    CLAIM_BUMPS.iter().map(|times| {
+        let claim = swap2::claim_tx(lock_b_tx, script_b, recv_b.clone(), 2000 * times, None).unwrap();
+        let hash = Chain::Xbt.sighash_p2wsh(&claim, script_b, 80_000_000).unwrap();
+        Esig(lazswap_taker::ecdsa_adaptor::encrypt(&[1u8; 32], y, &hash, None).unwrap())
+    }).collect()
+}
+
 /// A seller that does not follow the rules for its own lock: any refund time it likes. Built
 /// from the public pieces, as a hostile seller's own code would.
 fn rogue_visit(w: &World, refund_b_time: u32) -> (Locked, Finisher, Transaction) {
@@ -313,7 +323,9 @@ fn rogue_visit(w: &World, refund_b_time: u32) -> (Locked, Finisher, Transaction)
     locked.lock_b_tx = lock_b_tx.clone();
     locked.refund_b_time = refund_b_time;
     locked.claim_b_esig = esig.clone();
+    locked.claim_b_bumps = claim_bumps(&lock_b_tx, &script_b, &w.take.recv_b, &w.take.y);
     let mut finisher = w.visit.finisher.clone();
+    finisher.claim_b_bumps = locked.claim_b_bumps.clone();
     finisher.lock_b_tx = lock_b_tx;
     finisher.lock_b_script = script_b;
     finisher.claim_b_esig = esig;
@@ -514,7 +526,8 @@ fn the_finisher_takes_the_secret_only_from_a_claim_of_its_own_lock() {
     let claim = swap2::claim_tx(&twin, &script_b, w.take.recv_b.clone(), 2000, None).unwrap();
     let hash = Chain::Xbt.sighash_p2wsh(&claim, &script_b, 80_000_000).unwrap();
     let esig = Esig(lazswap_taker::ecdsa_adaptor::encrypt(&[1u8; 32], &w.take.y, &hash, None).unwrap());
-    let locked = Locked { refund_b_time: tb, lock_b_tx: twin, claim_b_esig: esig };
+    let claim_b_bumps = claim_bumps(&twin, &script_b, &w.take.recv_b, &w.take.y);
+    let locked = Locked { refund_b_time: tb, lock_b_tx: twin, claim_b_esig: esig, claim_b_bumps };
     let claim_of_twin = w.taker.claim(&locked, NOW).unwrap();
     // A real claim, with both signatures, of a lock that is not this finisher's.
     assert_eq!(w.visit.finisher.finish(&claim_of_twin).unwrap_err(), Error::Refused("not a spend of lock B"));
@@ -594,4 +607,77 @@ fn a_cancel_needs_the_sellers_real_signature_and_a_refund_address() {
     t.lock_a_tx = short.clone();
     let sig = w.seller.clone().decline(&t).unwrap();
     assert!(w.taker.cancel(&short, &sig).unwrap().output[0].value.to_sat() > 249_000);
+
+fn the_buyers_claim_is_signed_at_every_fee_of_its_ladder() {
+    let w = world();
+    let tb = w.visit.locked.refund_b_time;
+    let script_b = w.taker.lock_b_script(tb).unwrap();
+    assert_eq!(w.visit.locked.claim_b_bumps.len(), CLAIM_BUMPS.len());
+    let all = w.taker.claim_all(&w.visit.locked, NOW).unwrap();
+    assert_eq!(all.len(), 1 + CLAIM_BUMPS.len());
+    assert_eq!(all[0], w.taker.claim(&w.visit.locked, NOW).unwrap());
+    let whole = w.visit.finisher.finish_all(&all[0]).unwrap();
+    for (n, tx) in all.iter().enumerate() {
+        // Each is a full claim of lock B to the taker's address and nowhere else, with both
+        // signatures, at the agreed rate times its step, on its real size.
+        assert_eq!(tx.input[0].previous_output, all[0].input[0].previous_output);
+        assert_eq!((tx.output.len(), tx.output[0].script_pubkey.clone()), (1, script(6)));
+        assert_eq!(classify_spend(Chain::Xbt, &w.visit.lock_b_tx, &script_b, &w.take.kt, &w.listing.ks, &w.listing.ks, tx), Ok(SpendKind::Claim));
+        let times = if n == 0 { 1 } else { CLAIM_BUMPS[n - 1] };
+        let (fee, due) = (80_000_000 - tx.output[0].value.to_sat(), (tx.vsize() as u64 * 2000 * times).div_ceil(1000));
+        assert!(fee >= due && fee <= due + 2 * times + 1, "step {n}: paid {fee}, due {due}");
+        // Whichever version the chain shows, the finisher takes the same secret from it and
+        // makes the same payouts.
+        assert_eq!(w.visit.finisher.finish_all(tx).unwrap(), whole, "step {n}");
+    }
+    // The claim margin holds for the whole ladder.
+    assert!(matches!(w.taker.claim_all(&w.visit.locked, tb - CLAIM_MARGIN_SECS + 1), Err(Error::TooLate(_))));
+    assert!(w.taker.claim_all(&w.visit.locked, tb - CLAIM_MARGIN_SECS).is_ok());
+
+    // A step whose fee would pass a tenth of the coin, or whose rate is past the range, is left out by both sides alike.
+    for (amount_b, fee_rate_b, steps) in [(80_000_000u64, 2000u64, 2usize), (20_000, 2000, 1), (20_000, 5000, 0), (80_000_000, 400_000, 0)] {
+        let t = Terms { amount_b, fee_rate_b, ..terms() };
+        let seller = Seller::new(t.clone(), [1; 32], script(2), script(3)).unwrap();
+        let taker = Taker::new(t.clone(), [4; 32], [5; 32], seller.listing().unwrap(), script(6), script(7), NOW).unwrap();
+        let (take, _) = taker.take(&paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000)).unwrap();
+        let coins = [Utxo { txid: paying(script(9), 1).compute_txid(), vout: 0, value: amount_b + 200_000 }];
+        let visit = seller.clone().lock(&take, &[8u8; 32], &coins, NOW).unwrap();
+        assert_eq!(visit.locked.claim_b_bumps.len(), steps, "{amount_b} at {fee_rate_b}");
+        assert_eq!(taker.claim_all(&visit.locked, NOW).unwrap().len(), 1 + steps);
+        assert!(check_locked(&t, &seller.listing().unwrap(), &take, &visit.locked, &visit.finisher, &visit.refund_b_tx).is_ok());
+    }
+}
+
+#[test]
+fn a_claim_ladder_that_is_short_long_or_wrong_is_refused_before_any_secret_is_shown() {
+    let w = world();
+    let refused = |change: &dyn Fn(&mut Locked)| {
+        let mut l = w.visit.locked.clone();
+        change(&mut l);
+        let mut f = w.visit.finisher.clone();
+        f.claim_b_bumps = l.claim_b_bumps.clone();
+        // The taker's own page, and the server's public check, both refuse; and the taker's refusal
+        // comes before it has signed or decrypted anything, for the first step as for the rest.
+        let taker = w.taker.claim_all(&l, NOW).unwrap_err();
+        assert_eq!(w.taker.claim(&l, NOW).unwrap_err(), taker);
+        let server = check_locked(&terms(), &w.listing, &w.take, &l, &f, &w.visit.refund_b_tx).unwrap_err();
+        assert_eq!(taker, server);
+        taker
+    };
+    let wrong = Error::Refused("the seller's signatures for higher fees");
+    assert_eq!(refused(&|l| { l.claim_b_bumps.pop(); }), wrong);
+    assert_eq!(refused(&|l| l.claim_b_bumps.clear()), wrong, "a lock without the ladder");
+    assert_eq!(refused(&|l| l.claim_b_bumps.push(l.claim_b_esig.clone())), wrong);
+    assert_eq!(refused(&|l| l.claim_b_bumps.swap(0, 1)), wrong, "each signature is for its own step");
+    assert_eq!(refused(&|l| l.claim_b_bumps[1] = l.claim_b_esig.clone()), wrong);
+    assert_eq!(refused(&|l| l.claim_b_bumps[0].0[100] ^= 1), wrong);
+    // A finisher that does not carry the same ladder as the lock is not the swap's.
+    let mut f = w.visit.finisher.clone();
+    f.claim_b_bumps.pop();
+    assert_eq!(check_locked(&terms(), &w.listing, &w.take, &w.visit.locked, &f, &w.visit.refund_b_tx).unwrap_err(), Error::Refused("the finisher does not match the swap"));
+    // And one without it cannot take the secret from a higher step, though it still can from the first.
+    let all = w.taker.claim_all(&w.visit.locked, NOW).unwrap();
+    assert!(f.finish(&all[0]).is_ok());
+    assert!(f.finish(&all[1]).is_ok());
+    assert_eq!(f.finish(&all[2]).unwrap_err(), Error::Refused("the claim's signature shows no secret"));
 }

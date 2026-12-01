@@ -304,6 +304,41 @@ fn u2_a_stuck_payout_is_replaced_up_the_ladder() {
     });
 }
 
+/// U2 for the buyer: the claim's own ladder. The claim at the agreed fee is published and not
+/// mined; the buyer publishes the same claim at the next fee, and the next. The node replaces
+/// each with the one above. The secret was out from the first: whichever version is seen, in a
+/// mempool or a block, gives the finisher the same payout for the seller.
+#[test]
+fn u2_a_stuck_claim_is_replaced_up_its_ladder_and_the_seller_is_still_paid() {
+    both_ways(|a, b| {
+        let s = setup(a, b, 1);
+        let claims = s.taker.claim_all(&s.visit.locked, a.time()).unwrap();
+        assert_eq!(claims.len(), 3);
+        let payouts: Vec<Transaction> = claims.iter().map(|c| s.visit.finisher.finish(c).unwrap()).collect();
+        assert!(payouts.iter().all(|p| *p == payouts[0]), "one payout, whichever claim shows the secret");
+        let mut ids: Vec<String> = Vec::new();
+        for (n, claim) in claims.iter().enumerate() {
+            assert_eq!(b.refuses(claim), None, "step {n}");
+            ids.push(b.send(claim));
+            if n > 0 {
+                assert!(!b.known(&ids[n - 1]), "step {} was replaced", n - 1);
+                assert!(b.refuses(&claims[n - 1]).is_some(), "the lower step cannot replace the higher");
+            }
+        }
+        // The seller's payout, made from the first claim seen, is good though that claim was replaced.
+        let payout = a.send(&payouts[0]);
+        b.mine(1);
+        a.mine(1);
+        let fees: Vec<u64> = claims.iter().map(|t| s.terms.amount_b - t.output[0].value.to_sat()).collect();
+        println!("U2 claim ladder {:?}: claim {} ({} sats fee) replaced by {} ({} sats) replaced by {} ({} sats), which confirmed ({} conf); payout {payout} to the seller confirmed ({} conf)",
+            b.chain, ids[0], fees[0], ids[1], fees[1], ids[2], fees[2], b.confirmations(&ids[2]), a.confirmations(&payout));
+        assert_eq!((b.confirmations(&ids[2]), a.confirmations(&payout)), (1, 1));
+        // The seller's refund of lock B has nothing left to spend.
+        b.clock(s.visit.locked.refund_b_time + 1, 12);
+        assert!(b.refuses(&s.visit.refund_b_tx).is_some());
+    });
+}
+
 /// U2 under real pressure. Needs nodes whose blocks are small (`LAZSWAP_NODE_ARGS=-blockmaxweight=12000`,
 /// see scripts/regtest-nodes.sh) and `LAZSWAP_SMALL_BLOCKS=1`: then a few dozen ordinary
 /// payments at 5 sat/vB are more than a block holds, and it is the node's own block building,

@@ -166,7 +166,10 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "taker_claim" => {
                 let taker: protocol2::Taker = state(req)?;
                 let locked: protocol2::Locked = field(req, "locked")?;
-                Ok(json!({"claim_b_tx": tx_out(&taker.claim(&locked, field(req, "now")?).map_err(err)?), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string(),
+                // `claim_b_tx` is the claim at the agreed fee; `claim_b_txs` is that one followed by
+                // the same claim at each higher fee, for replacing one that does not confirm.
+                let all = taker.claim_all(&locked, field(req, "now")?).map_err(err)?;
+                Ok(json!({"claim_b_tx": tx_out(&all[0]), "claim_b_txs": all.iter().map(tx_out).collect::<Vec<_>>(), "lock_b_txid": locked.lock_b_tx.compute_txid().to_string(),
                     "lock_b_witness_script": hex::encode(taker.lock_b_script(locked.refund_b_time).map_err(err)?.as_bytes())}))
             }
             // What a transaction spending a lock is, judged by its signatures: "claim" or "refund".

@@ -26,10 +26,11 @@ A lock is a P2WSH output of
 | refund A | lock A, `kt` alone | T's refund address | chain A median time > `tA` |
 | refund B | lock B, `ks` alone | S's refund address | chain B median time > `tB` |
 
-The last four have one input and outputs and fees fixed when signed. Payout A is signed at
-three fees: the agreed rate, 3 and 10 times it (a step is dropped if over 1,000 sat/vB or over
-a tenth of `a`); every version pays S's address and at most one confirms. XBT signatures use
-hash type `0x21` (unified sighash), the SHA-256 fork's `0x01`.
+These four have one input and fixed outputs and fees, set when signed. **Payout A and claim B
+are each signed at three fees:** the agreed rate, 3 times and 10 times it (a step is dropped
+if its rate is over 1,000 sat/vB or its fee over a tenth of the coin). Every version of one
+pays the same address; at most one confirms. XBT signatures use hash type `0x21` (unified
+sighash), the SHA-256 fork's `0x01`.
 
 ## Steps
 
@@ -43,14 +44,16 @@ hash type `0x21` (unified sighash), the SHA-256 fork's `0x01`.
 3. **S's visit.** S checks from two of three explorers that lock A pays lock(`kt`, `ks`, `tA`)
    exactly `a` with `CA` confirmations; that `now + 20 h ≤ tA ≤ now + 50 h`; that every σT
    verifies, none missing or extra. S sets `tB = now + 8 h`, publishes lock B, signs refund B
-   and its half **πS** of each payout A, and gives T **σS**, an adaptor signature by `ks` on
-   claim B encrypted to `Y`. S leaves the *finisher* (payouts, πS, σT, σS, `Y`) and refund B
-   with the server and keeps both.
+   and its half **πS** of each payout A, and gives T **σS**: an adaptor signature by `ks`,
+   encrypted to `Y`, on each version of claim B. S leaves the *finisher* (payouts, πS, σT, σS,
+   `Y`) and refund B with the server and keeps both.
 4. **T's claim.** T checks that lock B pays lock(`kt`, `ks`, `tB`) exactly `b` with `CB`
-   confirmations, that σS verifies, and that `now + 3 h ≤ tB`. T decrypts σS with `y`, adds its
-   signature and publishes claim B until it has two confirmations.
-5. **Finish.** Whoever holds the finisher and sees claim B, in a block or a mempool, extracts
-   `y`, decrypts σT and publishes payout A until it has two confirmations. Unconfirmed after
+   confirmations, that every σS verifies (none missing, none extra), and that `now + 3 h ≤ tB`.
+   T decrypts σS with `y`, adds its signature and publishes claim B until it has two
+   confirmations. Unconfirmed after 30 min, or refused by every explorer, it is replaced by
+   the next fee up; with under 2 h left before `tB` the highest goes out at once.
+5. **Finish.** Whoever holds the finisher and sees any version of claim B, in a block or a
+   mempool, extracts `y`, decrypts σT and publishes payout A until it has two confirmations. Unconfirmed after
    2 h, or refused by every explorer, it is replaced by the next fee up; with under 6 h left
    before `tA` the highest goes out at once.
 6. **Refunds.** Refund B is published once chain B's median time has passed `tB` with lock B
@@ -86,9 +89,9 @@ with the finisher, then has until `tA` to confirm payout A.
   and still claim B.
 - **[U2] Fees fixed up to 48 h earlier confirm in time** (`model/`): claim B within 3 h of
   being sent, 1 h if chain B's clock has been pushed 2 h ahead; payout A within 12 h of the
-  claim, 10 h in that worst case, at its highest fee if need be. Pushing a clock takes six of
-  a chain's last eleven blocks. Past that, the recipient's wallet can spend the output at a
-  higher fee.
+  claim, 10 h in that worst case. For each, the highest fee version is what must suffice.
+  Pushing a clock takes six of a chain's last eleven blocks. Past that, the recipient's wallet
+  can spend the output at a higher fee.
 - **[U3] Two of three explorers per chain tell the truth and answer,** and no reorg goes
   deeper than `CA` / `CB`.
 - **[U4] Someone acts inside the windows:** after step 4, the server or S's page publishes

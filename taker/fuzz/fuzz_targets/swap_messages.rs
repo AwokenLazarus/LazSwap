@@ -93,6 +93,14 @@ fuzz_target!(|data: &[u8]| {
                     assert_eq!(claim.output[0].script_pubkey, taker_addr);
                     assert!(claim.output[0].value.to_sat() > 79_990_000);
                 }
+                // Every version of the claim: to the taker, never more than a tenth to the miner.
+                if let Ok(all) = w.taker.claim_all(&locked, NOW) {
+                    for claim in &all {
+                        assert_eq!(claim.output.len(), 1);
+                        assert_eq!(claim.output[0].script_pubkey, taker_addr);
+                        assert!(claim.output[0].value.to_sat() >= 72_000_000);
+                    }
+                }
                 if let (Ok(take), Ok(fin)) = (serde_json::from_str::<Take>(&w.take), serde_json::from_str::<Finisher>(&w.finisher)) {
                     let _ = check_locked(&w.terms, &w.seller.listing().unwrap(), &take, &locked, &fin, &w.claim_b);
                 }

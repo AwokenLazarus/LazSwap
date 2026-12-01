@@ -13,7 +13,7 @@
 //   store   { get(key), set(key, value), keys() } kept on the user's device
 //   clock   () -> Unix seconds
 
-import { lockSpends, payOut } from "./chain.mjs";
+import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE } from "./chain.mjs";
 
 export const CONFIRMATIONS = { btc: 2, xbt: 3 };
 // A payout or a collection counts as final after this many confirmations.
@@ -495,12 +495,15 @@ export class Flow {
         throw e;
       }
       const spk = this.swap({ op: "p2wsh", script: made.lock_b_witness_script }).script;
-      Object.assign(rec, { claim_tx: made.claim_b_tx, refund_b_time: sw.locked.refund_b_time, claim_sent: false,
+      Object.assign(rec, { claim_tx: made.claim_b_tx, claim_txs: made.claim_b_txs, refund_b_time: sw.locked.refund_b_time, claim_sent: false,
         lock_b: { chain: terms.chain_b, txid: lockB.txid, vout: this.swap({ op: "find_output", tx: lockB.hex, script: spk }).vout, address: this.address(spk), hex: lockB.hex, script: made.lock_b_witness_script, kt: rec.kt, ks: rec.ks, owner: rec.ks } });
       await this.save(this.note(rec, "claiming", "Collecting your coins."));
     }
     if (rec.phase === "claiming") {
-      const seen = await b.tx(rec.claim_tx.txid).catch(() => null);
+      // The claim exists at several fees (the agreed one first). Any of them confirmed is the claim.
+      const ladder = rec.claim_txs?.length ? rec.claim_txs : [rec.claim_tx];
+      const known = (await Promise.all(ladder.map((c) => b.tx(c.txid).catch(() => null)))).filter(Boolean);
+      const seen = known.sort((x, y) => y.confirmations - x.confirmations)[0] || null;
       if (seen?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Done. Your coins have arrived."));
       const spent = await lockSpends(b, this.swap, rec.lock_b);
       // The seller's own refund, buried: the coins are gone back. Nothing else ends this phase.
@@ -509,13 +512,22 @@ export class Flow {
         // Before the secret is shown for the first time: the lock must not be on its way back,
         // and time must remain.
         if (spent.refund) return this.lost(rec, "The seller is taking their coins back.");
-        if ((await this.now()) + CLAIM_MARGIN > rec.refund_b_time) return this.lost(rec, "Too little time is left to collect safely.");
+        const first = await this.now();
+        if (first + CLAIM_MARGIN > rec.refund_b_time) return this.lost(rec, "Too little time is left to collect safely.");
         rec.claim_sent = true;
+        rec.claim_first_sent = first;
         await this.save(rec);
       }
       // Once sent, the claim is pushed until it is buried: the secret is out, and stopping
-      // could only help the other side.
-      const sent = seen?.confirmations ? { accepted: 1, errors: [] } : await b.broadcast(rec.claim_tx.hex);
+      // could only help the other side. Unconfirmed after half an hour it is replaced by the
+      // next fee up, and with under two hours left the highest goes out at once. (A clock this
+      // page cannot check does not stop it: the device's own time will do for that.)
+      if (seen?.confirmations) return this.save(this.note(rec, null, `Your coins are on their way (${seen.confirmations} of ${SETTLED} confirmations).`));
+      const now = await this.now().catch(() => this.clock());
+      const out = await payOut(b, ladder, { firstSent: rec.claim_first_sent ?? now, now, refundTime: rec.refund_b_time, after: CLAIM_BUMP_AFTER, allBefore: CLAIM_BUMP_ALL_BEFORE });
+      rec.claim_first_sent ??= now;
+      rec.claim_step = out.step;
+      const sent = out.sent || { accepted: 1, errors: [] };
       return this.save(this.note(rec, null, seen ? `Your coins are on their way (${seen.confirmations} of ${SETTLED} confirmations).` : sent.accepted ? "Your coins are on their way." : `Could not publish yet: ${sent.errors[0] || "no explorer answered"}. Keep this page open.`));
     }
     if (rec.phase === "lost") return (await this.takerRefund(rec)) || rec;

@@ -485,3 +485,22 @@ test("only ids of exactly 64 hex digits are ever asked about", async () => {
   }
   assert.deepEqual(asked.filter((p) => /\/hex$/.test(p)), [], "none of the malformed ids was fetched");
 });
+
+import { CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE } from "../chain.mjs";
+
+test("the claim's ladder runs on its own, shorter clock", async () => {
+  assert.equal(CLAIM_BUMP_AFTER, 1800);
+  assert.equal(CLAIM_BUMP_ALL_BEFORE, 7200);
+  const far = 3 * 3600;
+  const step = (waited, left) => ladderStep(3, waited, left, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE);
+  assert.deepEqual([step(0, far), step(1799, far), step(1800, far), step(3599, far), step(3600, far), step(99999, far)], [0, 0, 1, 1, 2, 2]);
+  assert.equal(step(0, 7200), 0);
+  assert.equal(step(0, 7199), 2);
+  // Left at the payout's clock, the same waits would not have moved it.
+  assert.equal(ladderStep(3, 1800, 40 * 3600), 0);
+  const ladder = [{ txid: "t0", hex: "h0" }, { txid: "t1", hex: "h1" }, { txid: "t2", hex: "h2" }];
+  const c = { sent: [], tx: async () => null, async broadcast(hex) { this.sent.push(hex); return { accepted: 2, errors: [] }; } };
+  const out = await payOut(c, ladder, { firstSent: 0, now: 1800, refundTime: 1800 + far, after: CLAIM_BUMP_AFTER, allBefore: CLAIM_BUMP_ALL_BEFORE });
+  assert.equal(out.step, 1);
+  assert.deepEqual(c.sent, ["h1"]);
+});

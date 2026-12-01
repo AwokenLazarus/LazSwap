@@ -70,6 +70,14 @@ fn a_swap_through_the_json_function() {
 
     let claim = ok(log, json!({"op": "taker_claim", "state": taker["state"], "locked": visit["locked"], "now": NOW + 1200}));
     assert_eq!(claim["lock_b_txid"], visit["lock_b_tx"]["txid"]);
+    // The claim too comes at the agreed fee and at three and ten times it.
+    let claims = claim["claim_b_txs"].as_array().unwrap();
+    assert_eq!(claims.len(), 3);
+    assert_eq!(claims[0], claim["claim_b_tx"]);
+    for c in claims {
+        let same = ok(log, json!({"op": "finish", "finisher": visit["finisher"], "seen": c["hex"]}));
+        assert_eq!(same["claim_a_tx"]["txid"].as_str().unwrap().len(), 64, "any version of the claim finishes the swap");
+    }
     let paid = ok(log, json!({"op": "finish", "finisher": visit["finisher"], "seen": claim["claim_b_tx"]["hex"]}));
     assert_eq!(paid["claim_a_tx"]["txid"].as_str().unwrap().len(), 64);
     // The payout comes at the agreed fee and at three times it (ten times would be over a

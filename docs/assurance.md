@@ -248,9 +248,11 @@ the real-node tests could not have found it: it lives in the page's handling of 
 2. **U2, fees.** Fees are fixed when the listing is made, up to 48 hours before use. The
    seller's payout is now signed at the agreed rate and at 3 and 10 times it, and whoever
    finishes the swap moves up when it does not confirm. If fees stay above 10 times the agreed
-   rate for 18 hours, the seller's remedy is manual. The buyer's claim still has a single fee
-   and a 3-hour window; if it does not confirm the buyer has shown the secret for nothing.
-   This remains the weakest assumption.
+   rate for 18 hours, the seller's remedy is manual. The buyer's claim has the same ladder on a
+   shorter clock (a step every half hour, the top with under two hours left), but its window
+   is 3 hours, or 1 if the chain's clock has been pushed: a fee jump of more than tenfold
+   inside that window still costs the buyer the secret for nothing. This remains the weakest
+   assumption.
 3. **U1 on XBT.** The property needs XBT to produce blocks at something like its normal rate
    for the whole swap. With a small hashrate that is an assumption about the network, and a
    majority miner is outside the property by definition.
@@ -290,5 +292,8 @@ Both were raised before patching and approved by the owner.
   of the coin, and whoever holds the finisher (the server, or anyone it is leaked to) can
   choose the highest step at once. That is a bounded loss to miners, not a theft.
 
-Not done: the same ladder for the buyer's claim. The seller would sign it, so it is possible;
-the window is only 3 hours, so a ladder there would have to step in minutes.
+- **The same ladder for the buyer's claim** (approved by the owner on 2026-12-01). The seller
+  signs the claim at each fee when locking; the buyer's page checks every one before it shows
+  the secret, and steps up every half hour. The finisher takes the secret from whichever
+  version of the claim it sees. Both nodes accepted each claim replacing the one below, with
+  the seller paid from the first version seen (`docs/attacks-on-nodes.txt`).

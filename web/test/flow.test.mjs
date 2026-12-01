@@ -541,18 +541,90 @@ test("once the claim is out the page keeps sending it, whatever the hour", async
   let r = t;
   for (let i = 0; i < 3; i++) r = await x.taker.takerStep(r);
   assert.equal(r.claim_sent, true);
-  // The claim falls out of every mempool; the hour is late. The secret is out: it is sent again.
-  const id = r.claim_tx.txid;
-  w.ledgers.xbt.txs.delete(id);
-  for (const [k, v] of w.ledgers.xbt.spent) if (v === id) w.ledgers.xbt.spent.delete(k);
+  assert.equal(r.claim_txs.length, 3);
+  // The claim falls out of every mempool; the hour is late. The secret is out: it is sent
+  // again, and this close to the seller's refund time at its highest fee.
+  const drop = () => { for (const c of r.claim_txs) { w.ledgers.xbt.txs.delete(c.txid); for (const [k, v] of w.ledgers.xbt.spent) if (v === c.txid) w.ledgers.xbt.spent.delete(k); } };
+  drop();
   w.advance(s.refund_time - 600);
   r = await x.taker.takerStep(r);
   assert.equal(r.phase, "claiming");
-  assert.ok(w.ledgers.xbt.txs.has(id), "sent again");
+  assert.ok(w.ledgers.xbt.txs.has(r.claim_txs[2].txid), "sent again, top step");
   w.ledgers.xbt.mine(1);
   assert.match((await x.taker.takerStep(r)).note, /1 of 2 confirmations/);
   w.ledgers.xbt.mine(1);
   assert.equal((await x.taker.takerStep(r)).phase, "done");
+  // A page whose clock cannot be checked any more (a chain's explorers are gone) still pushes its claim.
+  const w2 = world();
+  const b = await locked(w2);
+  let r2 = b.t;
+  for (let i = 0; i < 3; i++) r2 = await b.x.taker.takerStep(r2);
+  const id = r2.claim_txs[0].txid;
+  w2.ledgers.xbt.txs.delete(id);
+  for (const [k, v] of w2.ledgers.xbt.spent) if (v === id) w2.ledgers.xbt.spent.delete(k);
+  for (const e of w2.ledgers.btc.explorers(3)) w2.ledgers.btc.lie(e, () => "down");
+  r2 = await b.x.taker.takerStep(r2);
+  assert.ok(w2.ledgers.xbt.txs.has(id), "the other chain being unreadable does not stop the claim");
+});
+
+test("a claim that does not confirm is sent again at a higher fee: every half hour, and at the top with under two hours left", async () => {
+  const w = world();
+  const { x, t, s } = await locked(w);
+  let r = t;
+  for (let i = 0; i < 3; i++) r = await x.taker.takerStep(r);
+  const [c0, c1, c2] = r.claim_txs.map((c) => c.txid);
+  const inPool = () => [c0, c1, c2].filter((id) => w.ledgers.xbt.txs.has(id));
+  assert.deepEqual(inPool(), [c0]);
+  assert.equal(r.claim_step, 0);
+  // Blocks go by without it.
+  w.ledgers.xbt.mine(1, []);
+  w.advance(r.claim_first_sent + 30 * 60 - 1);
+  r = await x.taker.takerStep(r);
+  assert.deepEqual(inPool(), [c0], "not yet half an hour");
+  w.advance(r.claim_first_sent + 30 * 60);
+  r = await x.taker.takerStep(r);
+  assert.deepEqual(inPool(), [c1], "half an hour: the next fee, and the node replaced the first with it");
+  assert.equal(r.claim_step, 1);
+  w.advance(r.claim_first_sent + 60 * 60);
+  r = await x.taker.takerStep(r);
+  assert.deepEqual(inPool(), [c2]);
+  // The seller's page and the watchtower take the secret from whichever version they see.
+  await watch(w.server);
+  const payout = (await w.server.store.get("listing", s.id)).swap.claim_a_txid;
+  assert.ok(w.ledgers.btc.txs.has(payout));
+  w.ledgers.xbt.mine(2); w.ledgers.btc.mine(2);
+  r = await x.taker.takerStep(r);
+  assert.equal(r.phase, "done");
+  const got = w.ledgers.xbt.received(x.takerGets);
+  assert.ok(got > x.amount - 4000 && got < x.amount - 2000, `collected, less the highest fee: ${got}`);
+  await watch(w.server);
+  assert.equal((await w.server.store.get("listing", s.id)).status, "done");
+  assert.ok(w.ledgers.btc.received(x.sellerGets) > x.want - 3000);
+
+  // Collected with barely three hours left: an hour on, under two remain, and the top step goes out at once.
+  const w2 = world();
+  const b = await locked(w2);
+  w2.advance(b.s.refund_time - 3 * 3600);
+  let r2 = b.t;
+  for (let i = 0; i < 3; i++) r2 = await b.x.taker.takerStep(r2);
+  assert.equal(r2.claim_step, 0);
+  w2.ledgers.xbt.mine(1, []);
+  w2.advance(b.s.refund_time - 2 * 3600 + 1);
+  r2 = await b.x.taker.takerStep(r2);
+  assert.equal(r2.claim_step, 2);
+  assert.ok(w2.ledgers.xbt.txs.has(r2.claim_txs[2].txid));
+  // A record made before claims had a ladder still collects, with its one claim.
+  const w3 = world();
+  const c = await locked(w3);
+  let r3 = c.t;
+  r3 = await c.x.taker.takerStep(r3);
+  if (r3.phase === "taken") r3 = await c.x.taker.takerStep(r3);
+  const old = { ...structuredClone(r3), claim_txs: undefined, claim_first_sent: undefined, claim_sent: true };
+  delete old.claim_txs; delete old.claim_first_sent;
+  const out = await c.x.taker.takerStep(old);
+  assert.equal(out.phase, "claiming");
+  assert.ok(w3.ledgers.xbt.txs.has(old.claim_tx.txid));
+  assert.equal(typeof out.claim_first_sent, "number");
 });
 
 // ---- refunds go out after their time, never at it
