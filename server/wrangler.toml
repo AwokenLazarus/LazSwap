@@ -6,7 +6,7 @@ routes = [{ pattern = "swap.lazarus-xbt.xyz/api/*", zone_name = "lazarus-xbt.xyz
 
 [vars]
 # "1" opens LazSwap to everyone. Otherwise only the operator may list, hold or take.
-OPEN = "0"
+OPEN = "1"
 SMTP_HOST = "smtp.protonmail.ch"
 SMTP_PORT = "587"
 SMTP_USER = "LazSwap@lazarus-xbt.xyz"
