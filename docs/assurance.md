@@ -18,9 +18,10 @@ Everything below can be re-run from this repository. Dates: 2026-11-30.
 
 ## 1. Specification
 
-`docs/protocol.md`: the messages, the five transactions, the time locks (buyer's lock 48 h,
-seller's lock 12 h, at least 18 h between their ends, buyer claims at least 3 h before the
-seller's refund), what each party checks and by when, and the assumptions, marked U1 to U9,
+`docs/protocol.md`: the messages, the five transactions, the time locks (buyer's lock its own
+choice of 22 to 48 h, seller's lock 8 h, at least 12 h between their ends, buyer claims at least
+3 h before the seller's refund; until 2026-12-02 the buyer's lock was 48 h, the seller's 12 h and
+the gap 18 h), what each party checks and by when, and the assumptions, marked U1 to U9,
 where the code relied on something that had not been written down.
 
 ## 2. Model

@@ -6,15 +6,20 @@ export class MemoryStore {
   constructor() { this.docs = new Map(); this.counters = new Map(); }
   async get(kind, id) { const d = this.docs.get(`${kind}/${id}`); return d ? structuredClone(d) : null; }
   // `from`, when given, lists the statuses the stored document may have for the write to happen.
-  async put(kind, id, status, doc, from = null) {
+  // `cap`, when given ({kind, statuses, max}), lets the write happen only while fewer than `max`
+  // documents of that kind have those statuses: checked in the same step as the write, so that
+  // requests arriving together cannot all see room (audit 2026-12-02 re-check, H6 and M1).
+  #full(cap) { return cap && [...this.docs.values()].filter((d) => d.kind === cap.kind && cap.statuses.includes(d.status)).length >= cap.max; }
+  async put(kind, id, status, doc, from = null, cap = null) {
     const have = this.docs.get(`${kind}/${id}`);
     if (from && !(have && from.includes(have.status))) return false;
+    if (this.#full(cap)) return false;
     this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated }));
     return true;
   }
   // Writes only if nothing is stored under that id yet; true if it wrote.
-  async claim(kind, id, status, doc) {
-    if (this.docs.has(`${kind}/${id}`)) return false;
+  async claim(kind, id, status, doc, cap = null) {
+    if (this.docs.has(`${kind}/${id}`) || this.#full(cap)) return false;
     this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated }));
     return true;
   }
@@ -49,20 +54,27 @@ export class D1Store {
     const row = await this.db.prepare("SELECT body FROM docs WHERE kind = ? AND id = ?").bind(kind, id).first();
     return row ? JSON.parse(row.body) : null;
   }
-  async put(kind, id, status, doc, from = null) {
+  async put(kind, id, status, doc, from = null, cap = null) {
     const body = JSON.stringify({ ...doc, id, kind, status });
+    // The count and the write are one statement: D1 runs one write at a time, so two requests
+    // cannot both find the last place free.
+    const room = cap ? ` AND (SELECT COUNT(*) FROM docs WHERE kind = ? AND status IN (${cap.statuses.map(() => "?").join(",")})) < ?` : "";
+    const roomArgs = cap ? [cap.kind, ...cap.statuses, cap.max] : [];
     if (from) {
       const marks = from.map(() => "?").join(",");
-      const r = await this.db.prepare(`UPDATE docs SET status = ?, updated = ?, body = ? WHERE kind = ? AND id = ? AND status IN (${marks})`).bind(status, doc.updated, body, kind, id, ...from).run();
+      const r = await this.db.prepare(`UPDATE docs SET status = ?, updated = ?, body = ? WHERE kind = ? AND id = ? AND status IN (${marks})${room}`).bind(status, doc.updated, body, kind, id, ...from, ...roomArgs).run();
       return (r.meta?.changes ?? 0) > 0;
     }
+    if (cap) throw new Error("a capped write needs `from` or claim()");
     await this.db.prepare("INSERT INTO docs (kind, id, status, updated, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET status = excluded.status, updated = excluded.updated, body = excluded.body")
       .bind(kind, id, status, doc.updated, body).run();
     return true;
   }
-  async claim(kind, id, status, doc) {
+  async claim(kind, id, status, doc, cap = null) {
     const body = JSON.stringify({ ...doc, id, kind, status });
-    const r = await this.db.prepare("INSERT INTO docs (kind, id, status, updated, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO NOTHING").bind(kind, id, status, doc.updated, body).run();
+    const room = cap ? `(SELECT COUNT(*) FROM docs WHERE kind = ? AND status IN (${cap.statuses.map(() => "?").join(",")})) < ?` : "1";
+    const roomArgs = cap ? [cap.kind, ...cap.statuses, cap.max] : [];
+    const r = await this.db.prepare(`INSERT INTO docs (kind, id, status, updated, body) SELECT ?, ?, ?, ?, ? WHERE ${room} ON CONFLICT (kind, id) DO NOTHING`).bind(kind, id, status, doc.updated, body, ...roomArgs).run();
     return (r.meta?.changes ?? 0) > 0;
   }
   async list(kind, statuses, limit = 200) {

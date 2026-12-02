@@ -127,26 +127,23 @@ loss reachable (`timing-fine-results.txt`):
 
 | Tick | Claim, honest clocks | Claim, clock 2 h ahead | Payout, honest clocks | Payout, clock 2 h ahead | States in the largest run |
 |---|---|---|---|---|---|
-| 60 min | 180 min | 60 min | 1,020 min | 900 min | 2,975 |
-| 30 min | 180 | 60 | 1,050 | 930 | 10,135 |
-| 15 min | 180 | 60 | 1,065 | 945 | 37,127 |
-| 10 min | 180 | 60 | 1,070 | 950 | 81,015 |
-| 5 min | 180 | 60 | 1,075 | 955 | 314,055 |
-| 3 min | 180 | 60 | 1,077 | 957 | 861,319 |
-| 2 min | 180 | 60 | 1,078 | 958 | 1,925,559 |
-| 1 min | 180 | 60 | 1,079 | 959 | 7,652,679 |
+| 60 min | 180 min | 60 min | 660 min | 540 min | 1,567 |
+| 30 min | 180 | 60 | 690 | 570 | 5,015 |
+| 15 min | 180 | 60 | 705 | 585 | 17,671 |
+| 10 min | 180 | 60 | 710 | 590 | 38,007 |
+| 5 min | 180 | 60 | 715 | 595 | 145,095 |
 
-At every resolution the claim's bound is exactly `M − S` and the payout's exactly
-`(tA − tB) − S` less one tick, as the inequalities say; at one minute that is 3 h and 1 h for
-the claim, 17 h 59 min and 15 h 59 min for the payout. (To keep the finer runs small the
-adversary sets a clock only to its extremes; at 60, 30 and 15 minutes the search was repeated
-with every clock value and gave the same bounds.)
+These are the windows deployed since 2026-12-02 (lock B 8 h, 12 h between the two refunds). At
+every resolution the claim's bound is exactly `M − S` and the payout's exactly `(tA − tB) − S`
+less one tick: 3 h and 1 h for the claim, 12 h and 10 h for the payout (less a tick). The
+earlier windows (lock B 12 h, 18 h between the refunds) gave 18 h and 16 h for the payout by the
+same search, down to one minute; the finer 3-, 2- and 1-minute ticks were not rerun for the new
+windows, since the bound is exact at every resolution checked.
 
 What it says: the taker's 3-hour margin is worth 3 hours of confirmation time with honest
 clocks and 1 hour when the clock has been pushed the full 2 hours ahead. The seller's payout
-has 17 hours with honest clocks and 15 in the worst case: a malicious taker can claim at the
-very moment the seller's refund becomes valid (an hour past `tB` by the clock), and push chain
-A's clock too. The simulator found none of the four losses.
+has 12 hours with honest clocks and 10 in the worst case: a malicious taker can claim at the
+very moment the seller's refund becomes valid, and push chain A's clock too.
 
 ## What each loss is
 

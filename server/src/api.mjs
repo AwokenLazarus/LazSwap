@@ -25,9 +25,16 @@ export const BETA_CAP = { btc: 1_000_000, xbt: 300_000_000 };
 // ten of each kind a minute, so every swap is seen every few minutes, well inside its windows
 // (audit 2026-12-02, H6). New holds and takes wait when it is full.
 export const MAX_ACTIVE = 25;
+// Every status the watchtower works on for a swap. A take leases one of the MAX_ACTIVE places in
+// the same statement that marks the listing taken (re-check: a count read first let 26 of 26
+// takes arriving together through).
+const ACTIVE = { kind: "listing", statuses: ["taken", "locked", "abandoned"], max: MAX_ACTIVE };
+const BUSY = "LazSwap is busy with other swaps right now; try again in a little while";
 async function capacity(env) {
-  if ((await env.store.list("listing", ["taken", "locked"], MAX_ACTIVE)).length >= MAX_ACTIVE) throw new HttpError(503, "LazSwap is busy with other swaps right now; try again in a little while");
+  if ((await env.store.list("listing", ACTIVE.statuses, MAX_ACTIVE)).length >= MAX_ACTIVE) throw new HttpError(503, BUSY);
 }
+// Refunds people leave with the watchtower on their own (/api/refunds) are bounded too.
+export const MAX_PENDING_REFUNDS = 100;
 const PAIRS = [["btc", "xbt"], ["xbt", "btc"]];
 
 export class HttpError extends Error {
@@ -121,7 +128,8 @@ async function createListing(env, body, ip) {
   }
   const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
-  await env.store.put("listing", id, "unfunded", doc);
+  // The count of unfunded listings and this one's creation are one statement (re-check, M1).
+  if (!(await env.store.claim("listing", id, "unfunded", doc, { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED }))) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   if (email) await env.store.put("email", id, "kept", { updated: now, email });
   return { id };
 }
@@ -135,11 +143,15 @@ async function getListing(env, id) {
 
 // Writes a listing. `from` names the statuses it may be in at this moment: when another
 // request changed it in between, nothing is written and the caller's request fails.
-async function save(env, l, status, from = null) {
+async function save(env, l, status, from = null, cap = null) {
   l.status = status;
   l.updated = env.now();
-  const ok = await env.store.put("listing", l.id, status, l, from ? from.split(",") : null);
-  if (ok === false) throw new HttpError(409, "the listing changed meanwhile, try again");
+  const ok = await env.store.put("listing", l.id, status, l, from ? from.split(",") : null, cap);
+  if (ok === false) {
+    // Refused either because the listing changed or because the cap was full: say which.
+    if (cap && (await env.store.list(cap.kind, cap.statuses, cap.max)).length >= cap.max) throw new HttpError(503, BUSY);
+    throw new HttpError(409, "the listing changed meanwhile, try again");
+  }
 }
 
 async function cancel(env, id, token) {
@@ -225,7 +237,7 @@ async function take(env, id, body, ip) {
   l.swap = { taken: now, taker_auth: taker, take: t, lock_a_txid: checked.lock_a_txid, lock_a_script: checked.lock_a_script, lock_a_vout: vout,
     lock_a: { chain: l.terms.chain_a, txid: checked.lock_a_txid, vout, hex: seen.hex, script: checked.lock_a_witness_script, kt: checked.kt, ks: checked.ks, owner: checked.kt },
     refund_a_tx: refund, refund_a_time: checked.refund_a_time, locked: null, finisher: null, refund_b_tx: null, log: [] };
-  await save(env, l, "taken", "open,reserved");
+  await save(env, l, "taken", "open,reserved", ACTIVE);
   // The taker's refund goes on the watchtower's list at once, whatever happens to the listing.
   await keepRefund(env, l);
   l.swap.refund_kept = true;
@@ -254,7 +266,7 @@ async function notifySeller(env, l) {
   // The seller must lock while SELLER_MIN_LEFT (20 h) is left on the buyer's lock.
   const hours = Math.max(0, Math.floor((l.swap.refund_a_time - 20 * 3600 - env.now()) / 3600));
   const refundIn = Math.max(0, Math.round((l.swap.refund_a_time - env.now()) / 3600));
-  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it or decline it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the buyer is refunded after ${refundIn} hours and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the buyer is refunded after ${refundIn} hours and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
@@ -323,7 +335,9 @@ async function leaveRefund(env, body, ip) {
   } catch (e) { throw bad(`refund: ${e.message}`); }
   lock.vout = info.inputs[0].vout;
   const spk = env.swap({ op: "p2wsh", script: lock.script }).script;
-  await env.store.put("refund", `x-${info.txid.slice(0, 24)}`, "pending", { updated: env.now(), chain, tx, at: info.lock_time, spk, lock });
+  const key = `x-${info.txid.slice(0, 24)}`;
+  if (await env.store.get("refund", key)) return {};
+  if (!(await env.store.claim("refund", key, "pending", { updated: env.now(), chain, tx, at: info.lock_time, spk, lock }, { kind: "refund", statuses: ["pending"], max: MAX_PENDING_REFUNDS }))) throw new HttpError(503, "the watchtower is holding as many refunds as it may right now; keep yours and try later");
   return {};
 }
 

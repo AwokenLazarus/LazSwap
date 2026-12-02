@@ -128,7 +128,7 @@ test("a swap runs through the server, and the watchtower pays the seller", async
   assert.equal(env.mails[1].to, "buyer@example.org");
   assert.match(env.mails[1].text, /within the next 5 hours/);
   // The seller was told how long it has: the buyer's 48 hours less the 20 it must leave.
-  assert.match(env.mails[0].text, /within the next 28 hours, to complete it or decline it/);
+  assert.match(env.mails[0].text, /within the next 28 hours, to complete it:/);
   assert.match(env.mails[1].text, /never asks for keys/);
   assert.equal(await env.store.get("email", `${id}/taker`), null);
   assert.equal(JSON.stringify(await get(env, `/api/listings/${id}/swap`, SELLER_TOKEN)).includes("example.org"), false, "neither party sees the other's email");

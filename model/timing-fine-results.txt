@@ -6,3 +6,5 @@
 15-minute ticks, clocks 2 h ahead: claim safe up to 60 min (bound 60 min); payout safe up to 585 min (bound 600 min less one tick = 585 min)   [largest run 17671 states]
 10-minute ticks, clocks 0 h ahead: claim safe up to 180 min (bound 180 min); payout safe up to 710 min (bound 720 min less one tick = 710 min)   [largest run 10095 states]
 10-minute ticks, clocks 2 h ahead: claim safe up to 60 min (bound 60 min); payout safe up to 590 min (bound 600 min less one tick = 590 min)   [largest run 38007 states]
+ 5-minute ticks, clocks 0 h ahead: claim safe up to 180 min (bound 180 min); payout safe up to 715 min (bound 720 min less one tick = 715 min)   [largest run 38607 states]
+ 5-minute ticks, clocks 2 h ahead: claim safe up to 60 min (bound 60 min); payout safe up to 595 min (bound 600 min less one tick = 595 min)   [largest run 145095 states]

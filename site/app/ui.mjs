@@ -13,7 +13,8 @@ const el = (tag, props = {}, ...kids) => {
 const NAME = { xbt: "XBT", btc: "BTC" };
 const EXPLORER = { xbt: "https://mempool.lazarus-xbt.xyz", btc: "https://mempool.space" };
 // Beta limits, in sats of each coin: about 250 dollars.
-const CAP = { xbt: 120_000_000, btc: 400_000 };
+// The server's beta caps (server/src/api.mjs BETA_CAP): checked here first, for a clear message.
+const CAP = { xbt: 300_000_000, btc: 1_000_000 };
 
 const coins = (sats) => (sats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "");
 function sats(text) {
