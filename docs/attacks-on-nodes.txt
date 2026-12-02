@@ -73,3 +73,14 @@ pinning Xbt: a child of payout cb14c5f5944647f8cd10ca662b860a2797b501a8af905ea5e
 
 U2 claim ladder Xbt: claim d1ce266c53784072609bf9da800c0a75b485b007c8120ea9a1d69eddebacfd06 (300 sats fee) replaced by a38def01b35c3bdef493ccc8bee63a034a512c6040df6aa1accaacf91f04800c (900 sats) replaced by bf6ab491343458e9229dd93c118aeae55ef117973146a7d561bd489f81b311d6 (3000 sats), which confirmed (1 conf); payout 62c9e008f31dba0bde0e576d0dd957406b045547577be8ad85c0692a50650b68 to the seller confirmed (1 conf)
 U2 claim ladder Btc: claim 3ea4442d5588a59a3531175a39d1271b6ffeb05e34ed8703451bfe5a1331f857 (300 sats fee) replaced by 495b710d6c00f3e5e5b43bb37393cd17d285512b7e5312a5f6784ed3c3ea935b (900 sats) replaced by d9c8b8fef2427f7c2b3f4c6bf2cd43a650238aa0187bda396835ec9656cb56da (3000 sats), which confirmed (1 conf); payout 2772a33f38261f46b0ff7f41e5a9eb11e0a828f117d0b5733d15b82c331814bf to the seller confirmed (1 conf)
+
+U2 at the node's own default mempool size (2026-12-02, BTC regtest, default 300 MB, nothing
+about the node changed; taker/tests/regtest_attacks.rs
+u2_a_default_size_mempool_filled_to_its_limit_evicts_the_payout_and_the_ladder_gets_back_in,
+LAZSWAP_FULL_MEMPOOL=1): 2,476 transactions of ~78 kvB at 8 sat/vB brought the mempool to
+299,916,056 of 300,000,000 bytes. The node evicted the seller's payout at 2 sat/vB
+(c7286fb640a728df4b9243c4fb38d7f627e5ad06d0febaceb89292c1d35af9b3) and then took nothing under
+8.1 sat/vB. The ladder: step 1 at 2.0 sat/vB refused, step 2 at 6.0 refused, step 3 at 20.0
+accepted (bbc4cadc3c2ea5e1f45c2f0519d12f63c1cd9aacdc7256a2cae91fa84469ee87) and mined in the next
+block. So a full mempool can evict a payout outright, and only the top step got back in here.
+The XBT direction was not run: the harness must give the second direction fresh nodes.

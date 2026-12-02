@@ -474,6 +474,103 @@ fn u2_a_full_mempool_evicts_the_payout_and_the_ladder_gets_back_in() {
     });
 }
 
+/// U2: eviction from a mempool of the default size, on nodes with default settings
+/// (`LAZSWAP_FULL_MEMPOOL=1`; about twenty minutes a node). The same as the small-mempool test,
+/// with nothing about the node changed. The flood is made and signed by the test from coins
+/// the node's wallet does not own (one confirmed coin each), so that the wallet never tracks a
+/// transaction the node later evicts: with wallet-made floods the node's wallet failed
+/// (`sendmany: map::at`) before the payout was evicted. 78,000-vbyte transactions at 8 sat/vB
+/// are added until the node, at its own 300 MB limit, throws the 2 sat/vB payout out.
+/// Result 2026-12-02 on BTC: docs/attacks-on-nodes.txt. The second direction (XBT) needs the BTC
+/// mempool emptied first (fresh nodes between directions); not yet run.
+#[test]
+fn u2_a_default_size_mempool_filled_to_its_limit_evicts_the_payout_and_the_ladder_gets_back_in() {
+    if std::env::var("LAZSWAP_FULL_MEMPOOL").is_err() {
+        eprintln!("skipped: LAZSWAP_FULL_MEMPOOL is not set (fills a 300 MB mempool: slow)");
+        return;
+    }
+    both_ways(|a, b| {
+        // 2,700 confirmed coins of 0.5, each at a key of the test's own, paid by the wallet
+        // before anything is evicted.
+        let mut coins: Vec<([u8; 32], Utxo)> = Vec::new();
+        for round in 0..27 {
+            let keys: Vec<[u8; 32]> = (0..100).map(|i| key(&format!("flood source {round} {i}"))).collect();
+            let by_address: std::collections::HashMap<String, [u8; 32]> = keys.iter().map(|k| (address_of(k), *k)).collect();
+            let outs: serde_json::Map<String, Value> = by_address.keys().map(|addr| (addr.clone(), json!(0.5))).collect();
+            let txid = a.rpc("sendmany", json!(["", outs])).as_str().unwrap().to_string();
+            let tx = a.rpc("getrawtransaction", json!([txid, true]));
+            for o in tx["vout"].as_array().unwrap() {
+                if let Some(k) = o["scriptPubKey"]["address"].as_str().and_then(|addr| by_address.get(addr)) {
+                    coins.push((*k, Utxo { txid: txid.parse().unwrap(), vout: o["n"].as_u64().unwrap() as u32, value: 50_000_000 }));
+                }
+            }
+        }
+        // 2,400 transactions of ~78 kvB were found to fill a 300 MB mempool to only 290 MB.
+        assert_eq!(coins.len(), 2700);
+        a.mine(1);
+        let s = setup(a, b, 1);
+        let claim_b = s.taker.claim(&s.visit.locked, a.time()).unwrap();
+        b.send(&claim_b);
+        b.mine(1);
+        let ladder = s.visit.finisher.finish_all(&claim_b).unwrap();
+        let low = a.send(&ladder[0]);
+        let limit = a.rpc("getmempoolinfo", json!([]))["maxmempool"].as_u64().unwrap();
+        assert_eq!(limit, 300_000_000, "the node's own default");
+        let mut filled = 0;
+        for (k, coin) in &coins {
+            if !a.known(&low) {
+                break;
+            }
+            a.send(&flood_tx(a.chain, k, coin, 2500, 8));
+            filled += 1;
+        }
+        let info = a.rpc("getmempoolinfo", json!([]));
+        let floor = (info["mempoolminfee"].as_f64().unwrap() * 1e5 * 100.0).round() / 100.0;
+        assert!(!a.known(&low), "the payout was not evicted after {filled} large transactions: {info}");
+        let verdicts: Vec<String> = ladder.iter().enumerate().map(|(i, t)| {
+            let rate = (s.terms.amount_a - t.output[0].value.to_sat()) as f64 / t.vsize() as f64;
+            format!("step {} at {rate:.1} sat/vB: {}", i + 1, a.refuses(t).map_or("accepted".into(), |why| format!("refused ({why})")))
+        }).collect();
+        println!("U2 default mempool {:?}: after {filled} transactions of ~78 kvB at 8 sat/vB ({} transactions, {} bytes of {limit} in use) the node evicted payout {low} and takes nothing under {floor} sat/vB. The ladder now: {}",
+            a.chain, info["size"], info["usage"], verdicts.join("; "));
+        assert!(a.refuses(&ladder[0]).is_some());
+        assert_eq!(a.refuses(&ladder[2]), None, "the highest step is above the floor");
+        let top = a.send(&ladder[2]);
+        let block = a.mine(1).remove(0);
+        let mined = a.rpc("getblock", json!([block, 1]));
+        println!("U2 default mempool {:?}: the top step {top} was mined in the next block ({} transactions, weight {}; {} conf)", a.chain, mined["nTx"], mined["weight"], a.confirmations(&top));
+        assert_eq!(a.confirmations(&top), 1);
+    });
+}
+
+fn address_of(k: &[u8; 32]) -> String {
+    Address::from_script(&sign::p2wpkh_script(&sign::pubkey(k).unwrap()), Network::Regtest).unwrap().to_string()
+}
+
+/// One large transaction the node's wallet knows nothing of: `coin`, at `k`'s address, to
+/// `outputs` outputs of 1,000 sats and the change, all back to `k`, at `rate` sat/vB.
+fn flood_tx(chain: Chain, k: &[u8; 32], coin: &Utxo, outputs: usize, rate: u64) -> Transaction {
+    use bitcoin::{absolute::LockTime, transaction::Version, Amount, OutPoint, Sequence, TxIn, TxOut, Witness};
+    let pubkey = sign::pubkey(k).unwrap();
+    let spk = sign::p2wpkh_script(&pubkey);
+    let mut tx = Transaction {
+        version: Version::TWO,
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn { previous_output: OutPoint { txid: coin.txid, vout: coin.vout }, script_sig: ScriptBuf::new(), sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, witness: Witness::new() }],
+        output: (0..=outputs).map(|_| TxOut { value: Amount::from_sat(1000), script_pubkey: spk.clone() }).collect(),
+    };
+    let spent = [TxOut { value: Amount::from_sat(coin.value), script_pubkey: spk.clone() }];
+    let signed = |tx: &mut Transaction| {
+        let hash = chain.sighash_p2wpkh_input(tx, 0, &pubkey, &spent).unwrap();
+        tx.input[0].witness = sign::p2wpkh_witness(&chain.sign(k, &hash).unwrap(), &pubkey);
+    };
+    signed(&mut tx);
+    let fee = rate * tx.vsize() as u64 + 100;
+    tx.output[outputs].value = Amount::from_sat(coin.value - 1000 * outputs as u64 - fee);
+    signed(&mut tx);
+    tx
+}
+
 /// Pinning. A transaction is "pinned" when someone hangs descendants on it so that replacing
 /// it costs more than the replacement pays. Who can hang anything on the payout? Its one
 /// output pays the seller, so: only the seller. The buyer, the server and strangers cannot,
