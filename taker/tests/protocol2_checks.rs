@@ -607,7 +607,9 @@ fn a_cancel_needs_the_sellers_real_signature_and_a_refund_address() {
     t.lock_a_tx = short.clone();
     let sig = w.seller.clone().decline(&t).unwrap();
     assert!(w.taker.cancel(&short, &sig).unwrap().output[0].value.to_sat() > 249_000);
+}
 
+#[test]
 fn the_buyers_claim_is_signed_at_every_fee_of_its_ladder() {
     let w = world();
     let tb = w.visit.locked.refund_b_time;
