@@ -248,7 +248,8 @@ the real-node tests could not have found it: it lives in the page's handling of 
 2. **U2, fees.** Fees are fixed when the listing is made, up to 48 hours before use. The
    seller's payout is now signed at the agreed rate and at 3 and 10 times it, and whoever
    finishes the swap moves up when it does not confirm. If fees stay above 10 times the agreed
-   rate for 18 hours, the seller's remedy is manual. The buyer's claim has the same ladder on a
+   rate for 12 hours (10 if a chain's clock has been pushed: the window between the two refunds
+   since 2026-12-02), the seller's remedy is manual. The buyer's claim has the same ladder on a
    shorter clock (a step every half hour, the top with under two hours left), but its window
    is 3 hours, or 1 if the chain's clock has been pushed: a fee jump of more than tenfold
    inside that window still costs the buyer the secret for nothing. This remains the weakest
@@ -297,3 +298,16 @@ Both were raised before patching and approved by the owner.
   the secret, and steps up every half hour. The finisher takes the secret from whichever
   version of the claim it sees. Both nodes accepted each claim replacing the one below, with
   the seller paid from the first version seen (`docs/attacks-on-nodes.txt`).
+
+- **The buyer chooses its lock time, and a seller may decline** (approved by the owner on
+  2026-12-01 and 2026-12-02; deployed 2026-12-02). The buyer's payment stays locked 22 to 48
+  hours if the seller never answers; lock B runs 8 hours; the seller needs 20 hours of the
+  buyer's lock left. That leaves the seller's payout 12 hours, 10 in the worst case
+  (`model/timing-fine.mjs`), where it had 18 and 16. A seller that does not lock may decline:
+  it signs lock A's two-key spend back to the buyer's refund address, after recording the
+  payment so it never locks for it; the server checks the signature and hands it to that buyer.
+  Because a seller page on another device or restored from an older backup would not remember
+  the decline, the server also keeps every declined payment for good and refuses a take that
+  reuses one; without that, a buyer could have taken both coins. Real nodes accept the cancel on
+  both chains (`taker/tests/regtest_swap2.rs`). The 3-hour protocol model was not rerun at the
+  new windows (20 h and 8 h are not whole ticks); the two timing models were.
