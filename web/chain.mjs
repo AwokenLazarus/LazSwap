@@ -11,13 +11,20 @@ export const EXPLORERS = {
 
 export class NoQuorum extends Error {}
 
+// How many spends of one output one explorer's address history may put forward.
+export const HISTORY_PER_EXPLORER = 6;
+// How long the watchtower takes a chain's tip as current within one run.
+export const TIP_TTL_MS = 20_000;
+
 export class Chain {
   // `bases` are explorer origins. `verifySpend(hex, txid, vout)` returns the id of the
   // transaction `hex` if it spends that output, else null (the wasm module does this).
   // `fetchFn` is fetch (injected for tests).
-  constructor(bases, { quorum = Math.min(2, bases.length), fetchFn = (...args) => fetch(...args), timeoutMs = 15000, verifySpend = null } = {}) {
+  // `tipTtlMs` keeps a tip that long (0: ask every time); the server's watchtower sets it to
+  // save calls within one run.
+  constructor(bases, { quorum = Math.min(2, bases.length), fetchFn = (...args) => fetch(...args), timeoutMs = 15000, verifySpend = null, tipTtlMs = 0 } = {}) {
     // (A browser's fetch must not be called as a method of another object, hence the wrapper.)
-    Object.assign(this, { bases, quorum, fetchFn, timeoutMs, verifySpend });
+    Object.assign(this, { bases, quorum, fetchFn, timeoutMs, verifySpend, tipTtlMs });
   }
 
   async #get(base, path, as = "json") {
@@ -51,6 +58,14 @@ export class Chain {
 
   // Height and time of the chain's latest block: the highest block a quorum has reached.
   async tip() {
+    // Asked many times in one look at a swap; the answer is kept for TIP_TTL_MS.
+    if (this.tipTtlMs && this.tipCache && Date.now() - this.tipCache.at < this.tipTtlMs) return this.tipCache.tip;
+    const tip = await this.#tip();
+    this.tipCache = { at: Date.now(), tip };
+    return tip;
+  }
+
+  async #tip() {
     const heights = (await this.#all("/blocks/tip/height", "text")).map(([, h]) => Number(h)).filter(Number.isSafeInteger).sort((a, b) => b - a);
     if (heights.length < this.quorum) throw new NoQuorum("explorers do not answer");
     const height = heights[this.quorum - 1];
@@ -92,19 +107,35 @@ export class Chain {
   async spends(txid, vout, address = null) {
     if (!this.verifySpend) throw new Error("spends needs verifySpend");
     const answers = await this.#all(`/tx/${txid}/outspends`, "json");
-    const entries = answers.map(([, list]) => (Array.isArray(list) ? list[vout] : null)).filter((e) => e && typeof e.spent === "boolean");
+    // Which explorers named each candidate. What explorers say spent the output comes first, and
+    // every one is judged: each explorer names at most one. Address history comes after, at most
+    // HISTORY_PER_EXPLORER from each explorer, so that one explorer filling its history with
+    // made-up spends cannot push out what the others name (audit 2026-12-02, C2).
+    const named = new Map();
+    const add = (id, base) => { if (typeof id === "string" && /^[0-9a-f]{64}$/.test(id)) { if (!named.has(id)) named.set(id, new Set()); named.get(id).add(base); } };
+    const entries = [];
+    for (const [base, list] of answers) {
+      const e = Array.isArray(list) ? list[vout] : null;
+      if (e && typeof e.spent === "boolean") { entries.push(e); add(e.txid, base); }
+    }
     const no = entries.filter((e) => !e.spent).length, yes = entries.length - no;
-    const ids = new Set(entries.map((e) => e.txid).filter((t) => typeof t === "string" && /^[0-9a-f]{64}$/.test(t)));
     if (address) {
-      for (const [, txs] of await this.#all(`/address/${address}/txs`, "json")) {
-        for (const t of Array.isArray(txs) ? txs : []) if (Array.isArray(t?.vin) && t.vin.some((i) => i?.txid === txid && i?.vout === vout) && /^[0-9a-f]{64}$/.test(t.txid)) ids.add(t.txid);
+      for (const [base, txs] of await this.#all(`/address/${address}/txs`, "json")) {
+        let n = 0;
+        for (const t of Array.isArray(txs) ? txs : []) {
+          if (n >= HISTORY_PER_EXPLORER) break;
+          if (Array.isArray(t?.vin) && t.vin.some((i) => i?.txid === txid && i?.vout === vout) && typeof t.txid === "string" && /^[0-9a-f]{64}$/.test(t.txid)) { add(t.txid, base); n += 1; }
+        }
       }
     }
+    // A candidate's bytes prove themselves (they must spend the output; the caller then judges
+    // their signatures), so one copy is enough: asked first of an explorer that named it.
     const candidates = new Map();
-    for (const id of [...ids].slice(0, 12)) {
-      for (const [, hex] of await this.#all(`/tx/${id}/hex`, "text")) {
+    for (const [id, by] of named) {
+      for (const base of [...by, ...this.bases.filter((b) => !by.has(b))]) {
+        const hex = await this.#get(base, `/tx/${id}/hex`, "text").catch(() => null);
         const real = typeof hex === "string" && hex.length < 20000 && this.verifySpend(hex, txid, vout);
-        if (real && !candidates.has(real)) candidates.set(real, { txid: real, hex });
+        if (real) { if (!candidates.has(real)) candidates.set(real, { txid: real, hex }); break; }
       }
     }
     return { unspent: no >= this.quorum ? true : yes >= this.quorum ? false : null, candidates: [...candidates.values()] };

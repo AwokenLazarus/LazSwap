@@ -1,7 +1,7 @@
 // chain.mjs against explorers that lie, disagree or are down.   node --test web/test/chain.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Chain, NoQuorum } from "../chain.mjs";
+import { Chain, NoQuorum, HISTORY_PER_EXPLORER } from "../chain.mjs";
 
 // An explorer as a table of path -> answer; a missing path is a 404, "down" throws.
 function net(explorers) {
@@ -316,13 +316,24 @@ test("what explorers offer as a spend is filtered before it is judged", async ()
     assert.equal(await found(txs), 0, JSON.stringify(txs));
   }
   assert.equal((await chain({ [A]: hist([{ txid: S2, vin: [{ txid: TX, vout: 1 }] }]), [B]: base(no), [C]: base(no) }).spends(TX, 1)).candidates.length, 0, "without an address the history is not read");
-  // A flood of candidate ids is cut off at twelve.
+  // One explorer's flood of candidate ids is cut off at HISTORY_PER_EXPLORER, its own share.
   const many = Array.from({ length: 30 }, (_, n) => ({ txid: n.toString(16).padStart(64, "0"), vin: [{ txid: TX, vout: 1 }] }));
   const asked = [];
   const flood = { ...base(no), "/address/lock/txs": many };
   const counting = async (url, init) => { const u = new URL(url); if (/\/hex$/.test(u.pathname) && !u.pathname.includes(TX)) asked.push(u.pathname); return net({ [A]: flood, [B]: base(no), [C]: base(no) })(url, init); };
   await new Chain([A, B, C], { fetchFn: counting, verifySpend }).spends(TX, 1, "lock");
-  assert.equal(new Set(asked).size, 12);
+  assert.equal(new Set(asked).size, HISTORY_PER_EXPLORER);
+  // ...and cannot crowd out what the others show (audit 2026-12-02, C2): ids that sort first, in
+  // a liar's history, while the honest two name the real spend, by outspends or only in history.
+  const low = Array.from({ length: 12 }, (_, n) => ({ txid: n.toString(16).padStart(64, "0"), vin: [{ txid: TX, vout: 1 }] }));
+  const REAL = "ff".repeat(32);
+  const liar = { ...base(no), [OUT]: [{ spent: false }, { spent: true, txid: low[0].txid }], "/address/lock/txs": low };
+  const viaOutspends = { ...base(no), [OUT]: [{ spent: false }, { spent: true, txid: REAL }], [`/tx/${REAL}/hex`]: real };
+  const viaHistory = { ...base(no), "/address/lock/txs": [{ txid: REAL, vin: [{ txid: TX, vout: 1 }] }], [`/tx/${REAL}/hex`]: real };
+  for (const honestOnes of [[viaOutspends, viaOutspends], [viaHistory, viaHistory], [viaHistory, base(no)]]) {
+    const got = await chain({ [A]: liar, [B]: honestOnes[0], [C]: honestOnes[1] }).spends(TX, 1, "lock");
+    assert.deepEqual(got.candidates.map((x) => x.hex), [real], "the real spend is judged, whatever the liar offers");
+  }
   // spends() cannot work without a way to check bytes.
   await assert.rejects(new Chain([A, B, C], { fetchFn: net({ [A]: honest(), [B]: honest(), [C]: honest() }) }).spends(TX, 0), /verifySpend/);
 });

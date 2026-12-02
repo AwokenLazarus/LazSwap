@@ -66,8 +66,9 @@ function checkTerms(env, terms) {
   const { chain_a, chain_b, amount_a, amount_b, fee_rate_a, fee_rate_b } = terms;
   if (!PAIRS.some(([a, b]) => a === chain_a && b === chain_b)) throw bad("terms: pair");
   for (const n of [amount_a, amount_b, fee_rate_a, fee_rate_b]) if (!Number.isSafeInteger(n) || n <= 0) throw bad("terms: numbers");
+  // `env.cap` is BETA_CAP in the Worker (worker.mjs); tests not about the cap leave it out.
   for (const [chain, amount] of [[chain_a, amount_a], [chain_b, amount_b]]) {
-    if (amount > BETA_CAP[chain]) throw bad(`terms: while LazSwap is in beta a listing carries at most ${BETA_CAP[chain] / 1e8} ${chain.toUpperCase()}`);
+    if (env.cap && amount > env.cap[chain]) throw bad(`terms: while LazSwap is in beta a listing carries at most ${env.cap[chain] / 1e8} ${chain.toUpperCase()}`);
   }
   const clean = { chain_a, chain_b, amount_a, amount_b, fee_rate_a, fee_rate_b, service_fee: null };
   try { env.swap({ op: "terms_check", terms: clean }); } catch (e) { throw bad(`terms: ${e.message}`); }
@@ -193,6 +194,10 @@ async function take(env, id, body, ip) {
   if (!seen || seen.confirmations < 1) throw new HttpError(425, "the payment is not confirmed yet");
   // The refund the watchtower will hold: it must be a spend of that same payment.
   const vout = env.swap({ op: "find_output", tx: seen.hex, script: checked.lock_a_script }).vout;
+  // A payment that is already spent (cancelled, refunded, paid out) is never offered to a seller.
+  let out;
+  try { out = await env.chains[l.terms.chain_a].spends(checked.lock_a_txid, vout); } catch { throw new HttpError(503, "the chain cannot be read right now, try again"); }
+  if (out.unspent === false) throw new HttpError(409, "this payment has already been spent");
   if (!env.swap({ op: "spends", tx: refund, txid: checked.lock_a_txid, vout }).spends) throw bad("refund_a_tx does not spend the payment");
   l.swap = { taken: now, taker_auth: taker, take: t, lock_a_txid: checked.lock_a_txid, lock_a_script: checked.lock_a_script, lock_a_vout: vout,
     lock_a: { chain: l.terms.chain_a, txid: checked.lock_a_txid, vout, hex: seen.hex, script: checked.lock_a_witness_script, kt: checked.kt, ks: checked.ks, owner: checked.kt },

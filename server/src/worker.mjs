@@ -1,9 +1,9 @@
 // The Cloudflare Worker around api.mjs and watch.mjs: HTTP in, JSON out, and a timer.
 import wasm from "../../web/lazswap.wasm";
 import { loadSwap } from "../../web/lazswap.mjs";
-import { Chain, EXPLORERS } from "../../web/chain.mjs";
+import { Chain, EXPLORERS, TIP_TTL_MS } from "../../web/chain.mjs";
 import { D1Store } from "./store.mjs";
-import { handle, HttpError, MAX_BODY } from "./api.mjs";
+import { handle, HttpError, MAX_BODY, BETA_CAP } from "./api.mjs";
 import { watch } from "./watch.mjs";
 import { sendMail } from "./smtp.mjs";
 
@@ -16,10 +16,12 @@ async function environment(env) {
   return {
     store: new D1Store(env.DB),
     swap,
-    chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) },
+    chains: { btc: new Chain(EXPLORERS.btc, { verifySpend, tipTtlMs: TIP_TTL_MS }), xbt: new Chain(EXPLORERS.xbt, { verifySpend, tipTtlMs: TIP_TTL_MS }) },
     now: () => Math.floor(Date.now() / 1000),
     network: "main",
     open: env.OPEN === "1",
+    // The most one listing may carry while LazSwap is a beta.
+    cap: BETA_CAP,
     operatorHash: env.OPERATOR_HASH || null,
     mail: async (to, subject, text) => {
       if (!env.SMTP_TOKEN) throw new Error("mail is not set up");

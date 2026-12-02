@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { loadSwap } from "../../web/lazswap.mjs";
 import { MemoryStore } from "../src/store.mjs";
-import { handle, HttpError } from "../src/api.mjs";
+import { handle, HttpError, BETA_CAP } from "../src/api.mjs";
 import { watch } from "../src/watch.mjs";
 
 const swap = await loadSwap(readFileSync(new URL("../../web/lazswap.wasm", import.meta.url)));
@@ -1289,7 +1289,11 @@ test("a seller that declines signs the buyer's payment back; the buyer finds it 
 });
 
 test("while LazSwap is a beta a listing carries at most 0.01 BTC and 3 XBT", async () => {
-  const env = world();
+  // The Worker passes the cap in every environment it builds.
+  assert.match(readFileSync(new URL("../src/worker.mjs", import.meta.url), "utf8"), /\bcap: BETA_CAP,/);
+  assert.deepEqual(BETA_CAP, { btc: 1_000_000, xbt: 300_000_000 });
+  const env = { ...world(), cap: BETA_CAP };
+  env.now = () => env.clock;
   const try_ = async (t) => {
     const seller = swap({ op: "seller_new", terms: t, seed: key(41), recv_a: addr(1).script, refund_b: addr(2).script });
     return post(env, "/api/listings", { terms: t, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) });
@@ -1323,4 +1327,17 @@ test("a declined payment can never be taken again, however many declines come af
   }
   assert.ok(!(await env.store.get("listing", id)).declines.some((d) => d.lock_a_txid === swap({ op: "txid", tx: one.lockA.hex }).txid), "it has left the listing's list");
   await assert.rejects(handle(env, "POST", `/api/listings/${id}/take`, one.request, "203.0.113.9"), (e) => e.status === 409 && /declined/.test(e.message));
+});
+
+test("a payment that is already spent is never offered to a seller", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const one = await takeIt(env, id, seller.listing, 22);
+  env.chains.btc.add(one.lockA.hex);
+  // The payment has gone back to the buyer already (here: a cancel the seller once signed).
+  const sig = swap({ op: "seller_decline", state: seller.state, take: one.request.take }).cancel_sig;
+  const cancel = swap({ op: "taker_cancel", state: one.taker.state, lock_a_tx: one.lockA.hex, cancel_sig: sig });
+  env.chains.btc.add(cancel.hex);
+  await assert.rejects(post(env, `/api/listings/${id}/take`, one.request), (e) => e.status === 409 && /already been spent/.test(e.message));
+  assert.equal((await env.store.get("listing", id)).status, "open", "the listing is untouched");
 });
