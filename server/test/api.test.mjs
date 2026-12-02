@@ -1299,3 +1299,28 @@ test("while LazSwap is a beta a listing carries at most 0.01 BTC and 3 XBT", asy
   await assert.rejects(try_({ ...terms, amount_b: 300_000_001 }), (e) => e.status === 400 && /3 XBT/.test(e.message));
   await assert.rejects(try_({ ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 1_000_001 }), (e) => e.status === 400 && /0.01 BTC/.test(e.message));
 });
+
+test("a declined payment can never be taken again, however many declines come after it", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const one = await takeIt(env, id, seller.listing, 22);
+  env.chains.btc.add(one.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, one.request);
+  const declined = swap({ op: "seller_decline", state: seller.state, take: one.request.take });
+  await post(env, `/api/listings/${id}/decline`, { cancel_sig: declined.cancel_sig }, SELLER_TOKEN);
+  // The buyer, holding the cancel, offers the very same payment again: a seller page that has
+  // forgotten the decline (another device, an older backup) must never be asked to lock for it.
+  await assert.rejects(post(env, `/api/listings/${id}/take`, one.request), (e) => e.status === 409 && /declined/.test(e.message));
+  // Nor after the listing's own list of declines has moved on past it.
+  for (let n = 0; n < 21; n++) {
+    const t = await takeIt(env, id, seller.listing, 100 + n);
+    t.request.auth_hash = await sha(`v${n}`.padEnd(40, "x"));
+    env.chains.btc.add(t.lockA.hex);
+    // From many addresses, as an attacker would: one address may take 20 times an hour.
+    await handle(env, "POST", `/api/listings/${id}/take`, t.request, `198.51.100.${n}`);
+    const d = swap({ op: "seller_decline", state: seller.state, take: t.request.take });
+    await post(env, `/api/listings/${id}/decline`, { cancel_sig: d.cancel_sig }, SELLER_TOKEN);
+  }
+  assert.ok(!(await env.store.get("listing", id)).declines.some((d) => d.lock_a_txid === swap({ op: "txid", tx: one.lockA.hex }).txid), "it has left the listing's list");
+  await assert.rejects(handle(env, "POST", `/api/listings/${id}/take`, one.request, "203.0.113.9"), (e) => e.status === 409 && /declined/.test(e.message));
+});

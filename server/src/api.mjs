@@ -183,6 +183,10 @@ async function take(env, id, body, ip) {
   const refund = hexUpTo(body.refund_a_tx, 1000, "refund_a_tx");
   let checked;
   try { checked = env.swap({ op: "take_check", terms: l.terms, listing: l.listing, take: t, now }); } catch (e) { throw bad(`take: ${e.message}`); }
+  // A payment its seller signed back stays declined for good: its buyer holds the cancel, and
+  // a seller page that has forgotten the decline (another device, an older backup) must never
+  // be offered it again, or the buyer could take both coins.
+  if (await env.store.get("declined", `${id}-${checked.lock_a_txid}`)) throw new HttpError(409, "this payment was declined by the seller");
   let seen;
   try { seen = await env.chains[l.terms.chain_a].tx(checked.lock_a_txid); } catch { throw new HttpError(503, "the chain cannot be read right now, try again"); }
   // In a block, not just in a mempool: an unconfirmed payment can be replaced after the take.
@@ -316,6 +320,8 @@ async function decline(env, id, body, token) {
   try { checked = env.swap({ op: "cancel_check", terms: l.terms, listing: l.listing, take: l.swap.take, cancel_sig: sig }); } catch (e) { throw bad(`cancel: ${e.message}`); }
   // The taker's timed refund stays with the watchtower all the same, in case the cancel is never sent.
   if (!l.swap.refund_kept) await keepRefund(env, l);
+  // Kept for good, under a record of its own: see take().
+  await env.store.put("declined", `${id}-${l.swap.lock_a_txid}`, "kept", { updated: env.now(), cancel_txid: checked.cancel_txid });
   l.declines = [...(l.declines || []), { taker_auth: l.swap.taker_auth, cancel_sig: sig, cancel_txid: checked.cancel_txid, lock_a_txid: l.swap.lock_a_txid, at: env.now() }].slice(-MAX_DECLINES);
   l.swap = null;
   await save(env, l, "open", "taken");
