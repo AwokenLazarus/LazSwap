@@ -7,10 +7,11 @@
 //   node scripts/mainnet-test.mjs list <xbt|btc> <amount sats> <want sats>     (seller)
 //   node scripts/mainnet-test.mjs fund <listing id>                            (seller's wallet pays the deposit)
 //   node scripts/mainnet-test.mjs board
-//   node scripts/mainnet-test.mjs take <listing id>                            (taker)
+//   node scripts/mainnet-test.mjs take <listing id> [hours]                    (taker; hours 22-48 until an unanswered payment returns)
 //   node scripts/mainnet-test.mjs pay <listing id>                             (taker's wallet pays the lock)
 //   node scripts/mainnet-test.mjs step                                         (both parties move one step)
 //   node scripts/mainnet-test.mjs loop [minutes]                               (step every minute)
+//   node scripts/mainnet-test.mjs decline <listing id>                         (seller signs the buyer's payment back)
 //   node scripts/mainnet-test.mjs cancel <listing id>
 //   node scripts/mainnet-test.mjs show
 //
@@ -89,12 +90,13 @@ switch (cmd) {
   case "board": console.log(JSON.stringify((await api("GET", "/api/listings")).listings.map(({ id, status, funded, terms }) => ({ id, status, funded, sell: terms.chain_b, amount: terms.amount_b, want: terms.amount_a })), null, 1)); break;
   case "take": {
     const listing = await api("GET", `/api/listings/${args[0]}`);
-    const rec = await taker.take(listing, { receive: wallet[listing.terms.chain_b].address, refund: wallet[listing.terms.chain_a].address });
+    const rec = await taker.take(listing, { receive: wallet[listing.terms.chain_b].address, refund: wallet[listing.terms.chain_a].address, lockHours: args[1] ? Number(args[1]) : undefined });
     console.log(`holding ${rec.id} until ${new Date(rec.reserved_until * 1000).toISOString()}\npay exactly ${rec.amount} sats on ${rec.terms.chain_a} to ${rec.lock_a_address}`);
     break;
   }
   case "pay": { const r = await find(taker, args[0]); await walletPay(r.terms.chain_a, r.lock_a_address, r.amount); break; }
   case "cancel": console.log(line(await seller.withdraw(await find(seller, args[0])))); break;
+  case "decline": console.log(line(await seller.decline(await find(seller, args[0])))); break;
   case "show": for (const f of [seller, taker]) for (const r of await f.records()) console.log(line(r)); break;
   case "step":
   case "loop": {
