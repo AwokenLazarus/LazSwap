@@ -36,10 +36,26 @@ const json = (status, body) => new Response(JSON.stringify(body), {
   headers: { "content-type": "application/json", "cache-control": "no-store", "x-content-type-options": "nosniff" },
 });
 
+// Public reads served from Cloudflare's cache, and for how long.
+const CACHED = ["/api/health", "/api/listings"];
+const CACHE_SECS = 10;
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    // The two public reads anyone may repeat (the board and the health report) are served from
+    // Cloudflare's cache for a few seconds: a flood of them costs no database reads (audit
+    // 2026-12-02, H3). Nothing private is ever cached: both are the same for every caller.
+    const cacheable = request.method === "GET" && CACHED.includes(url.pathname);
+    if (cacheable) {
+      const hit = await caches.default.match(request);
+      if (hit) return hit;
+    }
     try {
+      const raw = request.headers.get("cf-connecting-ip") || "unknown";
+      // One IPv6 customer has a whole /64: limits count by that, not by the single address.
+      const ip = raw.includes(":") ? raw.split(":").slice(0, 4).join(":") : raw;
+      if (env.API_LIMIT && !(await env.API_LIMIT.limit({ key: ip })).success) throw new HttpError(429, "too many requests, try later");
       if (!["GET", "POST"].includes(request.method)) throw new HttpError(405, "method not allowed");
       let body = null;
       if (request.method === "POST") {
@@ -52,9 +68,6 @@ export default {
         try { body = JSON.parse(text); } catch { throw new HttpError(400, "not JSON"); }
         if (!body || typeof body !== "object") throw new HttpError(400, "not an object");
       }
-      const raw = request.headers.get("cf-connecting-ip") || "unknown";
-      // One IPv6 customer has a whole /64: limits count by that, not by the single address.
-      const ip = raw.includes(":") ? raw.split(":").slice(0, 4).join(":") : raw;
       // The operator's check that mail goes out: sends one message to LazSwap's own address.
       if (url.pathname === "/api/admin/mailtest" && request.method === "POST") {
         const given = request.headers.get("x-lazswap-admin") || "";
@@ -64,6 +77,11 @@ export default {
         return json(200, { sent: true });
       }
       const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"), request.headers.get("x-lazswap-operator"));
+      if (cacheable) {
+        const shared = new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json", "cache-control": `public, max-age=${CACHE_SECS}`, "x-content-type-options": "nosniff" } });
+        ctx?.waitUntil(caches.default.put(request, shared.clone()));
+        return shared;
+      }
       return json(200, out);
     } catch (e) {
       if (e instanceof HttpError) return json(e.status, { error: e.message });

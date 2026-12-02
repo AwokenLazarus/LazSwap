@@ -14,7 +14,7 @@ bitcoin = { version = "0.32", default-features = false, features = ["std", "serd
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
-k256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
+k256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
 
 [dev-dependencies]
 ureq = { version = "2", default-features = false, features = ["json"] }

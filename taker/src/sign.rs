@@ -83,7 +83,7 @@ impl Chain {
     pub fn sign(self, key: &[u8; 32], sighash: &[u8; 32]) -> Result<Vec<u8>, Error> {
         let key = SigningKey::from_slice(key).map_err(|_| Error::InvalidKey)?;
         let sig: Signature = key.sign_prehash(sighash).map_err(|_| Error::InvalidKey)?;
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig = sig.normalize_s();
         let (r, s) = sig.split_scalars();
         Ok(self.finish(curve::der(&r, &s)))
     }
@@ -123,7 +123,7 @@ impl Chain {
 
 pub fn pubkey(key: &[u8; 32]) -> Result<[u8; 33], Error> {
     let key = SigningKey::from_slice(key).map_err(|_| Error::InvalidKey)?;
-    Ok(key.verifying_key().to_encoded_point(true).as_bytes().try_into().expect("compressed"))
+    Ok(key.verifying_key().to_sec1_point(true).as_bytes().try_into().expect("compressed"))
 }
 
 pub fn p2wpkh_script(pubkey: &[u8; 33]) -> ScriptBuf {

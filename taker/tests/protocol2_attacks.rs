@@ -4,8 +4,8 @@ use bitcoin::hashes::{sha256, Hash};
 use bitcoin::{Amount, OutPoint, ScriptBuf, Transaction, TxIn, TxOut};
 use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::point::AffineCoordinates;
-use k256::elliptic_curve::sec1::ToEncodedPoint;
-use k256::{FieldBytes, ProjectivePoint, Scalar, U256};
+use k256::elliptic_curve::sec1::ToSec1Point;
+use k256::{FieldBytes, ProjectivePoint, Scalar};
 use lazswap_taker::ecdsa_adaptor;
 use lazswap_taker::protocol2::FeeTerms;
 use lazswap_taker::protocol2::{Error, Esig, Finisher, Seller, Taker, Terms, TAKER_LOCK_SECS};
@@ -37,7 +37,7 @@ fn utxos() -> [Utxo; 1] {
 }
 
 fn red(b: [u8; 32]) -> Scalar {
-    <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(b))
+    <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(b))
 }
 
 fn h(label: &str) -> Scalar {
@@ -45,7 +45,7 @@ fn h(label: &str) -> Scalar {
 }
 
 fn ser(p: ProjectivePoint) -> [u8; 33] {
-    p.to_affine().to_encoded_point(true).as_bytes().try_into().unwrap()
+    p.to_affine().to_sec1_point(true).as_bytes().try_into().unwrap()
 }
 
 /// A forged adaptor signature. The signer picks R' = k·G and R = u·G unrelated, commits to

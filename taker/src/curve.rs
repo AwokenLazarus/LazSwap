@@ -3,9 +3,9 @@
 
 use k256::elliptic_curve::ops::Reduce;
 use k256::elliptic_curve::point::AffineCoordinates;
-use k256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+use k256::elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
 use k256::elliptic_curve::PrimeField;
-use k256::{AffinePoint, EncodedPoint, FieldBytes, ProjectivePoint, Scalar, U256};
+use k256::{AffinePoint, FieldBytes, ProjectivePoint, Scalar, Sec1Point};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -27,14 +27,14 @@ pub(crate) fn point(bytes: &[u8]) -> Result<ProjectivePoint, Error> {
     if bytes.len() != 33 || (bytes[0] != 2 && bytes[0] != 3) {
         return Err(Error::InvalidPoint);
     }
-    let encoded = EncodedPoint::from_bytes(bytes).map_err(|_| Error::InvalidPoint)?;
-    Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&encoded))
+    let encoded = Sec1Point::from_bytes(bytes).map_err(|_| Error::InvalidPoint)?;
+    Option::<AffinePoint>::from(AffinePoint::from_sec1_point(&encoded))
         .map(ProjectivePoint::from)
         .ok_or(Error::InvalidPoint)
 }
 
 pub(crate) fn ser(p: &ProjectivePoint) -> Result<[u8; 33], Error> {
-    let encoded = p.to_affine().to_encoded_point(true);
+    let encoded = p.to_affine().to_sec1_point(true);
     encoded.as_bytes().try_into().map_err(|_| Error::Degenerate) // the identity encodes as 1 byte
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn seckey(bytes: &[u8]) -> Result<Scalar, Error> {
 }
 
 pub(crate) fn reduce(bytes: &[u8; 32]) -> Scalar {
-    <Scalar as Reduce<U256>>::reduce_bytes(&FieldBytes::from(*bytes))
+    <Scalar as Reduce<FieldBytes>>::reduce(&FieldBytes::from(*bytes))
 }
 
 pub(crate) fn invert(s: &Scalar) -> Result<Scalar, Error> {

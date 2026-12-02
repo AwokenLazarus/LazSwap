@@ -30,3 +30,13 @@ enabled = true
 # Workers Paid: the scheduled watchtower may use up to 30 s of CPU a run (audit 2026-12-02, C1).
 [limits]
 cpu_ms = 30000
+
+# A per-address ceiling on every API request, enforced by Cloudflare before any database work
+# (audit 2026-12-02, H3). Cached board and health reads are served before it and cost nothing.
+[[ratelimits]]
+name = "API_LIMIT"
+namespace_id = "7201"
+
+  [ratelimits.simple]
+  limit = 120
+  period = 60
