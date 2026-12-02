@@ -16,6 +16,9 @@ export const UNFUNDED_TTL = 2 * 3600;
 // How long a taker has, after reserving a listing, to pay and hand in its take.
 export const RESERVE_SECS = 45 * 60;
 const HEX = /^[0-9a-f]*$/;
+// The most of each coin one listing may carry while LazSwap is a beta (Mike, 2026-12-02):
+// 0.01 BTC and 3 XBT. A bug found in the beta then costs at most this much a swap.
+export const BETA_CAP = { btc: 1_000_000, xbt: 300_000_000 };
 const PAIRS = [["btc", "xbt"], ["xbt", "btc"]];
 
 export class HttpError extends Error {
@@ -63,6 +66,9 @@ function checkTerms(env, terms) {
   const { chain_a, chain_b, amount_a, amount_b, fee_rate_a, fee_rate_b } = terms;
   if (!PAIRS.some(([a, b]) => a === chain_a && b === chain_b)) throw bad("terms: pair");
   for (const n of [amount_a, amount_b, fee_rate_a, fee_rate_b]) if (!Number.isSafeInteger(n) || n <= 0) throw bad("terms: numbers");
+  for (const [chain, amount] of [[chain_a, amount_a], [chain_b, amount_b]]) {
+    if (amount > BETA_CAP[chain]) throw bad(`terms: while LazSwap is in beta a listing carries at most ${BETA_CAP[chain] / 1e8} ${chain.toUpperCase()}`);
+  }
   const clean = { chain_a, chain_b, amount_a, amount_b, fee_rate_a, fee_rate_b, service_fee: null };
   try { env.swap({ op: "terms_check", terms: clean }); } catch (e) { throw bad(`terms: ${e.message}`); }
   return clean;
@@ -213,7 +219,9 @@ async function notifySeller(env, l) {
   const e = await env.store.get("email", l.id);
   if (!e || e.sent) return;
   await env.store.put("email", l.id, "kept", { ...e, sent: env.now(), updated: env.now() });
-  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next 18 hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the taker is refunded after two days and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  // The seller must lock while SELLER_MIN_LEFT (20 h) is left on the buyer's lock.
+  const hours = Math.max(0, Math.floor((l.swap.refund_a_time - 20 * 3600 - env.now()) / 3600));
+  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it or decline it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the buyer is refunded when their waiting time ends and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
@@ -222,7 +230,7 @@ async function notifyTaker(env, l) {
   const e = await env.store.get("email", takerMail(l.id));
   if (!e) return;
   await env.store.delete("email", takerMail(l.id));
-  const text = `The seller has locked the coins for your LazSwap swap.\n\nOpen LazSwap in the browser you took the listing with, within the next 8 hours, so that your page can collect them:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do not, the seller's coins return to the seller and your payment returns to you after its waiting time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  const text = `The seller has locked the coins for your LazSwap swap.\n\nOpen LazSwap in the browser you took the listing with, within the next 5 hours, so that your page can collect them:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do not, the seller's coins return to the seller and your payment returns to you after its waiting time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap swap is ready to collect", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 

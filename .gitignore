@@ -8,3 +8,5 @@ site/app/flow.mjs
 site/app/lazswap.wasm
 site/app-hashes.txt
 model/node_modules/
+dist/
+site/app/release.json

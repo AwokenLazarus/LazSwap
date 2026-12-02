@@ -71,8 +71,8 @@
     <h1>How it works</h1>
     <ol class="steps">
       <li><b>A seller posts a listing</b>and sends the coins to a deposit address whose key exists only in the seller's browser.</li>
-      <li><b>A buyer takes it</b>and pays from any wallet into a lock that only the two of them can open together, or the buyer alone after two days.</li>
-      <li><b>The seller comes back once.</b>The page checks the buyer's payment on chain, locks the seller's coins the same way, and signs.</li>
+      <li><b>A buyer takes it</b>and pays from any wallet into a lock that only the two of them can open together, or the buyer alone after a waiting time the buyer chooses (24 or 48 hours).</li>
+      <li><b>The seller comes back once.</b>The page checks the buyer's payment on chain, locks the seller's coins the same way, and signs. A seller who does not want to swap can decline instead, which signs the buyer's payment straight back to them.</li>
       <li><b>The buyer's page collects</b>the seller's coins. Doing so reveals what releases the buyer's payment to the seller, which LazSwap then delivers.</li>
       <li><b>If either side stops,</b>each gets their own coins back after a waiting time. Refunds are signed in advance; LazSwap's server sends them, and so does your own page whenever it is open.</li>
     </ol>
@@ -82,7 +82,7 @@
       <li>This is a beta. Use small amounts.</li>
       <li>Send exactly the amount shown, from a wallet you control. A payment of another size cannot be used and comes back only after the waiting time.</li>
       <li>If your coins are older than the split between XBT and BTC and you have never moved them, split them first: a payment made with such coins can be repeated on the other chain.</li>
-      <li>A buyer whose seller never answers waits two days for the refund.</li>
+      <li>A buyer whose seller declines gets the payment back at once. A buyer whose seller never answers waits the time they chose, 24 or 48 hours.</li>
       <li>Keep the backup file the page saves for you. It is the only copy of your swap outside this browser, and some browsers clear a site's storage after a week without a visit.</li>
       <li>LazSwap's server cannot take your coins, but your swap relies on something being awake inside its time windows: the server, or your own page. Do not leave a swap unattended for longer than the page says.</li>
     </ul>
@@ -103,6 +103,7 @@
       <p class="category">LazSwap</p>
       <a href="https://github.com/AwokenLazarus/LazSwap" rel="noopener">Source code</a>
       <a href="/#check">Connection check</a>
+      <a id="release" href="https://github.com/AwokenLazarus/LazSwap/releases" rel="noopener">Release</a>
     </div>
   </div>
 </footer>

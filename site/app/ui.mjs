@@ -90,9 +90,11 @@ function takeForm(l) {
     el("h3", { textContent: `Buy ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}` }),
     el("label", { textContent: `Send my ${NAME[t.chain_b]} to` }, el("input", { name: "receive", placeholder: "bc1…", required: true, spellcheck: false })),
     el("label", { textContent: `Refund address for my ${NAME[t.chain_a]}` }, el("input", { name: "refund", placeholder: "bc1…", required: true, spellcheck: false })),
+    el("label", { textContent: "If the seller never answers, return my payment after" },
+      el("select", { name: "lock" }, el("option", { value: "48", textContent: "48 hours (gives the seller time to answer)", selected: true }), el("option", { value: "24", textContent: "24 hours (the seller must answer within a few hours)" }))),
     el("label", { textContent: "Email me when the seller has locked the coins (optional)" }, el("input", { name: "email", type: "email", placeholder: "you@example.org", autocomplete: "off", spellcheck: false })),
-    el("p", { className: "hint", textContent: "Used for that one message and then deleted. Once the seller has locked, this page must be open within about 8 hours to collect. Without an email, keep this page open or look in every few hours." }),
-    el("p", { className: "hint", textContent: `You will pay ${coins(t.amount_a)} ${NAME[t.chain_a]} plus your wallet's own network fee. The listing is held for you for 45 minutes. If the seller never answers, your payment returns after two days.` }),
+    el("p", { className: "hint", textContent: "Used for that one message and then deleted. Once the seller has locked, this page must be open within about 5 hours to collect. Without an email, keep this page open or look in every hour or two." }),
+    el("p", { className: "hint", textContent: `You will pay ${coins(t.amount_a)} ${NAME[t.chain_a]} plus your wallet's own network fee. The listing is held for you for 45 minutes. If the seller declines, your payment comes back at once; if they never answer, it returns after the time you chose.` }),
     el("button", { type: "submit", className: "primary", textContent: "Hold this listing and show me where to pay" }),
     el("p", { className: "out" }));
   form.addEventListener("submit", async (e) => {
@@ -100,7 +102,7 @@ function takeForm(l) {
     const out = form.querySelector(".out"), btn = form.querySelector("button");
     btn.disabled = true; out.className = "out"; out.textContent = "Working…";
     try {
-      await exclusive(l.id, () => flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim(), email: form.email.value.trim() || undefined }));
+      await exclusive(l.id, () => flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim(), email: form.email.value.trim() || undefined, lockHours: Number(form.lock.value) }));
       await backup();
       $("take").hidden = true;
       show("mine");
@@ -159,14 +161,26 @@ function card(r) {
   if (r.lock_b_tx?.txid) links.append(txLink(t.chain_b, r.lock_b_tx.txid, "seller's lock"), " · ");
   if (r.claim_tx?.txid) links.append(txLink(t.chain_b, r.claim_tx.txid, "collected"), " · ");
   if (r.payout_txid) links.append(txLink(t.chain_a, r.payout_txid, "payout to seller"), " · ");
+  if (r.cancel_txid) links.append(txLink(t.chain_a, r.cancel_txid, "payment returned"), " · ");
   links.append(`listing ${r.id}`);
   c.append(links);
   if (r.refund_time && !FINAL.includes(r.phase)) c.append(el("p", { className: "small", textContent: `If it stops here, your refund becomes valid about ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}.` }));
-  if (r.role === "taker" && r.phase === "taken") c.append(el("p", { className: "small", textContent: "When the seller locks their coins this page collects them for you. Keep it open, or come back within a few hours of the seller's answer: the collection has to happen within about nine hours of it." }));
+  if (r.role === "taker" && r.phase === "taken") c.append(el("p", { className: "small", textContent: "When the seller locks their coins this page collects them for you. Keep it open, or come back within an hour or two of the seller's answer: the collection has to happen within about five hours of it." }));
   const actions = el("p", {});
   if (r.refund_tx) {
     const b = el("button", { textContent: "Save safety file" });
     b.addEventListener("click", () => download(`lazswap-safety-${r.id}.json`, flow.safetyFile(r)));
+    actions.append(b, " ");
+  }
+  if (r.role === "seller" && r.phase === "taken") {
+    // Turning a buyer down signs their payment straight back to them; the listing opens again.
+    const b = el("button", { textContent: "Decline this buyer (their payment goes back to them now)" });
+    b.addEventListener("click", async () => {
+      if (!confirm("Decline this buyer? Their payment is signed back to them and you will not be able to swap with them.")) return;
+      b.disabled = true;
+      try { await exclusive(r.id, async () => flow.decline(await store.get(`swap/${r.id}`))); await backup(); } catch (e) { status(e.message, true); }
+      drawMine();
+    });
     actions.append(b, " ");
   }
   if (r.role === "seller" && !["taken", "locking", "locked"].includes(r.phase)) {
@@ -268,6 +282,12 @@ new MutationObserver(gate).observe(document.getElementById("board"), { childList
 try {
   if (!navigator.locks || !crypto?.subtle) throw new Error("it needs a current browser (Web Locks and Web Crypto)");
   serverOpen = await api("GET", "/api/health").then((h) => !!h.open, () => false);
+  // Which release this page is: its id is the SHA-256 of the release's file list, published
+  // with it (scripts/release.sh); scripts/verify-live.mjs checks the site serves those files.
+  fetch("/app/release.json", { cache: "no-store" }).then((r) => r.json()).then(({ commit, release }) => {
+    if (!/^[0-9a-f]{12}$/.test(commit) || !/^[0-9a-f]{64}$/.test(release)) return;
+    Object.assign($("release"), { textContent: `Release ${release.slice(0, 12)}`, title: `release ${release}, commit ${commit}`, href: `https://github.com/AwokenLazarus/LazSwap/releases?q=${release.slice(0, 12)}` });
+  }).catch(() => {});
   const swap = await loadSwap("/app/lazswap.wasm");
   const verifySpend = verifier(swap);
   flow = new Flow({ swap, chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) }, api, store });

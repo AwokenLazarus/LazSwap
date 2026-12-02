@@ -121,7 +121,9 @@ test("a swap runs through the server, and the watchtower pays the seller", async
   // The buyer is told its turn has come, once, and its address is dropped too.
   assert.equal(env.mails.length, 2);
   assert.equal(env.mails[1].to, "buyer@example.org");
-  assert.match(env.mails[1].text, /within the next 8 hours/);
+  assert.match(env.mails[1].text, /within the next 5 hours/);
+  // The seller was told how long it has: the buyer's 48 hours less the 20 it must leave.
+  assert.match(env.mails[0].text, /within the next 28 hours, to complete it or decline it/);
   assert.match(env.mails[1].text, /never asks for keys/);
   assert.equal(await env.store.get("email", `${id}/taker`), null);
   assert.equal(JSON.stringify(await get(env, `/api/listings/${id}/swap`, SELLER_TOKEN)).includes("example.org"), false, "neither party sees the other's email");
@@ -724,8 +726,8 @@ test("what a request must look like: hex, tokens, terms, paths", async () => {
   assert.equal(kept.funded, false);
   assert.equal(kept.status, "unfunded");
   // Both pairs are accepted.
-  const other = swap({ op: "seller_new", terms: { ...terms, chain_a: "xbt", chain_b: "btc" }, seed: key(22), recv_a: addr(1).script, refund_b: addr(2).script });
-  await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, chain_a: "xbt", chain_b: "btc" }, listing: other.listing, deposit_pubkey: other.deposit_pubkey, deposit_proof: other.deposit_proof, deposit_sats: other.deposit_sats }, ip(n++));
+  const other = swap({ op: "seller_new", terms: { ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 30_000 }, seed: key(22), recv_a: addr(1).script, refund_b: addr(2).script });
+  await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 30_000 }, listing: other.listing, deposit_pubkey: other.deposit_pubkey, deposit_proof: other.deposit_proof, deposit_sats: other.deposit_sats }, ip(n++));
 
   // A token is 32 to 128 characters; anything else is nobody.
   const id = made.id;
@@ -1284,4 +1286,16 @@ test("a seller that declines signs the buyer's payment back; the buyer finds it 
   await post(env, `/api/listings/${id}/take`, two.request);
   assert.equal((await get(env, `/api/listings/${id}/swap`, TAKER_TOKEN)).status, "declined");
   assert.equal((await get(env, `/api/listings/${id}/swap`, "u".repeat(40))).status, "taken");
+});
+
+test("while LazSwap is a beta a listing carries at most 0.01 BTC and 3 XBT", async () => {
+  const env = world();
+  const try_ = async (t) => {
+    const seller = swap({ op: "seller_new", terms: t, seed: key(41), recv_a: addr(1).script, refund_b: addr(2).script });
+    return post(env, "/api/listings", { terms: t, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) });
+  };
+  assert.ok((await try_({ ...terms, amount_a: 1_000_000, amount_b: 300_000_000 })).id, "exactly at both caps");
+  await assert.rejects(try_({ ...terms, amount_a: 1_000_001 }), (e) => e.status === 400 && /0.01 BTC/.test(e.message));
+  await assert.rejects(try_({ ...terms, amount_b: 300_000_001 }), (e) => e.status === 400 && /3 XBT/.test(e.message));
+  await assert.rejects(try_({ ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 1_000_001 }), (e) => e.status === 400 && /0.01 BTC/.test(e.message));
 });
