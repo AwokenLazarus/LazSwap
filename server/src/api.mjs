@@ -400,6 +400,15 @@ export async function handle(env, method, path, body, ip = "local", token = null
     const now = env.now();
     return { now, open: !!env.open, watch_age: last ? now - last.updated : null, watch: last?.report || null };
   }
+  // A market price for the Sell form's suggestion: XBT in BTC from the exchange (env.price). Only
+  // a hint shown to sellers; no swap depends on it.
+  if (parts.length === 1 && parts[0] === "price" && method === "GET") {
+    let p;
+    try { p = env.price ? await env.price() : null; } catch { p = null; }
+    const ok = (v) => Number.isFinite(v) && v > 0 && v < 1;
+    if (!p || !ok(p.bid) || !ok(p.ask) || p.ask < p.bid) throw new HttpError(503, "no market price right now");
+    return { pair: "XBT/BTC", bid: p.bid, ask: p.ask, mid: (p.bid + p.ask) / 2, last: ok(p.last) ? p.last : null, source: p.source, at: env.now() };
+  }
   if (parts.length === 1 && parts[0] === "refunds" && method === "POST") return leaveRefund(env, body, ip);
   if (parts[0] !== "listings") throw new HttpError(404, "not found");
   if (parts.length === 1 && method === "GET") {

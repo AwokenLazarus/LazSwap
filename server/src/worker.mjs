@@ -24,6 +24,13 @@ async function environment(env) {
     // The most one listing may carry while LazSwap is a beta.
     cap: BETA_CAP,
     operatorHash: env.OPERATOR_HASH || null,
+    // NonKYC's public XBT/BTC ticker (no key): best bid, best ask, last trade.
+    price: async () => {
+      const r = await fetch("https://api.nonkyc.io/api/v2/market/getbysymbol/XBT_BTC", { signal: AbortSignal.timeout(5000), cf: { cacheTtl: 60 } });
+      if (!r.ok) throw new Error(`price HTTP ${r.status}`);
+      const t = await r.json();
+      return { bid: Number(t.bestBid), ask: Number(t.bestAsk), last: Number(t.lastPrice), source: "NonKYC" };
+    },
     mail: async (to, subject, text) => {
       if (!env.SMTP_TOKEN) throw new Error("mail is not set up");
       await sendMail({ host: env.SMTP_HOST, port: env.SMTP_PORT, user: env.SMTP_USER, token: env.SMTP_TOKEN, to, subject, text });
@@ -37,8 +44,7 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 });
 
 // Public reads served from Cloudflare's cache, and for how long.
-const CACHED = ["/api/health", "/api/listings"];
-const CACHE_SECS = 10;
+const CACHED = { "/api/health": 10, "/api/listings": 10, "/api/price": 60 };
 
 export default {
   async fetch(request, env, ctx) {
@@ -46,7 +52,7 @@ export default {
     // The two public reads anyone may repeat (the board and the health report) are served from
     // Cloudflare's cache for a few seconds: a flood of them costs no database reads (audit
     // 2026-12-02, H3). Nothing private is ever cached: both are the same for every caller.
-    const cacheable = request.method === "GET" && CACHED.includes(url.pathname);
+    const cacheable = request.method === "GET" && Object.hasOwn(CACHED, url.pathname);
     if (cacheable) {
       const hit = await caches.default.match(request);
       if (hit) return hit;
@@ -78,7 +84,7 @@ export default {
       }
       const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"), request.headers.get("x-lazswap-operator"));
       if (cacheable) {
-        const shared = new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json", "cache-control": `public, max-age=${CACHE_SECS}`, "x-content-type-options": "nosniff" } });
+        const shared = new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json", "cache-control": `public, max-age=${CACHED[url.pathname]}`, "x-content-type-options": "nosniff" } });
         ctx?.waitUntil(caches.default.put(request, shared.clone()));
         return shared;
       }

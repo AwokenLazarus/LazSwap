@@ -1372,3 +1372,18 @@ test("with as many swaps in flight as the watchtower is asked to carry, new hold
   await env.store.put("listing", "busy0", "done", { updated: env.clock });
   assert.ok((await reserveAs(env, id, await sha("q".repeat(40)))).reserved_until > env.clock);
 });
+
+test("the price route passes a sane market price on and refuses a broken one", async () => {
+  const env = world();
+  await assert.rejects(get(env, "/api/price"), (e) => e.status === 503);
+  env.price = async () => ({ bid: 0.0028, ask: 0.0029, last: 0.00285, source: "test" });
+  const p = await get(env, "/api/price");
+  assert.equal(p.mid, 0.00285);
+  assert.equal(p.last, 0.00285);
+  for (const bad of [{ bid: 0, ask: 0.003 }, { bid: 0.003, ask: 0.002 }, { bid: NaN, ask: 0.003 }, { bid: 2, ask: 3 }]) {
+    env.price = async () => bad;
+    await assert.rejects(get(env, "/api/price"), (e) => e.status === 503);
+  }
+  env.price = async () => { throw new Error("down"); };
+  await assert.rejects(get(env, "/api/price"), (e) => e.status === 503);
+});

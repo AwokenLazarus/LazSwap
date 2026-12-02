@@ -35,56 +35,142 @@
   <p id="status" class="status" role="status">Loading…</p>
 
   <section id="tab-board">
-    <h1>Listings</h1>
-    <p class="lead">People selling XBT or BTC. Take one, pay from your own wallet, and receive the other coin at your own address. Swaps between users are free.</p>
+    <h1>Swap XBT and BTC</h1>
+    <p class="lead">Directly with another person. No account, no fee, and nobody in the middle holds your coins.</p>
+
+    <ol class="journey" aria-label="How a swap goes">
+      <li><span class="j-n">1</span><b>Pick a listing</b><span class="j-t">now</span></li>
+      <li><span class="j-n">2</span><b>Pay from your wallet</b><span class="j-t">~20–30 min to confirm</span></li>
+      <li><span class="j-n">3</span><b>Seller locks their coins</b><span class="j-t">minutes to a few hours</span></li>
+      <li><span class="j-n">4</span><b>Your page collects</b><span class="j-t">~30 min, then done</span></li>
+    </ol>
+    <p class="safety"><span class="ico" aria-hidden="true">↺</span> Seller never answers? Your payment comes back to you automatically after <b>24 or 48 h</b>, whichever you choose.</p>
+
     <div id="board"><p class="lead">Loading the listings…</p></div>
     <div id="take" hidden></div>
   </section>
 
   <section id="tab-sell" hidden>
     <h1>Sell</h1>
-    <p class="lead">Post a listing and fund it. When a buyer pays, come back once for about a minute. LazSwap then sends your payment when the buyer collects; look in again within a day to see that it arrived.</p>
+    <p class="lead">Post a listing, fund it, and get paid when a buyer collects.</p>
     <form id="sell-form" autocomplete="off">
-      <label>I am selling
-        <select name="sell"><option value="xbt">XBT</option><option value="btc">BTC</option></select>
-      </label>
-      <label>Amount to sell <input name="amount" inputmode="decimal" placeholder="0.05" required></label>
-      <label>Amount I want for it, in the other coin <input name="want" inputmode="decimal" placeholder="0.0002" required></label>
-      <label>Pay me at (address for the coin I receive) <input name="receive" placeholder="bc1…" required spellcheck="false"></label>
-      <label>Refund address (for the coin I am selling) <input name="refund" placeholder="bc1…" required spellcheck="false"></label>
-      <p class="hint">XBT and BTC addresses look the same. Use an address from a wallet on the right chain for each. Only addresses starting with bc1 are accepted.</p>
-      <label>Email me when a buyer pays (optional) <input name="email" type="email" placeholder="you@example.org" autocomplete="off" spellcheck="false"></label>
-      <p class="hint">Used for that one message and then deleted. It is never shown to the buyer or on the board. Without it, check back here yourself: a buyer's payment waits two days for you.</p>
+      <fieldset class="seg" aria-label="What are you selling?">
+        <legend>I am selling</legend>
+        <label><input type="radio" name="sell" value="xbt" checked><span class="coin xbt">XBT</span></label>
+        <label><input type="radio" name="sell" value="btc"><span class="coin btc">BTC</span></label>
+      </fieldset>
+
+      <div class="trade">
+        <div class="side">
+          <p class="side-h">You sell</p>
+          <label class="amt"><span class="sr">Amount to sell</span><input name="amount" inputmode="decimal" placeholder="1" required><span class="coin xbt" data-coin="sell">XBT</span></label>
+        </div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="side">
+          <p class="side-h">You get</p>
+          <label class="amt"><span class="sr">Amount you want for it</span><input name="want" inputmode="decimal" placeholder="0.0028" required><span class="coin btc" data-coin="get">BTC</span></label>
+        </div>
+      </div>
+
+      <div class="pricing" id="pricing">
+        <p class="market" id="market">Looking up the market price…</p>
+        <div class="chips" id="price-chips" role="group" aria-label="Set your price against the market">
+          <button type="button" data-pct="-5">−5%</button>
+          <button type="button" data-pct="-2">−2%</button>
+          <button type="button" data-pct="0">Market</button>
+          <button type="button" data-pct="2">+2%</button>
+          <button type="button" data-pct="5">+5%</button>
+        </div>
+        <p class="your-price" id="your-price"></p>
+      </div>
+
+      <div class="addr-grid">
+        <label class="addr" data-coin="sell">
+          <span class="addr-h"><span class="coin xbt" data-coin="sell">XBT</span> Your XBT address</span>
+          <input name="refund" placeholder="bc1…" required spellcheck="false">
+          <span class="addr-why">Your coins come back here if you cancel or the swap stops.</span>
+        </label>
+        <label class="addr" data-coin="get">
+          <span class="addr-h"><span class="coin btc" data-coin="get">BTC</span> Your BTC address</span>
+          <input name="receive" placeholder="bc1…" required spellcheck="false">
+          <span class="addr-why">You get paid here.</span>
+        </label>
+      </div>
+      <p class="hint warn-hint">XBT and BTC addresses both start with <code>bc1</code> and look alike. Copy each one from the matching wallet.</p>
+
+      <label>Email me when a buyer pays <span class="opt">optional</span> <input name="email" type="email" placeholder="you@example.org" autocomplete="off" spellcheck="false"></label>
+      <p class="hint">Used for that one message, then deleted. Without it, check back here: once a buyer pays, you have at least a few hours to come back.</p>
       <button type="submit" class="primary">Post listing</button>
       <p id="sell-out" class="out"></p>
     </form>
+
+    <h2>After you post</h2>
+    <ol class="journey" aria-label="How selling goes">
+      <li><span class="j-n">1</span><b>Fund the listing</b><span class="j-t">send to the deposit address</span></li>
+      <li><span class="j-n">2</span><b>On the board</b><span class="j-t">after it confirms</span></li>
+      <li><span class="j-n">3</span><b>A buyer pays: come back once</b><span class="j-t">your page locks your coins in ~1 min</span></li>
+      <li><span class="j-n">4</span><b>You get paid</b><span class="j-t">when the buyer collects, usually within an hour</span></li>
+    </ol>
   </section>
 
   <section id="tab-mine" hidden>
     <h1>My swaps</h1>
-    <p class="lead">Everything here lives in this browser only. Save a backup before you send coins: without it, clearing this browser's data loses access to a swap in progress.</p>
+    <p class="lead">Your swaps live in this browser. Keep this tab open while a swap runs, and keep the backup file it saves.</p>
     <p><button id="export">Save backup of all swaps</button> <label class="filebtn">Restore from backup <input type="file" id="import" accept="application/json"></label></p>
     <div id="mine"></div>
   </section>
 
   <section id="tab-how" hidden>
     <h1>How it works</h1>
-    <ol class="steps">
-      <li><b>A seller posts a listing</b>and sends the coins to a deposit address whose key exists only in the seller's browser.</li>
-      <li><b>A buyer takes it</b>and pays from any wallet into a lock that only the two of them can open together, or the buyer alone after a waiting time the buyer chooses (24 or 48 hours).</li>
-      <li><b>The seller comes back once.</b>The page checks the buyer's payment on chain, locks the seller's coins the same way, and signs. (The Lazarus bot, which sells too, can instead decline a buyer it will not trade with, which signs the payment straight back to them.)</li>
-      <li><b>The buyer's page collects</b>the seller's coins. Doing so reveals what releases the buyer's payment to the seller, which LazSwap then delivers.</li>
-      <li><b>If either side stops,</b>each gets their own coins back after a waiting time. Refunds are signed in advance; LazSwap's server sends them, and so does your own page whenever it is open.</li>
-    </ol>
-    <p>LazSwap never holds a key or a coin. It keeps the board, passes messages, and publishes transactions that the two parties signed and that can only pay their own addresses.</p>
-    <h2>Before you use it</h2>
-    <ul class="how">
-      <li>This is a beta. Use small amounts.</li>
-      <li>Send exactly the amount shown, from a wallet you control. A payment of another size cannot be used and comes back only after the waiting time.</li>
-      <li>If your coins are older than the split between XBT and BTC and you have never moved them, split them first: a payment made with such coins can be repeated on the other chain.</li>
-      <li>A buyer whose seller never answers waits the time they chose, 24 or 48 hours, for the payment to come back.</li>
-      <li>Keep the backup file the page saves for you. It is the only copy of your swap outside this browser, and some browsers clear a site's storage after a week without a visit.</li>
-      <li>LazSwap's server cannot take your coins, but your swap relies on something being awake inside its time windows: the server, or your own page. Do not leave a swap unattended for longer than the page says.</li>
+    <p class="lead">Both sides lock their coins so that neither can run off. Here is a buyer paying BTC for XBT.</p>
+
+    <div class="diagram" aria-label="Swap diagram">
+      <div class="lane-h"><span>Buyer</span><span></span><span>Seller</span></div>
+      <div class="d-row">
+        <div class="d-box"><span class="coin btc">BTC</span> Pays into a lock</div>
+        <div class="d-mid"><span class="lock" aria-hidden="true"></span><span class="d-t">0 min</span></div>
+        <div class="d-box dim">Waits</div>
+      </div>
+      <div class="d-row">
+        <div class="d-box dim">Payment confirms</div>
+        <div class="d-mid"><span class="d-t">~20–30 min</span></div>
+        <div class="d-box dim">Gets told</div>
+      </div>
+      <div class="d-row">
+        <div class="d-box dim">Waits</div>
+        <div class="d-mid"><span class="lock" aria-hidden="true"></span><span class="d-t">minutes–hours</span></div>
+        <div class="d-box"><span class="coin xbt">XBT</span> Locks for the buyer</div>
+      </div>
+      <div class="d-row">
+        <div class="d-box good"><span class="coin xbt">XBT</span> Collects</div>
+        <div class="d-mid"><span class="key" aria-hidden="true"></span><span class="d-t">~30 min</span></div>
+        <div class="d-box good"><span class="coin btc">BTC</span> Gets paid</div>
+      </div>
+      <p class="d-note">Collecting reveals the key that releases the buyer's payment to the seller. One can't happen without the other.</p>
+    </div>
+
+    <h2>If something stops</h2>
+    <div class="fallbacks">
+      <div class="fb"><span class="fb-t">24 or 48 h</span><b>The seller never locks</b>The buyer's payment returns to the buyer's refund address.</div>
+      <div class="fb"><span class="fb-t">8 h</span><b>The buyer never collects</b>The seller's coins return to the seller's refund address.</div>
+      <div class="fb"><span class="fb-t">~1 h</span><b>The seller declines</b>The buyer's payment is signed straight back.</div>
+    </div>
+    <p class="small">Refunds are signed before anyone pays. LazSwap's server sends them on time, and so does your page whenever it is open.</p>
+
+    <h2>Which address goes where</h2>
+    <div class="addr-map">
+      <div><span class="coin xbt">XBT</span> address <span class="small">from an XBT wallet: XBT you <b>receive</b>, or XBT refunded to you</span></div>
+      <div><span class="coin btc">BTC</span> address <span class="small">from a BTC wallet: BTC you <b>receive</b>, or BTC refunded to you</span></div>
+    </div>
+    <p class="small">Both start with <code>bc1</code>. The page can't tell them apart, so take each from the right wallet.</p>
+
+    <h2>Good to know</h2>
+    <ul class="checks">
+      <li><b>Beta.</b> Up to 3 XBT or 0.01 BTC a listing.</li>
+      <li><b>Pay the exact amount</b> in one payment, and don't speed it up or replace it afterwards.</li>
+      <li><b>Keep the backup file.</b> It's the only copy of your swap outside this browser.</li>
+      <li><b>Old, never-moved coins</b> from before XBT split from BTC: split them first, or the payment can be replayed on the other chain.</li>
+      <li><b>LazSwap never holds a key or a coin.</b> It runs the board, passes messages, and sends transactions both of you already signed.</li>
     </ul>
   </section>
 </main>
