@@ -15,14 +15,23 @@ use crate::swap2;
 use crate::swap2::ServiceFee;
 use crate::wallet::{self, Utxo};
 
-/// How long the taker's coin stays locked if the seller never answers.
-pub const TAKER_LOCK_SECS: u32 = 48 * 3600;
+/// The longest the taker's coin may stay locked if the seller never answers, and the period
+/// used when the taker does not choose.
+pub const TAKER_LOCK_SECS: u32 = TAKER_LOCK_MAX_SECS;
+pub const TAKER_LOCK_MAX_SECS: u32 = 48 * 3600;
+/// The shortest the taker may choose: the seller's own windows ([`SELLER_MIN_LEFT_SECS`]) plus
+/// two hours for the seller to answer. A seller that is always online (the Lazarus bot) answers
+/// in minutes; one that is not should be given longer.
+pub const TAKER_LOCK_MIN_SECS: u32 = 22 * 3600;
 /// The seller does not join a swap whose taker lock has less than this left. With
-/// [`SELLER_LOCK_SECS`] it leaves at least 18 hours, measured on two different chains' clocks
-/// and at fees fixed in advance, to get the seller paid after the taker has collected.
-pub const SELLER_MIN_LEFT_SECS: u32 = 30 * 3600;
+/// [`SELLER_LOCK_SECS`] it leaves at least 12 hours between the two refund times. A taker that
+/// collects as late as it may, on a chain whose clock a miner has pushed two hours ahead, leaves
+/// the seller 9 of them to get its payout confirmed (model/timing.qnt), at fees fixed in
+/// advance with the payout's fee ladder. Over the 30 days to 2026-12-01 the XBT chain's longest
+/// gap between blocks was 89 minutes and its slowest three confirmations took two hours.
+pub const SELLER_MIN_LEFT_SECS: u32 = 20 * 3600;
 /// How long the taker has to collect once the seller has locked.
-pub const SELLER_LOCK_SECS: u32 = 12 * 3600;
+pub const SELLER_LOCK_SECS: u32 = 8 * 3600;
 /// The taker does not collect with less than this left: its claim shows the secret, and a
 /// claim that loses the race against the seller's refund would give the secret away for
 /// nothing. Miners may stamp blocks up to two hours ahead, so the margin is above that.
@@ -152,6 +161,10 @@ pub struct Take {
     /// The same for the payout at each higher fee of the ladder ([`PAYOUT_BUMPS`]).
     #[serde(default)]
     pub claim_a_bumps: Vec<Esig>,
+    /// Where lock A goes back to: lets a seller that declines this taker sign the coin straight
+    /// back ([`Seller::decline`]) instead of leaving it locked until the refund time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund_a: Option<ScriptBuf>,
 }
 
 /// Seller to taker, once the seller's lock is published.
@@ -217,6 +230,16 @@ fn coin_a(terms: &Terms, kt: &[u8; 33], listing: &Listing, refund_a_time: u32, l
     let claim = swap2::claim_tx(lock_a_tx, &script, listing.recv_a.clone(), terms.fee_rate_a, terms.service_fee()?.as_ref())?;
     let hash = terms.chain_a.sighash_p2wsh(&claim, &script, value)?;
     Ok((script, claim, hash))
+}
+
+/// Lock A paid back to the taker through both keys, and what a signature on that signs. Takes
+/// whatever amount the lock holds: a payment of the wrong size comes back too.
+fn cancel_a(terms: &Terms, kt: &[u8; 33], ks: &[u8; 33], refund_a_time: u32, refund_a: &ScriptBuf, lock_a_tx: &Transaction) -> Result<(ScriptBuf, Transaction, [u8; 32]), Error> {
+    let script = swap2::lock_script(kt, ks, kt, refund_a_time);
+    let (_, value) = swap2::locked(lock_a_tx, &script).map_err(|_| Error::Refused("no lock A in that transaction"))?;
+    let tx = swap2::claim_tx(lock_a_tx, &script, refund_a.clone(), terms.fee_rate_a, None)?;
+    let hash = terms.chain_a.sighash_p2wsh(&tx, &script, value)?;
+    Ok((script, tx, hash))
 }
 
 /// The payout of lock A at each higher fee of the ladder, with what a signature on it signs.
@@ -289,13 +312,23 @@ impl Taker {
     /// both chains' latest blocks. `kt` and `y` must be new random values for every swap: `y`
     /// becomes public when the swap completes.
     pub fn new(terms: Terms, kt: [u8; 32], y: [u8; 32], listing: Listing, recv_b: ScriptBuf, refund_a: ScriptBuf, now: u32) -> Result<Self, Error> {
+        Self::with_lock(terms, kt, y, listing, recv_b, refund_a, now, TAKER_LOCK_SECS)
+    }
+
+    /// As [`Taker::new`], with the taker's own choice of how long its coin stays locked if the
+    /// seller never answers: from [`TAKER_LOCK_MIN_SECS`] to [`TAKER_LOCK_MAX_SECS`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_lock(terms: Terms, kt: [u8; 32], y: [u8; 32], listing: Listing, recv_b: ScriptBuf, refund_a: ScriptBuf, now: u32, lock_secs: u32) -> Result<Self, Error> {
+        if !(TAKER_LOCK_MIN_SECS..=TAKER_LOCK_MAX_SECS).contains(&lock_secs) {
+            return Err(Error::Terms("the lock period is out of range"));
+        }
         sign::check_pubkey(&listing.ks).map_err(|_| Error::Refused("the seller's key"))?;
         pay_to(&listing.recv_a, "the seller's address")?;
         pay_to(&recv_b, "the receiving address")?;
         pay_to(&refund_a, "the refund address")?;
         sign::pubkey(&y)?;
         terms.validate()?;
-        let refund_a_time = now.checked_add(TAKER_LOCK_SECS).filter(|t| is_time(now) && is_time(*t)).ok_or(Error::TooLate("not a time"))?;
+        let refund_a_time = now.checked_add(lock_secs).filter(|t| is_time(now) && is_time(*t)).ok_or(Error::TooLate("not a time"))?;
         Ok(Taker { terms, kt, y, listing, recv_b, refund_a, refund_a_time })
     }
 
@@ -321,7 +354,7 @@ impl Taker {
             claim_a_bumps.push(Esig(ecdsa_adaptor::encrypt(&self.kt, &y, &hash, None)?));
         }
         let refund = self.refund(lock_a_tx)?;
-        let take = Take { kt, y, recv_b: self.recv_b.clone(), refund_a_time: self.refund_a_time, lock_a_tx: lock_a_tx.clone(), claim_a_esig: Esig(esig), claim_a_bumps };
+        let take = Take { kt, y, recv_b: self.recv_b.clone(), refund_a_time: self.refund_a_time, lock_a_tx: lock_a_tx.clone(), claim_a_esig: Esig(esig), claim_a_bumps, refund_a: Some(self.refund_a.clone()) };
         Ok((take, refund))
     }
 
@@ -335,6 +368,17 @@ impl Taker {
         let hash = self.terms.chain_a.sighash_p2wsh(&refund, &script, value)?;
         refund.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::refund_witness(&self.terms.chain_a.sign(&self.kt, &hash)?, &script);
         Ok(refund)
+    }
+
+    /// The seller declined and signed lock A back ([`Seller::decline`]): adds the taker's own
+    /// signature. The result returns the coin to the refund address now, with no waiting.
+    pub fn cancel(&self, lock_a_tx: &Transaction, sig_s: &[u8]) -> Result<Transaction, Error> {
+        let kt = sign::pubkey(&self.kt)?;
+        let (script, mut tx, hash) = cancel_a(&self.terms, &kt, &self.listing.ks, self.refund_a_time, &self.refund_a, lock_a_tx)?;
+        self.terms.chain_a.verify(&self.listing.ks, &hash, sig_s).map_err(|_| Error::Refused("the seller's signature"))?;
+        let sig_t = self.terms.chain_a.sign(&self.kt, &hash)?;
+        tx.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::claim_witness(&sig_t, sig_s, &script);
+        Ok(tx)
     }
 
     /// Takes the seller's lock, which the caller has seen confirmed. Returns the transaction
@@ -379,6 +423,10 @@ pub struct Seller {
     /// Set once the seller has locked for a taker. One listing, one swap.
     #[serde(default)]
     locked: bool,
+    /// Takers' payments this seller has signed back ([`Seller::decline`]). It never locks for
+    /// one of these: the taker could then have both its coin back and the seller's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    declined: Vec<bitcoin::Txid>,
 }
 
 impl Seller {
@@ -387,7 +435,7 @@ impl Seller {
         pay_to(&refund_b, "the refund address")?;
         sign::pubkey(&ks)?;
         terms.validate()?;
-        Ok(Seller { terms, ks, recv_a, refund_b, locked: false })
+        Ok(Seller { terms, ks, recv_a, refund_b, locked: false, declined: Vec::new() })
     }
 
     pub fn listing(&self) -> Result<Listing, Error> {
@@ -400,6 +448,9 @@ impl Seller {
     pub fn lock(&mut self, take: &Take, deposit_key: &[u8; 32], utxos: &[Utxo], now: u32) -> Result<SellerVisit, Error> {
         if self.locked {
             return Err(Error::AlreadyLocked);
+        }
+        if self.declined.contains(&take.lock_a_tx.compute_txid()) {
+            return Err(Error::Refused("this seller has signed that payment back"));
         }
         if !is_time(now) || !is_time(take.refund_a_time) || take.refund_a_time < now.saturating_add(SELLER_MIN_LEFT_SECS) {
             return Err(Error::TooLate("the taker's lock runs out too soon"));
@@ -447,6 +498,27 @@ impl Seller {
         };
         self.locked = true;
         Ok(SellerVisit { locked: Locked { refund_b_time, lock_b_tx: lock_b_tx.clone(), claim_b_esig }, lock_b_tx, finisher, refund_b_tx })
+    }
+}
+
+impl Seller {
+    /// Declines a taker that has paid, by signing its payment straight back to it (the 2-of-2
+    /// path of lock A, to the refund address the take names). The caller must save the seller
+    /// (which now remembers the payment) BEFORE handing the signature out: a seller that signs a
+    /// payment back must never lock for it. Refused once this seller has locked.
+    pub fn decline(&mut self, take: &Take) -> Result<Vec<u8>, Error> {
+        if self.locked {
+            return Err(Error::AlreadyLocked);
+        }
+        let refund_a = take.refund_a.as_ref().ok_or(Error::Refused("the take names no refund address"))?;
+        pay_to(refund_a, "the taker's refund address")?;
+        sign::check_pubkey(&take.kt).map_err(|_| Error::Refused("the taker's key"))?;
+        let (_, _, hash) = cancel_a(&self.terms, &take.kt, &sign::pubkey(&self.ks)?, take.refund_a_time, refund_a, &take.lock_a_tx)?;
+        let txid = take.lock_a_tx.compute_txid();
+        if !self.declined.contains(&txid) {
+            self.declined.push(txid);
+        }
+        Ok(self.terms.chain_a.sign(&self.ks, &hash)?)
     }
 }
 
@@ -515,6 +587,19 @@ pub fn check_take(terms: &Terms, listing: &Listing, take: &Take, now: u32) -> Re
     ecdsa_adaptor::verify(&take.claim_a_esig.0, &take.kt, &hash, &take.y).map_err(|_| Error::Refused("the taker's signature"))?;
     check_bumps(terms, &script, listing, take)?;
     Ok(script.to_p2wsh())
+}
+
+/// What anyone can check of a seller's decline from public data: that `sig_s` is the seller's
+/// signature on lock A paid back to the refund address the take names. The server runs this
+/// before it hands the signature to the taker. Returns the cancel's transaction id.
+pub fn check_cancel(terms: &Terms, listing: &Listing, take: &Take, sig_s: &[u8]) -> Result<bitcoin::Txid, Error> {
+    terms.validate()?;
+    let refund_a = take.refund_a.as_ref().ok_or(Error::Refused("the take names no refund address"))?;
+    pay_to(refund_a, "the taker's refund address")?;
+    sign::check_pubkey(&take.kt).map_err(|_| Error::Refused("the taker's key"))?;
+    let (_, tx, hash) = cancel_a(terms, &take.kt, &listing.ks, take.refund_a_time, refund_a, &take.lock_a_tx)?;
+    terms.chain_a.verify(&listing.ks, &hash, sig_s).map_err(|_| Error::Refused("the seller's signature"))?;
+    Ok(tx.compute_txid())
 }
 
 /// What anyone can check of a seller's visit from public data: the lock it names, the

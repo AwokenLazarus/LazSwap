@@ -1,7 +1,7 @@
 // Every reachable state of timing.qnt, breadth first: a transcription of its actions, for the
 // same reason as explore.mjs (the simulator samples, and misses narrow schedules).
 //   node timing.mjs
-const TB = 12, TA = 30, END = 40;
+const TB = 8, TA = 20, END = 30;
 export const CONFIGS = {
   taker_skew2_delay0:   { HONEST_T: true,  HONEST_S: false, MARGIN: 3, SKEW: 2, DELAY_B: 0,  DELAY_A: 1 },
   taker_skew2_delay1:   { HONEST_T: true,  HONEST_S: false, MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 1 },
@@ -9,11 +9,11 @@ export const CONFIGS = {
   taker_skew0_delay2:   { HONEST_T: true,  HONEST_S: false, MARGIN: 3, SKEW: 0, DELAY_B: 2,  DELAY_A: 1 },
   taker_skew0_delay3:   { HONEST_T: true,  HONEST_S: false, MARGIN: 3, SKEW: 0, DELAY_B: 3,  DELAY_A: 1 },
   taker_margin2_skew2:  { HONEST_T: true,  HONEST_S: false, MARGIN: 2, SKEW: 2, DELAY_B: 0,  DELAY_A: 1 },
-  seller_skew2_delay15: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 15 },
-  seller_skew2_delay16: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 16 },
-  seller_skew2_delay17: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 17 },
-  seller_skew0_delay17: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 0, DELAY_B: 1,  DELAY_A: 17 },
-  seller_skew0_delay18: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 0, DELAY_B: 1,  DELAY_A: 18 },
+  seller_skew2_delay9: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 9 },
+  seller_skew2_delay10: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 10 },
+  seller_skew2_delay11: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 2, DELAY_B: 1,  DELAY_A: 11 },
+  seller_skew0_delay11: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 0, DELAY_B: 1,  DELAY_A: 11 },
+  seller_skew0_delay12: { HONEST_T: false, HONEST_S: true,  MARGIN: 3, SKEW: 0, DELAY_B: 1,  DELAY_A: 12 },
 };
 const init = () => ({ time: 0, aheadA: 0, aheadB: 0, claimAt: -1, claimed: false, refundedB: false, payoutAt: -1, paid: false, refundedA: false });
 

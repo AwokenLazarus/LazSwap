@@ -229,6 +229,10 @@ async function notifyTaker(env, l) {
 // Either party reads the swap's messages with its token.
 async function swapView(env, id, token) {
   const l = await getListing(env, id);
+  // A taker the seller declined finds its signed way back here, whatever became of the listing.
+  for (const d of l.declines || []) {
+    if (await authed(token, d.taker_auth)) return { you: "taker", status: "declined", terms: l.terms, cancel_sig: d.cancel_sig, cancel_txid: d.cancel_txid, lock_a_txid: d.lock_a_txid };
+  }
   if (!l.swap) throw new HttpError(404, "not taken");
   const who = (await authed(token, l.auth)) ? "seller" : (await authed(token, l.swap.taker_auth)) ? "taker" : null;
   if (!who) throw new HttpError(403, "not your swap");
@@ -290,6 +294,35 @@ export async function keepRefund(env, l) {
   await env.store.put("refund", `${l.id}-${w.lock_a_txid.slice(0, 24)}`, "pending", { updated: env.now(), chain: l.terms.chain_a, tx: w.refund_a_tx, at: w.refund_a_time, spk: w.lock_a_script, lock: w.lock_a });
 }
 
+// The seller declines a taker that has paid, by signing the taker's payment straight back. The
+// signature is checked from public data, kept for that taker (its page completes the cancel
+// with its own signature), and the listing opens again. Only a seller that has not locked can
+// sign this: its page will never lock for a payment it signed back.
+const MAX_DECLINES = 20;
+async function decline(env, id, body, token) {
+  const l = await getListing(env, id);
+  if (!(await authed(token, l.auth))) throw new HttpError(403, "not your listing");
+  if (l.status !== "taken") throw new HttpError(409, `the listing is ${l.status}`);
+  const sig = hexUpTo(body?.cancel_sig, 73, "cancel_sig");
+  let checked;
+  try { checked = env.swap({ op: "cancel_check", terms: l.terms, listing: l.listing, take: l.swap.take, cancel_sig: sig }); } catch (e) { throw bad(`cancel: ${e.message}`); }
+  // The taker's timed refund stays with the watchtower all the same, in case the cancel is never sent.
+  if (!l.swap.refund_kept) await keepRefund(env, l);
+  l.declines = [...(l.declines || []), { taker_auth: l.swap.taker_auth, cancel_sig: sig, cancel_txid: checked.cancel_txid, lock_a_txid: l.swap.lock_a_txid, at: env.now() }].slice(-MAX_DECLINES);
+  l.swap = null;
+  await save(env, l, "open", "taken");
+  await notifyDeclined(env, l);
+  return {};
+}
+
+async function notifyDeclined(env, l) {
+  const e = await env.store.get("email", takerMail(l.id));
+  if (!e) return;
+  await env.store.delete("email", takerMail(l.id));
+  const text = `The seller of LazSwap listing ${l.id} could not take your payment and has signed it straight back to you.\n\nOpen LazSwap in the browser you took the listing with, and your page sends your coins back to your refund address at once:\nhttps://swap.lazarus-xbt.xyz/\n\nIf you do nothing, your payment still comes back by itself at its refund time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  try { await env.mail(e.email, "Your LazSwap payment is coming back", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+}
+
 // The seller's page found the take wanting. The listing opens again.
 async function reject(env, id, token) {
   const l = await getListing(env, id);
@@ -328,6 +361,7 @@ export async function handle(env, method, path, body, ip = "local", token = null
     if (parts[2] === "take") { await gate(env, operator); return take(env, id, body, ip); }
     if (parts[2] === "locked") return locked(env, id, body, token);
     if (parts[2] === "reject") return reject(env, id, token);
+    if (parts[2] === "decline") return decline(env, id, body, token);
   }
   throw new HttpError(404, "not found");
 }

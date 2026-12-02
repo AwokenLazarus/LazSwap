@@ -44,6 +44,23 @@ fn a_swap_through_the_json_function() {
     let take = ok(log, json!({"op": "taker_take", "state": taker["state"], "lock_a_tx": lock_a["hex"]}));
     assert_eq!(ok(log, json!({"op": "taker_refund", "state": taker["state"], "lock_a_tx": lock_a["hex"]}))["refund_a_tx"], take["refund_a_tx"]);
 
+    // A seller that declines signs the payment back; the taker sends it with no waiting, and
+    // that seller state will not lock for the payment afterwards.
+    let declined = ok(log, json!({"op": "seller_decline", "state": seller["state"], "take": take["take"]}));
+    let cancel = ok(log, json!({"op": "taker_cancel", "state": taker["state"], "lock_a_tx": lock_a["hex"], "cancel_sig": declined["cancel_sig"]}));
+    assert_eq!(cancel["txid"].as_str().unwrap().len(), 64);
+    let checked = ok(log, json!({"op": "cancel_check", "terms": terms2, "listing": seller["listing"], "take": take["take"], "cancel_sig": declined["cancel_sig"]}));
+    assert_eq!(checked["cancel_txid"], cancel["txid"], "the server sees the same cancel the taker sends");
+    let bad: Value = serde_json::from_str(&call(&json!({"op": "cancel_check", "terms": terms2, "listing": seller["listing"], "take": take["take"], "cancel_sig": "30440220".to_string() + &"11".repeat(32) + "0220" + &"22".repeat(32)}).to_string())).unwrap();
+    assert!(bad["error"].is_string(), "a signature that is not the seller's is refused");
+    let refused: Value = serde_json::from_str(&call(&json!({"op": "seller_lock", "state": declined["state"], "take": take["take"], "utxos": [{"txid": "dd".repeat(32), "vout": 1, "value": seller["deposit_sats"]}], "now": NOW + 600}).to_string())).unwrap();
+    assert!(refused["error"].as_str().unwrap().contains("signed that payment back"));
+    // The taker may choose how long its payment stays locked, within the range.
+    let short = ok(log, json!({"op": "taker_new", "terms": terms2, "seed": key(23), "listing": seller["listing"], "recv_b": f_dest["script"], "refund_a": f_refund["script"], "now": NOW, "lock_secs": 22 * 3600}));
+    assert_eq!(ok(log, json!({"op": "taker_take_time", "state": short["state"]}))["refund_a_time"], NOW + 22 * 3600);
+    let too_short: Value = serde_json::from_str(&call(&json!({"op": "taker_new", "terms": terms2, "seed": key(23), "listing": seller["listing"], "recv_b": f_dest["script"], "refund_a": f_refund["script"], "now": NOW, "lock_secs": 3600}).to_string())).unwrap();
+    assert!(too_short["error"].as_str().unwrap().contains("lock period"));
+
     let deposit = json!([{"txid": "dd".repeat(32), "vout": 1, "value": seller["deposit_sats"]}]);
     let back = ok(log, json!({"op": "seller_withdraw", "state": seller["state"], "utxos": deposit}));
     assert_eq!(back["txid"].as_str().unwrap().len(), 64, "an untaken listing's deposit can be taken back");

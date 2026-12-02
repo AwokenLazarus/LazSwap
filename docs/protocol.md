@@ -36,12 +36,13 @@ hash type `0x21` (unified sighash), the SHA-256 fork's `0x01`.
 1. **Listing.** S publishes `ks`, its address for coin A, the terms (`a`, `b`, two fee rates)
    and a signature of these by the deposit key.
 2. **Take.** T checks the terms, the fee rates against today's, the signature, and that the
-   deposit is confirmed. T sets `tA = now + 48 h` and pays lock A. At one confirmation T signs
-   and keeps refund A and sends S: `kt`, `Y`, `tA`, lock A, its address for coin B, and **σT**,
+   deposit is confirmed. T sets `tA = now + L`, `L` its own choice from 22 h to 48 h (48 h if
+   it does not choose), and pays lock A. At one confirmation T signs and keeps refund A and
+   sends S: `kt`, `Y`, `tA`, lock A, its addresses for coin B and for refund A, and **σT**,
    an adaptor signature by `kt`, encrypted to `Y`, on each version of payout A.
 3. **S's visit.** S checks from two of three explorers that lock A pays lock(`kt`, `ks`, `tA`)
-   exactly `a` with `CA` confirmations; that `now + 30 h ≤ tA ≤ now + 50 h`; that every σT
-   verifies, none missing or extra. S sets `tB = now + 12 h`, publishes lock B, signs refund B
+   exactly `a` with `CA` confirmations; that `now + 20 h ≤ tA ≤ now + 50 h`; that every σT
+   verifies, none missing or extra. S sets `tB = now + 8 h`, publishes lock B, signs refund B
    and its half **πS** of each payout A, and gives T **σS**, an adaptor signature by `ks` on
    claim B encrypted to `Y`. S leaves the *finisher* (payouts, πS, σT, σS, `Y`) and refund B
    with the server and keeps both.
@@ -58,7 +59,14 @@ hash type `0x21` (unified sighash), the SHA-256 fork's `0x01`.
    out, T's page looks to refund A before anything else, so no answer from the server or S
    can hold it waiting past `tA`. Once claim B is out T never refunds.
 
-`CA`, `CB` are 2 on the SHA-256 fork, 3 on XBT. `tA − tB ≥ 18 h` follows from step 3.
+`CA`, `CB` are 2 on the SHA-256 fork, 3 on XBT. `tA − tB ≥ 12 h` follows from step 3.
+
+**Decline**, instead of step 3. S signs with `ks` the spend of lock A through both keys to T's
+refund address, after recording lock A as declined, and never locks for it afterwards. The
+server checks the signature and hands it to T, whose page adds its own and publishes it: coin
+A is back at once, with no wait for `tA`. The Lazarus bot declines any take it has not locked
+for within an hour of lock A's confirmation. A seller who neither locks nor declines leaves T
+its refund at `tA`, as before.
 
 ## The property
 
@@ -74,11 +82,11 @@ with the finisher, then has until `tA` to confirm payout A.
 
 ## What it relies on
 
-- **[U1] Both chains keep making blocks.** If B stalls for 18 h while A runs, T can refund A
+- **[U1] Both chains keep making blocks.** If B stalls for 12 h while A runs, T can refund A
   and still claim B.
 - **[U2] Fees fixed up to 48 h earlier confirm in time** (`model/`): claim B within 3 h of
-  being sent, 1 h if chain B's clock has been pushed 2 h ahead; payout A within 18 h of the
-  claim, 16 h in that worst case, at its highest fee if need be. Pushing a clock takes six of
+  being sent, 1 h if chain B's clock has been pushed 2 h ahead; payout A within 12 h of the
+  claim, 10 h in that worst case, at its highest fee if need be. Pushing a clock takes six of
   a chain's last eleven blocks. Past that, the recipient's wallet can spend the output at a
   higher fee.
 - **[U3] Two of three explorers per chain tell the truth and answer,** and no reorg goes
@@ -99,6 +107,7 @@ with the finisher, then has until `tA` to confirm payout A.
 
 ## Not covered
 
-Delay: a seller who never answers costs T 48 h, a taker who never claims costs S 12 h, and the
+Delay: a seller who neither locks nor declines costs T its chosen `L` (22 h to 48 h), a taker
+who never claims costs S 8 h, and the
 taker holds a free option on the price from S's visit until `tB − 3 h`. A payment made from
 coins older than the chains' split can be repeated on the other chain; the page warns.

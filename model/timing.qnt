@@ -8,7 +8,7 @@
 // A chain's clock (the median time of its last eleven blocks) may run up to SKEW hours ahead
 // of real time: real nodes accept blocks stamped just under two hours ahead and no further
 // (taker/tests/regtest_attacks.rs). It never runs backwards. The windows are the code's:
-// lock B runs 12 hours, lock A at least 18 hours longer.
+// lock B runs 8 hours, lock A at least 12 hours longer.
 module timing {
   const HONEST_T: bool
   const HONEST_S: bool
@@ -17,9 +17,9 @@ module timing {
   const DELAY_B: int  // a claim, once sent, confirms within this many hours
   const DELAY_A: int  // a payout, once sent (fee ladder included), confirms within this many hours
 
-  pure val TB = 12
-  pure val TA = 30
-  pure val END = 40
+  pure val TB = 8
+  pure val TA = 20
+  pure val END = 30
 
   var time: int
   var aheadA: int      // chain A's clock is time + aheadA
@@ -118,8 +118,8 @@ module taker_skew0_delay3 { import timing(HONEST_T = true, HONEST_S = false, MAR
 module taker_margin2_skew2 { import timing(HONEST_T = true, HONEST_S = false, MARGIN = 2, SKEW = 2, DELAY_B = 0, DELAY_A = 1).* }
 
 // The seller's side. A malicious taker claims at the last moment and pushes chain A's clock.
-module seller_skew2_delay15 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 2, DELAY_B = 1, DELAY_A = 15).* }
-module seller_skew2_delay16 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 2, DELAY_B = 1, DELAY_A = 16).* }
-module seller_skew2_delay17 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 2, DELAY_B = 1, DELAY_A = 17).* }
-module seller_skew0_delay17 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 0, DELAY_B = 1, DELAY_A = 17).* }
-module seller_skew0_delay18 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 0, DELAY_B = 1, DELAY_A = 18).* }
+module seller_skew2_delay9 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 2, DELAY_B = 1, DELAY_A = 9).* }
+module seller_skew2_delay10 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 2, DELAY_B = 1, DELAY_A = 10).* }
+module seller_skew2_delay11 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 2, DELAY_B = 1, DELAY_A = 11).* }
+module seller_skew0_delay11 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 0, DELAY_B = 1, DELAY_A = 11).* }
+module seller_skew0_delay12 { import timing(HONEST_T = false, HONEST_S = true, MARGIN = 3, SKEW = 0, DELAY_B = 1, DELAY_A = 12).* }

@@ -1094,22 +1094,22 @@ test("the lock is built from confirmed coins only, and a buyer who answers too l
   assert.equal(s.phase, "locking");
   assert.equal(swap({ op: "tx_info", tx: s.lock_b_tx.hex }).inputs.length, 1, "the unconfirmed coin is not spent");
 
-  // The seller comes back with less than thirty hours left on the buyer's lock.
+  // The seller comes back with less than twenty hours left on the buyer's lock.
   const w2 = world();
   const y = await start(w2, "xbt");
   const t2 = await taken(w2, y);
-  w2.advance(t2.refund_time - 30 * 3600 + 1);
+  w2.advance(t2.refund_time - 20 * 3600 + 1);
   let s2 = await y.seller.sellerStep(y.s);
   s2 = await y.seller.sellerStep(s2);
   assert.equal(s2.phase, "listed");
   assert.match(s2.note, /could not be used \(.*TooLate.*\)\. The listing is open again/);
   assert.equal(s2.lock_b_tx, undefined);
   assert.equal((await w2.server.store.get("listing", t2.id)).status, "open");
-  // With exactly thirty hours left it still locks.
+  // With exactly twenty hours left it still locks.
   const w3 = world();
   const z = await start(w3, "xbt");
   const t3 = await taken(w3, z);
-  w3.advance(t3.refund_time - 30 * 3600);
+  w3.advance(t3.refund_time - 20 * 3600);
   let s3 = await z.seller.sellerStep(z.s);
   s3 = await z.seller.sellerStep(s3);
   assert.equal(s3.phase, "locking", s3.note);
@@ -1668,4 +1668,54 @@ test("the times the page tells its user are the right times", async () => {
   w2.ledgers.btc.mine();
   t2 = await y.taker.takerStep(t2);
   assert.ok(t2.note.includes(`comes back to your refund address after ${shown(t2.refund_time + 3600)};`), t2.note);
+});
+
+test("a buyer chooses how long its payment stays locked, within 22 to 48 hours", async () => {
+  for (const hours of [22, 30, 48]) {
+    const w = world();
+    const x = await start(w, "xbt");
+    const t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund, lockHours: hours });
+    assert.equal(t.refund_time - w.clock(), hours * 3600, `${hours} h`);
+  }
+  for (const hours of [1, 21, 49]) {
+    const w = world();
+    const x = await start(w, "xbt");
+    await assert.rejects(x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund, lockHours: hours }), /lock period/, `${hours} h is refused`);
+  }
+});
+
+test("a seller that declines: the buyer's page sends its payment straight back, and never calls it paid out", async () => {
+  for (const sell of ["xbt", "btc"]) {
+    const w = world();
+    const x = await start(w, sell, { email: "seller@example.org" });
+    let t = await taken(w, x, { email: "buyer@example.org" });
+    // The seller's page sees the buyer, then declines.
+    let s = await x.seller.sellerStep(x.s);
+    assert.equal(s.phase, "taken", s.note);
+    s = await x.seller.decline(s);
+    assert.equal(s.phase, "listed");
+    assert.match(s.note, /declined/);
+    assert.equal((await w.server.store.get("listing", s.id)).status, "open", "the listing opens again");
+    assert.ok(w.mails.some((m) => m.to === "buyer@example.org" && /coming back/.test(m.subject)));
+    // The buyer's page finds the signature, makes the cancel, keeps it, and sends it.
+    t = await x.taker.takerStep(t);
+    assert.equal(t.phase, "cancelling", t.note);
+    assert.ok(t.cancel_tx && t.cancel_txid);
+    w.ledgers[x.buy].mine();
+    t = await x.taker.takerStep(t);
+    assert.equal(t.phase, "cancelling", t.note);
+    assert.match(t.note, /on its way back/);
+    assert.doesNotMatch(t.note, /paid out/);
+    w.ledgers[x.buy].mine();
+    t = await x.taker.takerStep(t);
+    assert.equal(t.phase, "refunded", t.note);
+    assert.match(t.note, /declined and your payment has come back/);
+    assert.ok(w.ledgers[x.buy].received(x.takerRefund) > x.want - 2000, "the payment came back, long before its refund time");
+    assert.ok(w.clock() < t.refund_time - 20 * 3600);
+    // The seller's page never locks for that payment, and its deposit is untouched.
+    s = await x.seller.sellerStep(s);
+    assert.equal(s.phase, "listed", s.note);
+    assert.equal(s.lock_b_tx, undefined);
+    await assert.rejects(x.seller.decline(s), /only a buyer who has paid/);
+  }
 });

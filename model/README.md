@@ -3,7 +3,13 @@
 `lazswap.qnt` is the swap of `docs/protocol.md` as a state machine in
 [Quint](https://quint-lang.org): two locks with timed refunds, the taker's claim that makes the
 secret public, the payout it unlocks, and the adversaries the property names. Time is in
-3-hour ticks, so the real windows 48 h / 30 h / 12 h / 3 h are 16 / 10 / 4 / 1.
+3-hour ticks, so the windows it was written for, 48 h / 30 h / 12 h / 3 h, are 16 / 10 / 4 / 1.
+
+**Windows since 2026-12-02** (branch `refund-time`): the taker's lock is its choice of 22 h to
+48 h, the seller needs 20 h of it left, lock B runs 8 h, the claim margin stays 3 h. 20 h and
+8 h are not whole 3-hour ticks, so `lazswap.qnt` still checks the protocol's logic at the old
+windows; the timing at the new ones is checked hour by hour by `timing.qnt`/`timing.mjs` and to
+the minute by `timing-fine.mjs` (results below and in `timing-fine-results.txt`).
 
 What is in it:
 
@@ -87,11 +93,15 @@ the Quint text to 50 steps; the simulator ran 100,000 traces each.
 | `taker_skew0_delay2` | taker | none | claim: 2 h | no loss | no violation | no violation |
 | `taker_skew0_delay3` | taker | none | claim: 3 h | no loss | no violation | no violation |
 | `taker_margin2_skew2` | taker, with a 2 h margin | 2 h | claim: at once | no loss | no violation | no violation |
-| `seller_skew2_delay15` | seller | 2 h | payout: 15 h | no loss | no violation | no violation |
-| `seller_skew2_delay16` | seller | 2 h | payout: 16 h | **loss** | **counterexample** | *not found* |
-| `seller_skew2_delay17` | seller | 2 h | payout: 17 h | **loss** | **counterexample** | *not found* |
-| `seller_skew0_delay17` | seller | none | payout: 17 h | no loss | no violation | no violation |
-| `seller_skew0_delay18` | seller | none | payout: 18 h | **loss** | **counterexample** | *not found* |
+| `seller_skew2_delay9` | seller | 2 h | payout: 9 h | no loss | not rerun | not rerun |
+| `seller_skew2_delay10` | seller | 2 h | payout: 10 h | **loss** | not rerun | not rerun |
+| `seller_skew2_delay11` | seller | 2 h | payout: 11 h | **loss** | not rerun | not rerun |
+| `seller_skew0_delay11` | seller | none | payout: 11 h | no loss | not rerun | not rerun |
+| `seller_skew0_delay12` | seller | none | payout: 12 h | **loss** | not rerun | not rerun |
+
+The seller rows are for the new windows (lock B 8 h, 12 h between the refunds), from
+`timing.mjs`; Quint's own verifier and simulator were run on the old ones (15/16/17/17/18 h,
+same pattern one window longer) and not again. The taker rows do not depend on the windows.
 
 **At any resolution.** The model's hours are not what makes these numbers; two inequalities
 are, and they hold for time in minutes or seconds as well. Write `M` for the taker's margin,
@@ -106,8 +116,8 @@ are, and they hold for time in minutes or seconds as well. Write `M` for the tak
 - *Payout against refund A.* A malicious taker can claim until the instant the seller's
   refund is first valid, real time `tB` at the latest (the seller refunds the moment its clock
   allows). The payout is sent at once and confirmed `D` later; refund A is valid not before
-  `tA − S`. Safe when **`D ≤ (tA − tB) − S`**: 18 h for honest clocks, 16 h for `S` = 2 h.
-  The model says 17 and 15 because its seller notices the refund is due only at the next whole
+  `tA − S`. Safe when **`D ≤ (tA − tB) − S`**: 12 h for honest clocks, 10 h for `S` = 2 h
+  (18 h and 16 h with the old windows). The model says 11 and 9 because its seller notices the refund is due only at the next whole
   hour, an hour the taker gets to claim in; in the code that gap is the watchtower's
   one-minute round, not an hour.
 

@@ -4,7 +4,7 @@
 //   claim:  D <= MARGIN - SKEW
 //   payout: D <= (TA - TB) - SKEW, less the one tick the model's seller takes to notice its refund is due.
 //   node timing-fine.mjs [R ...]        default: 1 2 4 6  (60, 30, 15 and 10 minutes)
-const HOURS = { TB: 12, TA: 30, END: 34, MARGIN: 3 };
+const HOURS = { TB: 8, TA: 20, END: 24, MARGIN: 3 };
 const ALL = process.argv.includes("--all-clocks");
 
 function next(c, s) {

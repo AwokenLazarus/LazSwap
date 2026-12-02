@@ -118,6 +118,14 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let visit = st.seller.lock(&take, &st.deposit_key, &utxos, field(req, "now")?).map_err(err)?;
                 Ok(json!({"state": save(&st)?, "lock_b_tx": tx_out(&visit.lock_b_tx), "locked": visit.locked, "finisher": visit.finisher, "refund_b_tx": tx_out(&visit.refund_b_tx)}))
             }
+            // Declines a taker that has paid: the seller's signature on lock A paid straight back.
+            // The page must save the returned state before it sends the signature anywhere.
+            "seller_decline" => {
+                let mut st: SellerState = state(req)?;
+                let take: protocol2::Take = field(req, "take")?;
+                let sig = st.seller.decline(&take).map_err(err)?;
+                Ok(json!({"state": save(&st)?, "cancel_sig": hex::encode(sig)}))
+            }
             // Takes a listing's deposit back to the seller's refund address.
             "seller_withdraw" => {
                 let st: SellerState = state(req)?;
@@ -127,7 +135,9 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "taker_new" => {
                 let terms: protocol2::Terms = field(req, "terms")?;
                 let seed: [u8; 32] = fixed(req, "seed")?;
-                let taker = protocol2::Taker::new(terms.clone(), derive(&seed, "kt"), derive(&seed, "y"), field(req, "listing")?, script(req, "recv_b")?, script(req, "refund_a")?, field(req, "now")?).map_err(err)?;
+                // How long the payment stays locked if the seller never answers: the taker's choice.
+                let lock_secs = field::<Option<u32>>(req, "lock_secs")?.unwrap_or(protocol2::TAKER_LOCK_SECS);
+                let taker = protocol2::Taker::with_lock(terms.clone(), derive(&seed, "kt"), derive(&seed, "y"), field(req, "listing")?, script(req, "recv_b")?, script(req, "refund_a")?, field(req, "now")?, lock_secs).map_err(err)?;
                 let (witness_script, kt, ks) = taker.lock_a().map_err(err)?;
                 let lock = witness_script.to_p2wsh();
                 Ok(json!({"state": save(&taker)?, "lock_a_witness_script": hex::encode(witness_script.as_bytes()), "kt": hex::encode(kt), "ks": hex::encode(ks), "lock_a_script": hex::encode(lock.as_bytes()), "lock_a_address": address_of(&lock, network(req)?)?, "amount": terms.amount_a}))
@@ -142,6 +152,11 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "taker_refund" => {
                 let taker: protocol2::Taker = state(req)?;
                 Ok(json!({"refund_a_tx": tx_out(&taker.refund(&tx(req, "lock_a_tx")?).map_err(err)?)}))
+            }
+            // The seller declined: the taker's payment back now, with both signatures.
+            "taker_cancel" => {
+                let taker: protocol2::Taker = state(req)?;
+                Ok(tx_out(&taker.cancel(&tx(req, "lock_a_tx")?, &bytes(req, "cancel_sig")?).map_err(err)?))
             }
             // When the taker's refund becomes valid.
             "taker_take_time" => {
@@ -159,6 +174,11 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "spend_kind" => {
                 let kind = protocol2::classify_spend(field(req, "chain")?, &tx(req, "lock_tx")?, &script(req, "script")?, &fixed(req, "kt")?, &fixed(req, "ks")?, &fixed(req, "owner")?, &tx(req, "seen")?).map_err(err)?;
                 Ok(json!({"kind": if kind == protocol2::SpendKind::Claim { "claim" } else { "refund" }, "txid": tx(req, "seen")?.compute_txid().to_string()}))
+            }
+            // The public check of a seller's decline, as the server runs it.
+            "cancel_check" => {
+                let txid = protocol2::check_cancel(&field(req, "terms")?, &field(req, "listing")?, &field(req, "take")?, &bytes(req, "cancel_sig")?).map_err(err)?;
+                Ok(json!({"cancel_txid": txid.to_string()}))
             }
             // A listing's proof that its poster holds the deposit key.
             "listing_check" => {
@@ -193,7 +213,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
     })())
 }
 
-const KNOWN2: [&str; 14] = ["spend_kind", "listing_check", "take_check", "locked_check", "terms_check", "seller_new", "seller_lock", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_claim", "finish"];
+const KNOWN2: [&str; 17] = ["spend_kind", "listing_check", "take_check", "locked_check", "cancel_check", "terms_check", "seller_new", "seller_lock", "seller_decline", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_cancel", "taker_claim", "finish"];
 
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {

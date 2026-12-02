@@ -328,7 +328,7 @@ fn a_sellers_lock_that_runs_too_close_to_the_takers_is_refused() {
         check_locked(&terms(), &w.listing, &w.take, &locked, &finisher, &refund)
     };
     let gap = SELLER_MIN_LEFT_SECS - SELLER_LOCK_SECS;
-    assert_eq!(gap, 18 * 3600);
+    assert_eq!(gap, 12 * 3600);
     let edge = w.take.refund_a_time - gap;
     assert!(check(edge).is_ok(), "{:?}", check(edge));
     assert_eq!(check(edge + 1).unwrap_err(), Error::Refused("the seller's lock runs out too close to the taker's"));
@@ -343,8 +343,12 @@ fn a_sellers_lock_that_runs_too_close_to_the_takers_is_refused() {
 #[test]
 fn the_windows_are_the_ones_the_specification_states() {
     assert_eq!(TAKER_LOCK_SECS, 48 * 3600);
-    assert_eq!(SELLER_MIN_LEFT_SECS, 30 * 3600);
-    assert_eq!(SELLER_LOCK_SECS, 12 * 3600);
+    assert_eq!(TAKER_LOCK_MAX_SECS, 48 * 3600);
+    assert_eq!(TAKER_LOCK_MIN_SECS, 22 * 3600);
+    assert_eq!(SELLER_MIN_LEFT_SECS, 20 * 3600);
+    assert_eq!(SELLER_LOCK_SECS, 8 * 3600);
+    // The shortest lock still leaves the seller time to answer.
+    assert_eq!(TAKER_LOCK_MIN_SECS - SELLER_MIN_LEFT_SECS, 2 * 3600);
     assert_eq!(CLAIM_MARGIN_SECS, 3 * 3600);
     assert_eq!(CLOCK_SLACK_SECS, 2 * 3600);
 }
@@ -517,4 +521,77 @@ fn the_finisher_takes_the_secret_only_from_a_claim_of_its_own_lock() {
     assert_eq!(w.visit.finisher.finish_all(&claim_of_twin).unwrap_err(), Error::Refused("not a spend of lock B"));
     // (The same secret opens both, so the claim of the real lock still finishes the swap.)
     assert!(w.visit.finisher.finish(&w.claim_b).is_ok());
+}
+
+#[test]
+fn the_taker_chooses_its_lock_period_within_the_range() {
+    let w = world();
+    let make = |secs: u32| Taker::with_lock(terms(), [4; 32], [5; 32], w.listing.clone(), script(6), script(7), NOW, secs);
+    assert_eq!(make(TAKER_LOCK_MIN_SECS - 1).unwrap_err(), Error::Terms("the lock period is out of range"));
+    assert_eq!(make(TAKER_LOCK_MAX_SECS + 1).unwrap_err(), Error::Terms("the lock period is out of range"));
+    for secs in [TAKER_LOCK_MIN_SECS, 24 * 3600, TAKER_LOCK_MAX_SECS] {
+        let taker = make(secs).unwrap();
+        assert_eq!(taker.refund_time(), NOW + secs);
+        let lock = paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000);
+        let (take, _) = taker.take(&lock).unwrap();
+        // The seller may lock while SELLER_MIN_LEFT is left, and not a second later.
+        let last = NOW + secs - SELLER_MIN_LEFT_SECS;
+        assert!(check_take(&terms(), &w.listing, &take, last).is_ok());
+        assert!(w.seller.clone().lock(&take, &[8u8; 32], &utxos(), last).is_ok());
+        assert!(matches!(w.seller.clone().lock(&take, &[8u8; 32], &utxos(), last + 1), Err(Error::TooLate(_))));
+    }
+    // The shortest choice leaves the seller two hours to answer.
+    let short = make(TAKER_LOCK_MIN_SECS).unwrap();
+    let (take, _) = short.take(&paying(short.lock_a_script().unwrap().to_p2wsh(), 300_000)).unwrap();
+    assert!(w.seller.clone().lock(&take, &[8u8; 32], &utxos(), NOW + 2 * 3600).is_ok());
+}
+
+#[test]
+fn a_seller_that_declines_signs_the_payment_back_and_never_locks_for_it() {
+    let w = world();
+    let mut seller = w.seller.clone();
+    let sig = seller.decline(&w.take).unwrap();
+    // The taker completes the cancel: it spends lock A through both keys to the taker's
+    // refund address, now, with no lock time.
+    let cancel = w.taker.cancel(&w.lock_a_tx, &sig).unwrap();
+    assert_eq!(cancel.output.len(), 1);
+    assert_eq!(cancel.output[0].script_pubkey, script(7), "the taker's refund address");
+    assert_eq!(cancel.lock_time, LockTime::ZERO);
+    assert_eq!(cancel.input[0].previous_output.txid, w.lock_a_tx.compute_txid());
+    // Judged by its signatures it is a spend of lock A by both keys.
+    let kt = w.take.kt;
+    let script_a = swap2::lock_script(&kt, &w.listing.ks, &kt, w.take.refund_a_time);
+    assert_eq!(classify_spend(Chain::Btc, &w.lock_a_tx, &script_a, &kt, &w.listing.ks, &kt, &cancel).unwrap(), SpendKind::Claim);
+    // Having signed it back, the seller refuses to lock for that payment, even after a reload.
+    assert_eq!(seller.clone().lock(&w.take, &[8u8; 32], &utxos(), NOW).unwrap_err(), Error::Refused("this seller has signed that payment back"));
+    let reloaded: Seller = serde_json::from_value(serde_json::to_value(&seller).unwrap()).unwrap();
+    assert!(reloaded.clone().lock(&w.take, &[8u8; 32], &utxos(), NOW).is_err());
+    // A seller that has locked does not sign back.
+    let mut locked = w.seller.clone();
+    locked.lock(&w.take, &[8u8; 32], &utxos(), NOW).unwrap();
+    assert_eq!(locked.decline(&w.take).unwrap_err(), Error::AlreadyLocked);
+}
+
+#[test]
+fn a_cancel_needs_the_sellers_real_signature_and_a_refund_address() {
+    let w = world();
+    let sig = w.seller.clone().decline(&w.take).unwrap();
+    let mut bad = sig.clone();
+    let n = bad.len() - 2;
+    bad[n] ^= 1;
+    assert!(w.taker.cancel(&w.lock_a_tx, &bad).is_err());
+    let other = Seller::new(terms(), [11; 32], script(2), script(3)).unwrap();
+    let forged = other.clone().decline(&w.take);
+    assert!(forged.is_err() || w.taker.cancel(&w.lock_a_tx, &forged.unwrap()).is_err(), "another seller's key cannot sign it back");
+    let mut take = w.take.clone();
+    take.refund_a = None;
+    assert_eq!(w.seller.clone().decline(&take).unwrap_err(), Error::Refused("the take names no refund address"));
+    take.refund_a = Some(ScriptBuf::from(vec![0x51]));
+    assert!(w.seller.clone().decline(&take).is_err(), "not a witness address");
+    // A payment of the wrong size comes back whole too.
+    let short = paying(w.taker.lock_a_script().unwrap().to_p2wsh(), 250_000);
+    let mut t = w.take.clone();
+    t.lock_a_tx = short.clone();
+    let sig = w.seller.clone().decline(&t).unwrap();
+    assert!(w.taker.cancel(&short, &sig).unwrap().output[0].value.to_sat() > 249_000);
 }

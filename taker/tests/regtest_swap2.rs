@@ -117,6 +117,8 @@ enum Outcome {
     SellerAbsent,
     /// The seller locks and the taker never collects: both coins come back.
     TakerAbsent,
+    /// The seller declines the taker and signs its coin back at once.
+    SellerDeclines,
 }
 
 /// The taker buys `amount_b` on chain B with `amount_a` on chain A.
@@ -152,6 +154,21 @@ fn swap(a: &Node, b: &Node, outcome: Outcome) {
         a.mine(1);
         let back = a.unspent(&refund_a_tx, 0, &taker_refund);
         assert!(back > terms.amount_a - 1000 && back < terms.amount_a, "{back}");
+        return;
+    }
+
+    if outcome == Outcome::SellerDeclines {
+        // Signed back with no waiting: the node takes the cancel at once, lock time or not.
+        let sig = seller.decline(&take).unwrap();
+        let mut seller: Seller = wire(&seller);
+        let cancel = taker.cancel(&lock_a_tx, &wire(&sig)).unwrap();
+        a.send(&cancel);
+        a.mine(1);
+        let back = a.unspent(&cancel, 0, &taker_refund);
+        assert!(back > terms.amount_a - 1000 && back < terms.amount_a, "{back}");
+        // The seller never locks for a payment it signed back, and the taker's timed refund is spent.
+        assert!(matches!(seller.lock(&take, &deposit_key, &utxos, now(a, b)), Err(Error::Refused(_))));
+        assert!(a.refuses(&refund_a_tx).is_some());
         return;
     }
 
@@ -213,7 +230,7 @@ fn nodes() -> Option<(Node, Node)> {
 #[test]
 fn buying_xbt_with_btc() {
     let Some((btc, xbt)) = nodes() else { return };
-    for outcome in [Outcome::Completes, Outcome::SellerAbsent, Outcome::TakerAbsent] {
+    for outcome in [Outcome::Completes, Outcome::SellerAbsent, Outcome::TakerAbsent, Outcome::SellerDeclines] {
         swap(&btc, &xbt, outcome);
     }
 }
@@ -221,7 +238,7 @@ fn buying_xbt_with_btc() {
 #[test]
 fn buying_btc_with_xbt() {
     let Some((btc, xbt)) = nodes() else { return };
-    for outcome in [Outcome::Completes, Outcome::SellerAbsent, Outcome::TakerAbsent] {
+    for outcome in [Outcome::Completes, Outcome::SellerAbsent, Outcome::TakerAbsent, Outcome::SellerDeclines] {
         swap(&xbt, &btc, outcome);
     }
 }

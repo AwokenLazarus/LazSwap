@@ -1244,3 +1244,44 @@ test("a cancelled listing's email is deleted; each address has its own allowance
   await assert.rejects(handle(env2, "POST", "/api/refunds", {}, "one"), (e) => e.status === 429);
   await assert.rejects(handle(env2, "POST", "/api/refunds", {}, "two"), (e) => e.status === 400);
 });
+
+test("a seller that declines signs the buyer's payment back; the buyer finds it and the listing reopens", async () => {
+  const env = world();
+  const { id, seller } = await list(env, "seller@example.org");
+  const one = await takeIt(env, id, seller.listing, 22);
+  env.chains.btc.add(one.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, { ...one.request, email: "buyer@example.org" });
+  const declined = swap({ op: "seller_decline", state: seller.state, take: one.request.take });
+  // Only the seller may decline, only while the listing is taken, and only with a real signature.
+  await assert.rejects(post(env, `/api/listings/${id}/decline`, { cancel_sig: declined.cancel_sig }, TAKER_TOKEN), (e) => e.status === 403);
+  const sig = declined.cancel_sig, at = sig.length - 12;
+  const forged = sig.slice(0, at) + (sig[at] === "0" ? "1" : "0") + sig.slice(at + 1);
+  await assert.rejects(post(env, `/api/listings/${id}/decline`, { cancel_sig: forged }, SELLER_TOKEN), (e) => e.status === 400);
+  await assert.rejects(post(env, `/api/listings/${id}/decline`, { cancel_sig: "zz" }, SELLER_TOKEN), (e) => e.status === 400);
+  assert.deepEqual(await post(env, `/api/listings/${id}/decline`, { cancel_sig: declined.cancel_sig }, SELLER_TOKEN), {});
+  // The listing is open again, and the buyer is mailed once.
+  const l = await env.store.get("listing", id);
+  assert.equal(l.status, "open");
+  assert.equal(l.swap, null);
+  assert.equal(env.mails.filter((m) => m.to === "buyer@example.org").length, 1);
+  assert.ok(!("declines" in (await get(env, `/api/listings/${id}`))), "nobody else sees it");
+  // The buyer's page finds the signature, completes the cancel and gets the same transaction.
+  const view = await get(env, `/api/listings/${id}/swap`, TAKER_TOKEN);
+  assert.equal(view.status, "declined");
+  const cancel = swap({ op: "taker_cancel", state: one.taker.state, lock_a_tx: one.lockA.hex, cancel_sig: view.cancel_sig });
+  assert.equal(cancel.txid, view.cancel_txid);
+  // A second decline of the same take is not possible: the listing is not taken any more.
+  await assert.rejects(post(env, `/api/listings/${id}/decline`, { cancel_sig: declined.cancel_sig }, SELLER_TOKEN), (e) => e.status === 409);
+  // The timed refund stays on watch; once the cancel is buried, the watchtower is done with it.
+  assert.equal((await env.store.list("refund", ["pending"])).length, 1);
+  env.chains.btc.add(cancel.hex, { confirmations: 2 });
+  await watch(env);
+  assert.equal((await env.store.list("refund", ["pending"])).length, 0, "a buried cancel ends the refund's watch");
+  // Someone else can take the listing now, and the first buyer still finds its cancel.
+  const two = await takeIt(env, id, seller.listing, 23);
+  two.request.auth_hash = await sha("u".repeat(40));
+  env.chains.btc.add(two.lockA.hex);
+  await post(env, `/api/listings/${id}/take`, two.request);
+  assert.equal((await get(env, `/api/listings/${id}/swap`, TAKER_TOKEN)).status, "declined");
+  assert.equal((await get(env, `/api/listings/${id}/swap`, "u".repeat(40))).status, "taken");
+});

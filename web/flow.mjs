@@ -309,11 +309,26 @@ export class Flow {
     return this.withdraw(rec);
   }
 
+  // Declines the buyer who has paid for this listing, by signing their payment straight back to
+  // them; the listing then opens again. The seller's state, which now remembers that payment and
+  // will never lock for it, is saved before the signature leaves this page.
+  async decline(rec) {
+    if (rec.phase !== "taken") throw new Error("only a buyer who has paid and is waiting can be declined");
+    const sw = await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token);
+    if (sw.status !== "taken") throw new Error(`the listing is ${sw.status}`);
+    const made = this.swap({ op: "seller_decline", state: rec.state, take: sw.take });
+    rec.state = made.state;
+    await this.save(this.note(rec, null, "Declining the buyer: their payment is being signed back to them."));
+    await this.api("POST", `/api/listings/${rec.id}/decline`, { cancel_sig: made.cancel_sig }, rec.token);
+    return this.save(this.note(rec, "listed", "The buyer was declined and their payment signed back to them. The listing is open again."));
+  }
+
   // ---- the taker
 
   // Holds a listing and makes the address to pay. `receive` is an address on the listing's
   // coin's chain, `refund` one on the chain the taker pays from.
-  async take(listing, { receive, refund, email }) {
+  // `lockHours` is how long the payment stays locked if the seller never answers (22 to 48).
+  async take(listing, { receive, refund, email, lockHours }) {
     // One record per listing: a second take must never write over the keys of a first.
     if (await this.store.get(`swap/${listing.id}`)) throw new Error("this browser already has a swap for this listing: see My swaps");
     const { terms } = listing;
@@ -328,7 +343,7 @@ export class Flow {
     const [receiveScript, refundScript, now] = [this.script(receive), this.script(refund), await this.now()];
     const seed = randomHex(32), token = randomHex(32);
     const held = await this.api("POST", `/api/listings/${listing.id}/reserve`, { auth_hash: await sha256hex(token) });
-    const made = this.swap({ op: "taker_new", terms, seed, listing: listing.listing, recv_b: receiveScript, refund_a: refundScript, now, network: this.network });
+    const made = this.swap({ op: "taker_new", terms, seed, listing: listing.listing, recv_b: receiveScript, refund_a: refundScript, now, network: this.network, lock_secs: lockHours ? Math.round(lockHours * 3600) : undefined });
     // Saved before the address is shown: the key to the refund is in `state`.
     const rec = { id: listing.id, role: "taker", created: this.clock(), token, terms, state: made.state, lock_a_address: made.lock_a_address, lock_a_script: made.lock_a_script, amount: made.amount,
       lock_a_witness_script: made.lock_a_witness_script, kt: made.kt, ks: made.ks, refund_time: this.swap({ op: "taker_take_time", state: made.state }).refund_a_time, reserved_until: held.reserved_until, email: email || undefined };
@@ -346,6 +361,11 @@ export class Flow {
     const a = this.chains[rec.terms.chain_a];
     const spent = await lockSpends(a, this.swap, this.takerLockA(rec));
     if (spent.refund?.confirmations >= SETTLED) return this.save(this.note(rec, "refunded", "Your payment has been returned."));
+    // Both keys spend lock A in two cases: the seller's payout, and the cancel that this page
+    // made itself from a seller's decline. Only this page can make the cancel, so it knows its id.
+    const cancelled = spent.claim && spent.claim.txid === rec.cancel_txid;
+    if (cancelled && spent.claim.confirmations >= SETTLED) return this.save(this.note(rec, "refunded", "The seller declined and your payment has come back."));
+    if (cancelled) return this.save(this.note(rec, "cancelling", `The seller declined. Your payment is on its way back (${spent.claim.confirmations} of ${SETTLED} confirmations).`));
     if (spent.claim?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Your payment was paid out to the seller."));
     if (spent.claim) return this.save(this.note(rec, null, "Your payment is being paid out to the seller."));
     if ((await a.tip()).mediantime <= rec.refund_time) return null;
@@ -418,6 +438,14 @@ export class Flow {
       const due = await this.takerRefund(rec);
       if (due) return due;
     }
+    // The seller declined and this page holds the cancel: it is sent until it is buried. The
+    // timed refund still stands behind it.
+    if (rec.phase === "cancelling") {
+      const sent = await a.broadcast(rec.cancel_tx);
+      const back = await this.takerRefund(rec);
+      if (back) return back;
+      return this.save(this.note(rec, null, sent.accepted ? "The seller declined. Your payment is on its way back." : `The seller declined; could not send your payment back yet (${sent.errors[0] || "no explorer answered"}).`));
+    }
     if (rec.phase === "paid") {
       try {
         await this.api("POST", `/api/listings/${rec.id}/take`, { take: rec.take, refund_a_tx: rec.refund_tx, auth_hash: await sha256hex(rec.token), email: rec.email });
@@ -442,6 +470,15 @@ export class Flow {
       try { sw = await this.api("GET", `/api/listings/${rec.id}/swap`, null, rec.token); } catch (e) {
         if (e.status === 403 || e.status === 404) return this.lost(rec, "The seller turned this request down.", 3);
         return this.save(this.note(rec, null, `Waiting for the server (${e.message}).`));
+      }
+      if (sw.status === "declined" && sw.cancel_sig) {
+        // The seller signed the payment straight back. The cancel is made and kept before it is
+        // sent; the timed refund stays as it was, in case the cancel never confirms.
+        let cancel;
+        try { cancel = this.swap({ op: "taker_cancel", state: rec.state, lock_a_tx: rec.lock_a_hex, cancel_sig: sw.cancel_sig }); } catch (e) { return this.lost(rec, `The seller declined, but their signature did not check out (${e.message}).`, 3); }
+        Object.assign(rec, { cancel_tx: cancel.hex, cancel_txid: cancel.txid, lost_votes: 0 });
+        await this.save(this.note(rec, "cancelling", "The seller declined. Sending your payment back now."));
+        return this.takerStep(rec);
       }
       if (!sw.locked) { rec.lost_votes = 0; return this.save(this.note(rec, null, `Waiting for the seller to answer. If they never do, your payment comes back after ${new Date((rec.refund_time + 3600) * 1000).toLocaleString()}.`)); }
       let lockB;
