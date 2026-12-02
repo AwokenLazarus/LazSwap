@@ -54,6 +54,27 @@ fixed by the party that signed it, so the site can withhold but cannot redirect.
   this; the seller's safety file lets anyone do it.
 - **Fees on signed transactions are fixed** when a swap starts, at twice the going rate.
 
+## Verify what you run
+
+The page holds your keys, so the page is what to check. Each release publishes `SHA256SUMS`
+(every file a browser loads, plus a tarball of the site) and a **release id**, the SHA-256 of
+that file list, which the live page shows in its footer.
+
+```sh
+scripts/release.sh                                   # rebuild a release from a clean checkout:
+                                                     # same commit, same files, same tarball hash
+node scripts/verify-live.mjs SHA256SUMS              # does swap.lazarus-xbt.xyz serve exactly those files?
+tar xzf lazswap-site-<commit>.tar.gz -C mysite       # or run a release yourself:
+node scripts/run-local.mjs mysite                    # http://127.0.0.1:8730/, with the site's own
+                                                     # security headers; /api/ goes to the LazSwap server
+```
+
+Running it yourself means the code that holds your keys is the code you checked, whatever a
+host serves later. The server needs no cross-origin access for this: the local script passes
+the API through, so the browser sees one origin.
+
+While LazSwap is a beta, a listing carries at most 0.01 BTC and 3 XBT.
+
 ## Running the tests
 
 ```sh
