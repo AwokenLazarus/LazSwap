@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { loadSwap } from "../../web/lazswap.mjs";
 import { MemoryStore } from "../src/store.mjs";
-import { handle, HttpError, BETA_CAP } from "../src/api.mjs";
+import { handle, HttpError, BETA_CAP, MAX_ACTIVE } from "../src/api.mjs";
 import { watch } from "../src/watch.mjs";
 
 const swap = await loadSwap(readFileSync(new URL("../../web/lazswap.wasm", import.meta.url)));
@@ -63,6 +63,11 @@ async function takeIt(env, id, listing, seed = 22) {
   return { taker, lockA, request: { take: made.take, refund_a_tx: made.refund_a_tx.hex, auth_hash: await sha(TAKER_TOKEN) } };
 }
 
+// A listing request with a deposit of its own (seed): one deposit backs one live listing.
+const listingBody = async (seed, t = terms) => {
+  const s = swap({ op: "seller_new", terms: t, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+  return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+};
 const visitOf = (seller, take, now) => swap({ op: "seller_lock", state: seller.state, take, utxos: [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats }], now });
 const lockedBody = (visit) => ({ locked: visit.locked, finisher: visit.finisher, refund_b_tx: visit.refund_b_tx.hex });
 const post = (env, path, body, token) => handle(env, "POST", path, body, "x", token);
@@ -370,15 +375,15 @@ test("bad requests are turned away", async () => {
   await refuse({ email: "a@b.c\nBcc: x@y.z" }, /email/);
   await refuse({ auth_hash: "ab" }, /auth_hash/);
   // A fee smuggled into the terms is dropped: swaps between users are free.
-  const { id: id2 } = await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, service_fee: { ppm: 100000, min_sats: 546, script: seller.listing.recv_a } } }, "1.2.3.4");
+  const { id: id2 } = await handle(env, "POST", "/api/listings", { ...(await listingBody(71)), terms: { ...terms, service_fee: { ppm: 100000, min_sats: 546, script: seller.listing.recv_a } } }, "1.2.3.4");
   assert.equal((await get(env, `/api/listings/${id2}`)).terms.service_fee, null);
   await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, TAKER_TOKEN), /not your listing/);
   await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
   await assert.rejects(get(env, "/api/listings/nope"), (e) => e instanceof HttpError && e.status === 404);
   await assert.rejects(get(env, "/api/other"), (e) => e.status === 404);
   // The eleventh listing in an hour from one address is refused.
-  for (let i = 0; i < 10; i++) await handle(env, "POST", "/api/listings", good, "9.9.9.9");
-  await assert.rejects(handle(env, "POST", "/api/listings", good, "9.9.9.9"), (e) => e.status === 429);
+  for (let i = 0; i < 10; i++) await handle(env, "POST", "/api/listings", await listingBody(200 + i), "9.9.9.9");
+  await assert.rejects(handle(env, "POST", "/api/listings", await listingBody(210), "9.9.9.9"), (e) => e.status === 429);
 });
 
 test("a listing is held for the taker who reserved it", async () => {
@@ -640,13 +645,13 @@ test("holds: who may hold, how often, and when a hold ends", async () => {
   const { id } = await list(env, null);
   const a = await sha("a".repeat(40)), b = await sha("b".repeat(40));
   const first = await reserveAs(env, id, a);
-  assert.equal(first.reserved_until, env.clock + 45 * 60);
+  assert.equal(first.reserved_until, env.clock + 20 * 60);
   // The holder extends twice more (three holds in all), then no further.
   env.clock += 60;
   await reserveAs(env, id, a);
   env.clock += 60;
   const third = await reserveAs(env, id, a);
-  await assert.rejects(reserveAs(env, id, a), (e) => e.status === 429 && /held too often/.test(e.message));
+  await assert.rejects(reserveAs(env, id, a), (e) => e.status === 429 && /as long as one buyer may/.test(e.message));
   // At the very second the hold ends it is free again, though the watchtower has not run.
   env.clock = third.reserved_until - 1;
   await assert.rejects(reserveAs(env, id, b), (e) => e.status === 409);
@@ -665,11 +670,12 @@ test("holds: who may hold, how often, and when a hold ends", async () => {
   await watch(env2);
   assert.equal((await env2.store.get("listing", two.id)).status, "open");
   // Having let a hold lapse, the same taker waits two hours; another taker does not.
-  env2.clock = held.reserved_until + 2 * 3600 - 45 * 60 - 1;
+  env2.clock = held.reserved_until + 2 * 3600 - 20 * 60 - 1;
   await assert.rejects(reserveAs(env2, two.id, a), (e) => e.status === 429 && /recently without paying/.test(e.message));
   env2.clock += 1;
   await reserveAs(env2, two.id, a);
-  // A listing is held at most twelve times a day by everyone together; the count starts again a day on.
+  // There is no daily limit per listing: a dozen unpaid holds in a row do not shut it for the
+  // day (audit 2026-12-02, H1); each hold simply ends after twenty minutes.
   const env3 = world();
   const three = await list(env3, null);
   let last;
@@ -677,13 +683,8 @@ test("holds: who may hold, how often, and when a hold ends", async () => {
     last = await reserveAs(env3, three.id, await sha(String(n).padStart(40, "h")), ip(n));
     env3.clock = last.reserved_until;
   }
-  await assert.rejects(reserveAs(env3, three.id, await sha("z".repeat(40)), ip(99)), (e) => e.status === 429 && /held too often today/.test(e.message));
-  const day0 = (await env3.store.get("listing", three.id)).holds.day;
-  env3.clock = day0 + 86400;
-  await assert.rejects(reserveAs(env3, three.id, await sha("z".repeat(40)), ip(98)), (e) => e.status === 429, "a day exactly is not yet a new day");
-  env3.clock = day0 + 86401;
-  await reserveAs(env3, three.id, await sha("z".repeat(40)), ip(97));
-  assert.equal((await env3.store.get("listing", three.id)).holds.n, 1);
+  const honest = await reserveAs(env3, three.id, await sha("z".repeat(40)), ip(99));
+  assert.equal(honest.reserved_until, env3.clock + 20 * 60, "the thirteenth buyer holds it like the first");
   // One address may ask six times an hour.
   const env4 = world();
   const four = await list(env4, null);
@@ -780,8 +781,8 @@ test("the board, the health report and the rate limits", async () => {
   await handle(env2, "GET", "/api/listings", null, "another");
   const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
   const body = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
-  for (let i = 0; i < 10; i++) await handle(env2, "POST", "/api/listings", body, "lister");
-  await assert.rejects(handle(env2, "POST", "/api/listings", body, "lister"), (e) => e.status === 429);
+  for (let i = 0; i < 10; i++) await handle(env2, "POST", "/api/listings", await listingBody(220 + i), "lister");
+  await assert.rejects(handle(env2, "POST", "/api/listings", await listingBody(230), "lister"), (e) => e.status === 429);
   for (let i = 0; i < 20; i++) await handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "taker").catch((e) => assert.equal(e.status, 404));
   await assert.rejects(handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "taker"), (e) => e.status === 429);
   for (let i = 0; i < 10; i++) await handle(env2, "POST", "/api/refunds", {}, "refunder").catch((e) => assert.equal(e.status, 400));
@@ -808,7 +809,7 @@ test("the watchtower's notes, counts and housekeeping", async () => {
   assert.equal((await env.store.get("listing", id)).swap.log.at(-1).what.length, 200);
   // The report counts what the run looked at and what it finished.
   const env2 = world();
-  await list(env2, null, 21);
+  await list(env2, null, 61);
   await list(env2, null, 31);
   const c = await collected(env2);
   let report = await watch(env2);
@@ -1340,4 +1341,34 @@ test("a payment that is already spent is never offered to a seller", async () =>
   env.chains.btc.add(cancel.hex);
   await assert.rejects(post(env, `/api/listings/${id}/take`, one.request), (e) => e.status === 409 && /already been spent/.test(e.message));
   assert.equal((await env.store.get("listing", id)).status, "open", "the listing is untouched");
+});
+
+test("one deposit backs one live listing at a time, even when two are made at once", async () => {
+  const env = world();
+  const body = await listingBody(81);
+  const make = (ip) => handle(env, "POST", "/api/listings", body, ip);
+  const { id } = await make("10.0.0.1");
+  await assert.rejects(make("10.0.0.2"), (e) => e.status === 409 && e.message.includes(id));
+  // Two at the same instant: one wins.
+  const env2 = world();
+  const both = await Promise.allSettled([handle(env2, "POST", "/api/listings", body, "a"), handle(env2, "POST", "/api/listings", body, "b")]);
+  assert.equal(both.filter((r) => r.status === "fulfilled").length, 1);
+  // Once the listing is over the deposit may back a new one.
+  await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
+  const { id: again } = await make("10.0.0.3");
+  assert.notEqual(again, id);
+  await assert.rejects(make("10.0.0.4"), (e) => e.status === 409);
+});
+
+test("with as many swaps in flight as the watchtower is asked to carry, new holds and takes wait", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  for (let n = 0; n < MAX_ACTIVE; n++) await env.store.put("listing", `busy${n}`, n % 2 ? "taken" : "locked", { updated: env.clock });
+  await assert.rejects(reserveAs(env, id, await sha("q".repeat(40))), (e) => e.status === 503 && /busy/.test(e.message));
+  const t = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(t.lockA.hex);
+  await assert.rejects(post(env, `/api/listings/${id}/take`, t.request), (e) => e.status === 503);
+  // One finishes: there is room again.
+  await env.store.put("listing", "busy0", "done", { updated: env.clock });
+  assert.ok((await reserveAs(env, id, await sha("q".repeat(40)))).reserved_until > env.clock);
 });

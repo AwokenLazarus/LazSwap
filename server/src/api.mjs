@@ -14,11 +14,20 @@ const LISTING_TTL = 30 * 24 * 3600;
 export const MAX_UNFUNDED = 200;
 export const UNFUNDED_TTL = 2 * 3600;
 // How long a taker has, after reserving a listing, to pay and hand in its take.
-export const RESERVE_SECS = 45 * 60;
+export const RESERVE_SECS = 20 * 60;
 const HEX = /^[0-9a-f]*$/;
+// Listings that are over: their deposit may back a new listing.
+const ENDED = ["cancelled", "expired", "done"];
 // The most of each coin one listing may carry while LazSwap is a beta (Mike, 2026-12-02):
 // 0.01 BTC and 3 XBT. A bug found in the beta then costs at most this much a swap.
 export const BETA_CAP = { btc: 1_000_000, xbt: 300_000_000 };
+// The most swaps in flight (taken or locked) the watchtower is asked to look after: it looks at
+// ten of each kind a minute, so every swap is seen every few minutes, well inside its windows
+// (audit 2026-12-02, H6). New holds and takes wait when it is full.
+export const MAX_ACTIVE = 25;
+async function capacity(env) {
+  if ((await env.store.list("listing", ["taken", "locked"], MAX_ACTIVE)).length >= MAX_ACTIVE) throw new HttpError(503, "LazSwap is busy with other swaps right now; try again in a little while");
+}
 const PAIRS = [["btc", "xbt"], ["xbt", "btc"]];
 
 export class HttpError extends Error {
@@ -100,6 +109,16 @@ async function createListing(env, body, ip) {
   const now = env.now();
   if ((await env.store.list("listing", ["unfunded"], MAX_UNFUNDED)).length >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   const id = newId();
+  // One live listing per deposit: otherwise one deposit could fund hundreds of listings and fill
+  // the board (audit 2026-12-02, H2). The deposit's record names the listing it backs, as its
+  // status, so that taking it over from an ended listing is one atomic compare-and-swap.
+  const mark = { updated: now, listing: id };
+  if (!(await env.store.claim("deposit", deposit_script, id, mark))) {
+    const held = await env.store.get("deposit", deposit_script);
+    const other = held && (await env.store.get("listing", held.status));
+    if (other && !ENDED.includes(other.status)) throw new HttpError(409, `this deposit already backs listing ${other.id}`);
+    if (!held || !(await env.store.put("deposit", deposit_script, id, mark, [held.status]))) throw new HttpError(409, "this deposit is being listed by another request, try again");
+  }
   const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
   await env.store.put("listing", id, "unfunded", doc);
@@ -138,12 +157,15 @@ async function cancel(env, id, token) {
 
 // A taker says it is about to pay. The listing is held for it for a while, so that two takers
 // do not both pay for one listing (the second would wait two days for a refund).
-const MAX_HOLDS_PER_TAKER = 3;      // the first hold and two extensions: 135 minutes in all
-const MAX_HOLDS_PER_DAY = 12;       // for one listing, from everyone
+const MAX_HOLDS_PER_TAKER = 3;      // the first hold and two extensions: an hour in all
 const HOLD_COOLDOWN = 2 * 3600;     // after an unpaid hold, before the same taker may hold again
+// There is no daily limit per listing: that let a dozen unpaid holds shut a listing for the rest
+// of the day (audit 2026-12-02, H1). Holds are short instead, so that keeping a listing held
+// takes a fresh hold, from a fresh address, every twenty minutes.
 
 async function reserve(env, id, body, ip) {
   await limit(env, `reserve/${ip}`, 6, 3600);
+  await capacity(env);
   const l = await getListing(env, id);
   const now = env.now();
   const who = hex(body.auth_hash, 32, "auth_hash");
@@ -155,7 +177,7 @@ async function reserve(env, id, body, ip) {
   if (now - h.day > 86400) Object.assign(h, { day: now, n: 0, takers: {} });
   const t = (h.takers[who] ||= { n: 0, last: 0 });
   if (!mine && t.n > 0 && now - t.last < HOLD_COOLDOWN) throw new HttpError(429, "you held this listing recently without paying; try later");
-  if (t.n >= MAX_HOLDS_PER_TAKER || h.n >= MAX_HOLDS_PER_DAY) throw new HttpError(429, "this listing has been held too often today");
+  if (t.n >= MAX_HOLDS_PER_TAKER) throw new HttpError(429, "you have held this listing as long as one buyer may");
   t.n++; t.last = now; h.n++;
   if (Object.keys(h.takers).length > 40) delete h.takers[Object.keys(h.takers)[0]];
   l.reserved_by = who;
@@ -171,6 +193,7 @@ async function reserve(env, id, body, ip) {
 // that fails any of it never touches the listing.
 async function take(env, id, body, ip) {
   await limit(env, `take/${ip}`, 20, 3600);
+  await capacity(env);
   const email = emailOf(body);
   const l = await getListing(env, id);
   const taker = hex(body.auth_hash, 32, "auth_hash");
@@ -230,7 +253,8 @@ async function notifySeller(env, l) {
   await env.store.put("email", l.id, "kept", { ...e, sent: env.now(), updated: env.now() });
   // The seller must lock while SELLER_MIN_LEFT (20 h) is left on the buyer's lock.
   const hours = Math.max(0, Math.floor((l.swap.refund_a_time - 20 * 3600 - env.now()) / 3600));
-  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it or decline it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the buyer is refunded when their waiting time ends and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  const refundIn = Math.max(0, Math.round((l.swap.refund_a_time - env.now()) / 3600));
+  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it or decline it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the buyer is refunded after ${refundIn} hours and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 

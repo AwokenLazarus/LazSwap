@@ -6,6 +6,7 @@ import { D1Store } from "./store.mjs";
 import { handle, HttpError, MAX_BODY, BETA_CAP } from "./api.mjs";
 import { watch } from "./watch.mjs";
 import { sendMail } from "./smtp.mjs";
+import { readLimited } from "./body.mjs";
 
 let swapPromise;
 
@@ -44,8 +45,10 @@ export default {
       if (request.method === "POST") {
         // The page and the API share an origin; a form on another site cannot post JSON here.
         if (!(request.headers.get("content-type") || "").startsWith("application/json")) throw new HttpError(415, "send JSON");
-        const text = await request.text();
-        if (text.length > MAX_BODY) throw new HttpError(413, "too large");
+        // Refused before reading where the size is declared; otherwise read in pieces and cut off
+        // at the limit, never held whole (audit 2026-12-02, M4).
+        if (Number(request.headers.get("content-length") || 0) > MAX_BODY) throw new HttpError(413, "too large");
+        const text = await readLimited(request, MAX_BODY);
         try { body = JSON.parse(text); } catch { throw new HttpError(400, "not JSON"); }
         if (!body || typeof body !== "object") throw new HttpError(400, "not an object");
       }

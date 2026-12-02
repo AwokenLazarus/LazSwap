@@ -26,3 +26,7 @@ crons = ["* * * * *"]
 
 [observability]
 enabled = true
+
+# Workers Paid: the scheduled watchtower may use up to 30 s of CPU a run (audit 2026-12-02, C1).
+[limits]
+cpu_ms = 30000

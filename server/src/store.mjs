@@ -12,6 +12,12 @@ export class MemoryStore {
     this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated }));
     return true;
   }
+  // Writes only if nothing is stored under that id yet; true if it wrote.
+  async claim(kind, id, status, doc) {
+    if (this.docs.has(`${kind}/${id}`)) return false;
+    this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated }));
+    return true;
+  }
   async list(kind, statuses, limit = 200) {
     return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status))
       .sort((a, b) => b.updated - a.updated).slice(0, limit).map((d) => structuredClone(d));
@@ -53,6 +59,11 @@ export class D1Store {
     await this.db.prepare("INSERT INTO docs (kind, id, status, updated, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO UPDATE SET status = excluded.status, updated = excluded.updated, body = excluded.body")
       .bind(kind, id, status, doc.updated, body).run();
     return true;
+  }
+  async claim(kind, id, status, doc) {
+    const body = JSON.stringify({ ...doc, id, kind, status });
+    const r = await this.db.prepare("INSERT INTO docs (kind, id, status, updated, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, id) DO NOTHING").bind(kind, id, status, doc.updated, body).run();
+    return (r.meta?.changes ?? 0) > 0;
   }
   async list(kind, statuses, limit = 200) {
     const marks = statuses.map(() => "?").join(",");

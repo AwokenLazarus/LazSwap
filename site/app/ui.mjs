@@ -94,7 +94,7 @@ function takeForm(l) {
       el("select", { name: "lock" }, el("option", { value: "48", textContent: "48 hours (gives the seller time to answer)", selected: true }), el("option", { value: "24", textContent: "24 hours (the seller must answer within a few hours)" }))),
     el("label", { textContent: "Email me when the seller has locked the coins (optional)" }, el("input", { name: "email", type: "email", placeholder: "you@example.org", autocomplete: "off", spellcheck: false })),
     el("p", { className: "hint", textContent: "Used for that one message and then deleted. Once the seller has locked, this page must be open within about 5 hours to collect. Without an email, keep this page open or look in every hour or two." }),
-    el("p", { className: "hint", textContent: `You will pay ${coins(t.amount_a)} ${NAME[t.chain_a]} plus your wallet's own network fee. The listing is held for you for 45 minutes. If the seller never answers, your payment returns after the time you chose.` }),
+    el("p", { className: "hint", textContent: `You will pay ${coins(t.amount_a)} ${NAME[t.chain_a]} plus your wallet's own network fee. The listing is held for you for 20 minutes, and longer once your payment is seen. If the seller never answers, your payment returns after the time you chose.` }),
     el("button", { type: "submit", className: "primary", textContent: "Hold this listing and show me where to pay" }),
     el("p", { className: "out" }));
   form.addEventListener("submit", async (e) => {
