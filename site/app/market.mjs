@@ -62,9 +62,10 @@ export function drawSnapshot(box, listings, p) {
   const b = best(buys, false), s = best(sells, true);
   box.hidden = false;
   box.replaceChildren(
-    tile("NonKYC price", `${priceFmt(p.mid)} BTC per XBT`, p.xbt_usd ? `≈ ${usdFmt(p.xbt_usd)} per XBT` : ""),
-    tile("Best price here to buy XBT", b ? `${priceFmt(b)} BTC per XBT` : "no listing", b ? vs(b) : "", b ? b <= p.mid : undefined),
-    tile("Best price here to sell XBT", s ? `${priceFmt(s)} BTC per XBT` : "no listing", s ? vs(s) : "", s ? s >= p.mid : undefined),
+    // XBT as the unit (Mike, 2026-12-05): 1 SPM = N XBT first, SPM per XBT under it.
+    tile("NonKYC price", `1 SPM = ${(1 / p.mid).toFixed(1)} XBT`, `${priceFmt(p.mid)} SPM per XBT${p.xbt_usd ? ` · ≈ ${usdFmt(p.xbt_usd)} per XBT` : ""}`),
+    tile("Best price here to buy XBT", b ? `${priceFmt(b)} SPM per XBT` : "no listing", b ? vs(b) : "", b ? b <= p.mid : undefined),
+    tile("Best price here to sell XBT", s ? `${priceFmt(s)} SPM per XBT` : "no listing", s ? vs(s) : "", s ? s >= p.mid : undefined),
   );
 }
 
@@ -170,7 +171,7 @@ function tooltip(wrap) {
 function priceChart(now, span, swaps) {
   const wrap = el("figure", { className: "chart" });
   const head = el("figcaption", {},
-    el("span", { className: "chart-h", textContent: "XBT price in BTC" }),
+    el("span", { className: "chart-h", textContent: "XBT price in SPM" }),
     el("span", { className: "legend" },
       el("span", { className: "lg-line", "aria-hidden": "true" }), el("span", { textContent: "NonKYC" }),
       el("span", { className: "lg-dot", "aria-hidden": "true" }), el("span", { textContent: "Swap on LazSwap" })));
@@ -193,7 +194,7 @@ function priceChart(now, span, swaps) {
   const t0 = now - span;
   const x = (t) => f.l + ((t - t0) / span) * (f.r - f.l);
   const y = (v) => f.b - ((v - lo) / (hi - lo)) * (f.b - f.t);
-  const g = svg("svg", { viewBox: `0 0 ${f.w} ${f.h}`, width: f.w, height: f.h, role: "img", "aria-label": L("NonKYC's XBT price in BTC over time, with the swaps finished on LazSwap marked", "NonKYC 上 XBT 的 BTC 价格走势，并标出 LazSwap 上已完成的兑换") });
+  const g = svg("svg", { viewBox: `0 0 ${f.w} ${f.h}`, width: f.w, height: f.h, role: "img", "aria-label": L("NonKYC's XBT price in SPM over time, with the swaps finished on LazSwap marked", "NonKYC 上 XBT 的 SPM 价格走势，并标出 LazSwap 上已完成的兑换") });
   for (const v of ticks(lo, hi, 4)) {
     g.append(svg("line", { x1: f.l, x2: f.r, y1: y(v), y2: y(v), class: "grid" }));
     g.append(svg("text", { x: f.l - 8, y: y(v) + 4, "text-anchor": "end", class: "axis" }, priceFmt(v)));
@@ -223,7 +224,7 @@ function priceChart(now, span, swaps) {
     cross.setAttribute("x1", x(p[0])); cross.setAttribute("x2", x(p[0]));
     knob.setAttribute("cx", x(p[0])); knob.setAttribute("cy", y(p[1]));
     cross.setAttribute("visibility", "visible"); knob.setAttribute("visibility", "visible");
-    tip.show((x(p[0]) / f.w) * wrap.clientWidth, (y(p[1]) / f.h) * g.getBoundingClientRect().height + head.offsetHeight, [when(p[0]), `NonKYC: ${priceFmt(p[1])} BTC per XBT${usd(p[1])}`]);
+    tip.show((x(p[0]) / f.w) * wrap.clientWidth, (y(p[1]) / f.h) * g.getBoundingClientRect().height + head.offsetHeight, [when(p[0]), `NonKYC: ${priceFmt(p[1])} SPM per XBT${usd(p[1])}`]);
   });
   hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); knob.setAttribute("visibility", "hidden"); tip.hide(); });
   g.append(hit);
@@ -233,7 +234,7 @@ function priceChart(now, span, swaps) {
     const cx = x(s.at), cy = y(p);
     const dot = svg("circle", { cx, cy, r: 5, class: "swap-dot" });
     const target = svg("circle", { cx, cy, r: 12, class: "hit", tabindex: 0 });
-    const lines = [when(s.at), `Taker ${s.sold ? "bought" : "sold"} ${xbtFmt(s.xbt)} for ${(s.btc / 1e8).toFixed(8).replace(/0+$/, "")} BTC`, `${priceFmt(p)} BTC per XBT · NonKYC then ${priceFmt(near(s.at))}`];
+    const lines = [when(s.at), `Taker ${s.sold ? "bought" : "sold"} ${xbtFmt(s.xbt)} for ${(s.btc / 1e8).toFixed(8).replace(/0+$/, "")} SPM`, `${priceFmt(p)} SPM per XBT · NonKYC then ${priceFmt(near(s.at))}`];
     const on = () => { dot.classList.add("on"); tip.show((cx / f.w) * wrap.clientWidth, (cy / f.h) * g.getBoundingClientRect().height + head.offsetHeight, lines); };
     const off = () => { dot.classList.remove("on"); tip.hide(); };
     target.addEventListener("pointerenter", on); target.addEventListener("pointerleave", off);
@@ -303,11 +304,11 @@ function table(swaps) {
     el("td", { textContent: when(s.at) }),
     el("td", { textContent: s.sold ? "Bought XBT" : "Sold XBT" }),
     el("td", { textContent: xbtFmt(s.xbt) }),
-    el("td", { textContent: `${(s.btc / 1e8).toFixed(8)} BTC` }),
-    el("td", { textContent: `${priceFmt(s.btc / s.xbt)} BTC per XBT` })));
+    el("td", { textContent: `${(s.btc / 1e8).toFixed(8)} SPM` }),
+    el("td", { textContent: `${priceFmt(s.btc / s.xbt)} SPM per XBT` })));
   return el("details", { className: "swaps-table" },
     el("summary", { textContent: `Swaps in this range as a table (${swaps.length})` }),
     swaps.length
-      ? el("table", {}, el("thead", {}, el("tr", {}, ...["When", "Taker", "Amount", "BTC", "Price"].map((h) => el("th", { textContent: h })))), el("tbody", {}, ...rows))
+      ? el("table", {}, el("thead", {}, el("tr", {}, ...["When", "Taker", "Amount", "SPM", "Price"].map((h) => el("th", { textContent: h })))), el("tbody", {}, ...rows))
       : el("p", { className: "small", textContent: "No swaps in this range." }));
 }

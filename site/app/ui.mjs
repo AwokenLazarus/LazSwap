@@ -16,13 +16,19 @@ const el = (tag, props = {}, ...kids) => {
   for (const k of kids) n.append(k);
   return n;
 };
-const NAME = { xbt: "XBT", btc: "BTC" };
+// The coins' names on LazSwap (Mike, 2026-12-05): the blake2b chain is Bitcoin XBT; the SHA-256 chain
+// is SHA-256 SPM, which most wallets and exchanges show as "BTC". Internally they stay `xbt`/`btc`.
+const NAME = { xbt: "XBT", btc: "SPM" };
+const FULL = { xbt: "Bitcoin XBT", btc: "SHA-256 SPM" };
+// "a … wallet", saying what an SPM wallet calls the coin (review 32): English and Chinese.
+const aWallet = (c) => (c === "btc" ? "an SPM wallet (most wallets show the coin as \"BTC\")" : "an XBT wallet");
+const zhWallet = (c) => (c === "btc" ? "SPM 钱包（大多数钱包显示为“BTC”）" : "XBT 钱包");
 const EXPLORER = { xbt: "https://mempool.lazarus-xbt.xyz", btc: "https://mempool.space" };
 // Beta limits, in sats of each coin: about 250 dollars.
 // The server's beta caps (server/src/api.mjs BETA_CAP): checked here first, for a clear message.
 const CAP = { xbt: 300_000_000, btc: 1_000_000 };
 
-const chip = (c) => el("span", { className: `coin ${c}`, textContent: NAME[c] });
+const chip = (c) => el("span", { className: `coin ${c}`, textContent: FULL[c] });
 const other = (c) => (c === "xbt" ? "btc" : "xbt");
 const coins = (sats) => (sats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "");
 function sats(text) {
@@ -100,7 +106,7 @@ async function loadBoard() {
     const btn = el("button", { textContent: mine.has(l.id) ? "Yours" : "Take", disabled: mine.has(l.id) || l.status === "reserved" || !l.funded });
     btn.addEventListener("click", () => takeForm(l));
     return el("tr", {}, el("td", {}, chip(t.chain_b), ` ${coins(t.amount_b)}`, usdOf(t.chain_b, t.amount_b)), el("td", {}, chip(t.chain_a), ` ${coins(t.amount_a)}`, usdOf(t.chain_a, t.amount_a)),
-      el("td", { textContent: `${perXbt(t).toFixed(8)} BTC per XBT` }), el("td", {}, who, " ", state), el("td", {}, btn));
+      el("td", { textContent: `${perXbt(t).toFixed(8)} SPM per XBT` }), el("td", {}, who, " ", state), el("td", {}, btn));
   });
   box.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["You get", "You pay", "Price", "", ""].map((h) => el("th", { textContent: h })))), el("tbody", {}, ...rows)));
 }
@@ -110,7 +116,7 @@ let usdRate = null;
 const usdFmt = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: v < 100 ? 2 : 0 }).format(v);
 function usdOf(chain, sats) {
   if (!usdRate?.[chain]) return "";
-  return el("span", { className: "usd", title: `At ${usdFmt(usdRate.btc)} per BTC (mempool.space)${chain === "xbt" ? " and NonKYC's XBT/BTC midpoint" : ""}`, textContent: `≈ ${usdFmt((sats / 1e8) * usdRate[chain])}` });
+  return el("span", { className: "usd", title: `At ${usdFmt(usdRate.btc)} per SPM (mempool.space)${chain === "xbt" ? " and NonKYC's XBT/SPM midpoint" : ""}`, textContent: `≈ ${usdFmt((sats / 1e8) * usdRate[chain])}` });
 }
 
 // A listing's price in BTC per XBT, whichever way it goes.
@@ -137,7 +143,7 @@ function takeForm(l) {
     el("div", { className: "addr-grid" },
       addrField("refund", pay, `Your ${NAME[pay]} address`, `Your ${NAME[pay]} comes back here if the swap stops.`),
       addrField("receive", get, `Your ${NAME[get]} address`, `Your ${NAME[get]} arrives here.`)),
-    el("p", { className: "hint warn-hint", textContent: "XBT and BTC addresses both start with bc1 and look alike. Copy each one from the matching wallet." }),
+    el("p", { className: "hint warn-hint", textContent: "XBT and SPM addresses both start with bc1 and look alike. Copy each one from the matching wallet. Your SPM wallet probably calls it \"BTC\"." }),
     el("fieldset", { className: "choices" }, el("legend", { textContent: "If the seller never answers, refund me after" }),
       choice("lock", "48", "48 hours", "Recommended. Gives the seller time to answer.", true),
       choice("lock", "24", "24 hours", "Faster refund. The seller must answer within a few hours.", false)),
@@ -177,7 +183,7 @@ function sellCoins() {
   const sell = sellForm.sell.value, get = other(sell);
   for (const n of sellForm.querySelectorAll("[data-coin]")) {
     const c = n.dataset.coin === "sell" ? sell : get;
-    if (n.classList.contains("coin")) { n.className = `coin ${c}`; n.textContent = NAME[c]; }
+    if (n.classList.contains("coin")) { n.className = `coin ${c}`; n.textContent = n.closest(".amt") ? NAME[c] : FULL[c]; }
   }
   const recv = sellForm.querySelector('label.addr[data-coin="get"]'), ref = sellForm.querySelector('label.addr[data-coin="sell"]');
   recv.querySelector(".addr-h").lastChild.textContent = ` Your ${NAME[get]} address`;
@@ -212,7 +218,7 @@ function showPrice() {
     out.classList.add(Math.abs(diff) > 15 ? "far" : diff > 0 ? "above" : "below");
     if (Math.abs(diff) > 15) parts.push("far from market: check the amounts");
   }
-  if (amount > CAP[sell] || want > CAP[get]) { parts.push(`over the beta limit (${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} BTC)`); out.classList.add("far"); }
+  if (amount > CAP[sell] || want > CAP[get]) { parts.push(`over the beta limit (${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} SPM)`); out.classList.add("far"); }
   out.textContent = parts.join(" · ");
 }
 
@@ -258,7 +264,7 @@ $("sell-form").addEventListener("submit", async (e) => {
   try {
     const sell = f.sell.value;
     const amount = sats(f.amount.value), want = sats(f.want.value);
-    if (amount > CAP[sell] || want > CAP[other(sell)]) throw new Error(`During the beta a listing is limited to ${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} BTC.`);
+    if (amount > CAP[sell] || want > CAP[other(sell)]) throw new Error(`During the beta a listing is limited to ${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} SPM.`);
     const email = f.email.value.trim() || undefined;
     await flow.list({ sell, amount, want, receive: f.receive.value.trim(), refund: f.refund.value.trim(), email });
     await backup(email);
@@ -304,15 +310,39 @@ function copyButton(text) {
   return b;
 }
 
-// Where to pay: the address and amount with copy buttons, and a QR code of both (BIP21) for
-// scanning with a phone wallet (Mike, first live swap).
+// Where to pay (Mike, 2026-12-05): first which coin this is, with a warning that both chains' addresses
+// look alike and that most wallets call SPM "BTC"; the address, amount and QR code only after the
+// payer says their wallet sends that coin. The QR code holds the address alone, not a "bitcoin:" link,
+// which a phone would open in its default wallet, whichever chain that is.
+const coinChecked = new Set(); // addresses whose coin was confirmed, while this page is open
+const CHECK = {
+  btc: {
+    warn: "Check which coin you are sending. This address is for SHA-256 SPM, which most wallets and exchanges call \"BTC\" or \"Bitcoin\". Both chains use addresses that look the same.",
+    button: "I've checked: my wallet is sending SHA-256 SPM (shown there as BTC)",
+  },
+  xbt: {
+    warn: "Check which coin you are sending. This address is for Bitcoin XBT, the blake2b chain. Do not send from a wallet or exchange account that holds the SHA-256 coin, which most call \"BTC\" or \"Bitcoin\". Both chains use addresses that look the same.",
+    button: "I've checked: my wallet is sending Bitcoin XBT",
+  },
+};
+// What happens to the other chain's coins sent here by mistake.
+const MISTAKE = {
+  seller: "Sent the other coin by mistake? This page sends it back to your refund address on that coin's chain, while it is open.",
+  taker: "Sent the other coin by mistake? It comes back to your refund address on that coin's chain at your refund time.",
+};
 function payBox(label, address, amount, chain, role = "taker") {
-  const uri = `bitcoin:${address}?amount=${coins(amount)}`;
-  return el("div", { className: "pay" }, el("div", { className: "pay-qr" }, qr(uri)),
+  const box = el("div", { className: `pay-wrap pay-${chain}` });
+  const details = () => el("div", { className: "pay" }, el("div", { className: "pay-qr" }, qr(address)),
     el("div", { className: "pay-text" }, el("div", { className: "small", textContent: label }),
-      el("div", {}, el("code", { textContent: address }), " ", copyButton(address)),
+      el("div", {}, chip(chain), " ", el("code", { textContent: address }), " ", copyButton(address)),
       el("div", {}, "Amount: ", el("code", { textContent: coins(amount) }), ` ${NAME[chain]} `, copyButton(coins(amount))),
-      el("div", { className: chain === "xbt" ? "small warn-hint" : "small", textContent: chain === "xbt" ? (role === "seller" ? "Scan with your XBT wallet only. XBT and BTC addresses look the same: BTC sent here by mistake is swept back to your refund address on the BTC chain by this page, while it is open." : "Scan with your XBT wallet only. XBT and BTC addresses look the same: BTC sent here by mistake only comes back at your refund time, to your refund address on the BTC chain.") : `Scan with your ${NAME[chain]} wallet: the code holds the address and the exact amount.` })));
+      el("div", { className: "small", textContent: "The QR code holds the address only: enter the amount in your wallet." }),
+      el("div", { className: "small warn-hint", textContent: MISTAKE[role === "seller" ? "seller" : "taker"] })));
+  if (coinChecked.has(address)) { box.append(details()); return box; }
+  const ok = el("button", { type: "button", className: "chain-ok", textContent: CHECK[chain].button });
+  ok.addEventListener("click", () => { coinChecked.add(address); box.replaceChildren(details()); });
+  box.append(el("div", { className: `warnbox chain-check ${chain}` }, el("p", {}, chip(chain)), el("p", { textContent: CHECK[chain].warn }), ok));
+  return box;
 }
 
 const txLink = (chain, txid, text) => el("a", { href: `${EXPLORER[chain]}/tx/${txid}`, target: "_blank", rel: "noopener noreferrer", textContent: text });
@@ -359,12 +389,12 @@ function card(r) {
   const t = r.terms;
   const title = r.role === "seller" ? `Selling ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}` : `Buying ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}`;
   const c = el("div", { className: "card" }, el("h3", { textContent: title }), stepper(r), el("p", { className: "note", textContent: r.note || "" }));
-  if (r.role === "seller" && r.phase === "listed" && !r.funded) c.append(payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet to`, r.deposit_address, r.deposit_sats, t.chain_b, "seller"));
+  if (r.role === "seller" && r.phase === "listed" && !r.funded) c.append(payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet${t.chain_b === "btc" ? " (it shows the coin as BTC)" : ""} to`, r.deposit_address, r.deposit_sats, t.chain_b, "seller"));
   if (r.role === "taker" && r.phase === "pay") {
     if (r.pay_seen_txid) {
       c.append(el("p", { className: "seen" }, "✓ Payment seen on chain: ", txLink(t.chain_a, r.pay_seen_txid, "view it"), " · waiting for its first confirmation."));
     } else {
-      c.append(payBox(`Pay from your ${NAME[t.chain_a]} wallet, exactly this amount, to`, r.lock_a_address, r.amount, t.chain_a));
+      c.append(payBox(`Pay from your ${NAME[t.chain_a]} wallet${t.chain_a === "btc" ? " (it shows the coin as BTC)" : ""}, exactly this amount, to`, r.lock_a_address, r.amount, t.chain_a));
     }
     c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}, and longer once your payment is seen. Pay in one payment of exactly this amount. If it is slow to confirm you may speed it up (replace-by-fee, or child-pays-for-parent from its change), as long as the faster version still pays exactly this amount to this address: the swap starts from whichever version confirms. Keep this page open until it says the seller has been told.` }));
   }
@@ -383,21 +413,21 @@ function card(r) {
   // the translator does not match), with the same links in the same places.
   const zh = i18n.lang === "zh-CN";
   for (const [key, w] of Object.entries(r.twin_refunds || {})) {
-    const oc = other(t.chain_a), what = w.copy ? `A copy of your payment` : `${coins(w.value)} ${NAME[oc]} sent to this swap's address with a ${NAME[oc]} wallet`;
+    const oc = other(t.chain_a), what = w.copy ? `A copy of your payment` : `${coins(w.value)} ${NAME[oc]} sent to this swap's address with ${aWallet(oc)}`;
     if (zh) {
-      const who = w.copy ? "你付款的一份副本" : `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${NAME[oc]} 钱包转到了这个兑换地址，它`;
-      c.append(el("div", { className: "warnbox" }, `${who}出现在 ${NAME[oc]} 链上（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已退回" : "本页面会把它退回"}到你在 ${NAME[oc]} 链上的退款地址${w.done ? "" : `，时间为你的退款时间 ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}：`, txLink(oc, w.txid, "退款交易"), `。该地址属于你填写的退款钱包${w.copy ? "" : `；要使用那里的 ${NAME[oc]}，请把该钱包的私钥导入一个 ${NAME[oc]} 钱包`}。${w.done ? "" : "在此之前请保留本页面或你的备份。"}`));
+      const who = w.copy ? "你付款的一份副本" : `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${zhWallet(oc)}转到了这个兑换地址，它`;
+      c.append(el("div", { className: "warnbox" }, `${who}出现在 ${NAME[oc]} 链上（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已退回" : "本页面会把它退回"}到你在 ${NAME[oc]} 链上的退款地址${w.done ? "" : `，时间为你的退款时间 ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}：`, txLink(oc, w.txid, "退款交易"), `。该地址属于你填写的退款钱包${w.copy ? "" : `；要使用那里的 ${NAME[oc]}，请把该钱包的私钥导入一个 ${zhWallet(oc)}`}。${w.done ? "" : "在此之前请保留本页面或你的备份。"}`));
       continue;
     }
-    c.append(el("div", { className: "warnbox" }, `${what} is on the ${NAME[oc]} chain (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has come back" : "This page sends it back"} to your refund address on the ${NAME[oc]} chain${w.done ? "" : ` at your refund time, ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}: `, txLink(oc, w.txid, "the refund"), `. That address belongs to the wallet you gave for refunds; ${w.copy ? "" : `to spend ${NAME[oc]} there, open that wallet's key in a ${NAME[oc]} wallet. `}Keep this page or your backup until then.`));
+    c.append(el("div", { className: "warnbox" }, `${what} is on the ${NAME[oc]} chain (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has come back" : "This page sends it back"} to your refund address on the ${NAME[oc]} chain${w.done ? "" : ` at your refund time, ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}: `, txLink(oc, w.txid, "the refund"), `. That address belongs to the wallet you gave for refunds; ${w.copy ? "" : `to spend ${NAME[oc]} there, open that wallet's key in ${aWallet(oc)}. `}Keep this page or your backup until then.`));
   }
   for (const [key, w] of Object.entries(r.deposit_twins || {})) {
     const oc = other(t.chain_b);
     if (zh) {
-      c.append(el("div", { className: "warnbox" }, `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${NAME[oc]} 钱包转到了这个挂单的存款地址（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已被归集" : "本页面正在把它归集"}回你在 ${NAME[oc]} 链上的退款地址：`, txLink(oc, w.txid, "归集交易"), `。该地址属于你填写的退款钱包；要使用那里的 ${NAME[oc]}，请把它的私钥导入一个 ${NAME[oc]} 钱包。`));
+      c.append(el("div", { className: "warnbox" }, `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${zhWallet(oc)}转到了这个挂单的存款地址（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已被归集" : "本页面正在把它归集"}回你在 ${NAME[oc]} 链上的退款地址：`, txLink(oc, w.txid, "归集交易"), `。该地址属于你填写的退款钱包；要使用那里的 ${NAME[oc]}，请把它的私钥导入一个 ${zhWallet(oc)}。`));
       continue;
     }
-    c.append(el("div", { className: "warnbox" }, `${coins(w.value)} ${NAME[oc]} was sent to this listing's deposit address with a ${NAME[oc]} wallet (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has been swept back" : "This page is sweeping it back"} to your refund address on the ${NAME[oc]} chain: `, txLink(oc, w.txid, "the sweep"), `. That address belongs to the wallet you gave for refunds; to spend ${NAME[oc]} there, open its key in a ${NAME[oc]} wallet.`));
+    c.append(el("div", { className: "warnbox" }, `${coins(w.value)} ${NAME[oc]} was sent to this listing's deposit address with ${aWallet(oc)} (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has been swept back" : "This page is sweeping it back"} to your refund address on the ${NAME[oc]} chain: `, txLink(oc, w.txid, "the sweep"), `. That address belongs to the wallet you gave for refunds; to spend ${NAME[oc]} there, open its key in ${aWallet(oc)}.`));
   }
   const links = el("p", { className: "small" });
   if (r.lock_a_txid) links.append(txLink(t.chain_a, r.lock_a_txid, "buyer's payment"), " · ");
@@ -613,7 +643,7 @@ try {
   const verifySpend = verifier(swap);
   flow = new Flow({ swap, chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) }, api, store });
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-  status(operator() ? `Ready. A seller's lock is collected after ${CONFIRMATIONS.xbt} confirmations on XBT or ${CONFIRMATIONS.btc} on BTC; a seller locks after the buyer's payment has as many.` : "LazSwap is still being tested and is not open yet. You can look around; listing and taking are switched off.");
+  status(operator() ? `Ready. A seller's lock is collected after ${CONFIRMATIONS.xbt} confirmations on XBT or ${CONFIRMATIONS.btc} on SPM; a seller locks after the buyer's payment has as many.` : "LazSwap is still being tested and is not open yet. You can look around; listing and taking are switched off.");
   gate();
   // swap.lazarus-xbt.xyz/#check shows whether this browser reaches the explorers and agrees
   // with them on the time.

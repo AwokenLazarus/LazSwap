@@ -839,12 +839,12 @@ test("fee and clock limits hold at their edges", async () => {
   await assert.rejects(f.checkFees(terms({ fee_rate_b: 20_001 })), /far above today's rate/);
   w.ledgers.btc.feeRate = 5;
   await f.checkFees(terms({ fee_rate_a: 5000 }));
-  await assert.rejects(f.checkFees(terms({ fee_rate_a: 4999 })), /BTC is below today's rate/);
+  await assert.rejects(f.checkFees(terms({ fee_rate_a: 4999 })), /SPM is below today's rate/);
   await f.checkFees(terms({ fee_rate_a: 50_000, amount_a: 100_000_000 }));
   await assert.rejects(f.checkFees(terms({ fee_rate_a: 50_001, amount_a: 100_000_000 })), /far above/);
   w.ledgers.btc.feeRate = 1;
   // A fee that would be more than a tenth of the coin.
-  await assert.rejects(f.checkFees(terms({ fee_rate_a: 20_000, amount_a: 20_000 })), /amount of BTC is too small/);
+  await assert.rejects(f.checkFees(terms({ fee_rate_a: 20_000, amount_a: 20_000 })), /amount of SPM is too small/);
   assert.equal(await f.feeRate("btc"), 2000, "twice the going rate, never under the floor");
   w.ledgers.btc.feeRate = 7;
   assert.equal(await f.feeRate("btc"), 14_000);
@@ -1476,10 +1476,10 @@ test("fee and amount messages name the chain; a fee of exactly a tenth is allowe
   const f = w.party();
   const terms = (over) => ({ ...x.listing.terms, ...over });
   await assert.rejects(f.checkFees(terms({ fee_rate_b: 20_001 })), /mining fee for XBT is far above/);
-  await assert.rejects(f.checkFees(terms({ fee_rate_a: 20_001 })), /mining fee for BTC is far above/);
+  await assert.rejects(f.checkFees(terms({ fee_rate_a: 20_001 })), /mining fee for SPM is far above/);
   // 200 vbytes at 10 sat/vB is 2,000 sats: a tenth of 20,000 exactly.
   await f.checkFees(terms({ fee_rate_a: 10_000, amount_a: 20_000 }));
-  await assert.rejects(f.checkFees(terms({ fee_rate_a: 10_001, amount_a: 20_000 })), /amount of BTC is too small/);
+  await assert.rejects(f.checkFees(terms({ fee_rate_a: 10_001, amount_a: 20_000 })), /amount of SPM is too small/);
   await assert.rejects(f.checkFees(terms({ fee_rate_b: 10_001, amount_b: 20_000 })), /amount of XBT is too small/);
   // A listing whose deposit covers exactly what it sells is funded.
   const l = structuredClone(x.listing);

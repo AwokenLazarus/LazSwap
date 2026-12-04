@@ -97,7 +97,7 @@ function checkTerms(env, terms) {
   for (const n of [amount_a, amount_b, fee_rate_a, fee_rate_b]) if (!Number.isSafeInteger(n) || n <= 0) throw bad("terms: numbers");
   // `env.cap` is BETA_CAP in the Worker (worker.mjs); tests not about the cap leave it out.
   for (const [chain, amount] of [[chain_a, amount_a], [chain_b, amount_b]]) {
-    if (env.cap && amount > env.cap[chain]) throw bad(`terms: while LazSwap is in beta a listing carries at most ${env.cap[chain] / 1e8} ${chain.toUpperCase()}`);
+    if (env.cap && amount > env.cap[chain]) throw bad(`terms: while LazSwap is in beta a listing carries at most ${env.cap[chain] / 1e8} ${chain === "btc" ? "SPM" : "XBT"}`);
   }
   const clean = { chain_a, chain_b, amount_a, amount_b, fee_rate_a, fee_rate_b, service_fee: null };
   try { env.swap({ op: "terms_check", terms: clean }); } catch (e) { throw bad(`terms: ${e.message}`); }

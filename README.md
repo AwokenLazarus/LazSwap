@@ -1,11 +1,15 @@
 # LazSwap
 
-Swap XBT and BTC directly with another person, on chain, from a web page:
+Swap Bitcoin XBT (blake2b) and SHA-256 SPM (the SHA-256 chain, which most wallets and exchanges call "BTC") directly with another person, on chain, from a web page:
 [swap.lazarus-xbt.xyz](https://swap.lazarus-xbt.xyz/). No account, no fee between users, and
 nobody in the middle holds a key or a coin.
 
 **Status: beta, small amounts only.** The swap has passed on two regtest chains and is being
 tested on mainnet. XMR is planned, not built.
+
+In the code, the API and the bot, the two coins keep their internal names `xbt` and `btc`; the
+page shows them as Bitcoin XBT and SHA-256 SPM, and warns before every payment that most wallets
+call SPM "BTC". Both chains use `bc1` addresses that look alike.
 
 ## How a swap goes
 
@@ -73,7 +77,7 @@ Running it yourself means the code that holds your keys is the code you checked,
 host serves later. The server needs no cross-origin access for this: the local script passes
 the API through, so the browser sees one origin.
 
-While LazSwap is a beta, a listing carries at most 0.01 BTC and 3 XBT.
+While LazSwap is a beta, a listing carries at most 0.01 SPM and 3 XBT.
 
 ## Running the tests
 

@@ -518,3 +518,20 @@ The header tag reads "Beta" (Chinese "测试版") instead of "Beta · test amoun
 | Empty board: Market stays "Loading…", stale tiles (A, B) | `loadBoard` draws the snapshot and loads Market before the empty-board return. Checked with an empty board: charts load, tiles read "no listing". |
 | Two strings untranslated (A) | The load error is one fixed string, translated. The translator never enters SVG, so `market.mjs` picks the charts' `aria-label` in the page's language (`L(en, cn)`). |
 | Malformed `/api/market` throws (A) | `clean()` keeps only well-formed points and swaps (finite numbers, price between 0 and 1); a response without `at` is "Could not load the market data."; drawing is wrapped too. Checked `{}` and a mix of bad and good swaps: no page error, the good swap shown. |
+
+## Coin names and the coin check before paying (Mike, 2026-12-05)
+
+Mike: label the chains "Bitcoin XBT" and "SHA-256 SPM", and warn that other exchanges and wallets call SPM "BTC", so nobody sends the wrong coin.
+
+| Change | Detail |
+|---|---|
+| Names shown | Chips: "Bitcoin XBT" / "SHA-256 SPM"; tickers in running text and amount fields: XBT / SPM; prices "SPM per XBT"; the NonKYC tile leads with "1 SPM = N XBT". A note under the heading: SPM is the SHA-256 chain, which most wallets and exchanges call "BTC" or "Bitcoin"; both use `bc1` addresses. Internals unchanged: `xbt`/`btc` in the API, bot, storage and URLs. |
+| Before every payment address (`payBox`) | A warning naming the coin and what wallets call it, and a button ("I've checked: my wallet is sending SHA-256 SPM (shown there as BTC)" / "… Bitcoin XBT"); the address, amount and QR code appear only after it, remembered for that address while the page is open. |
+| QR codes | The address only. Before, a `bitcoin:` link (BIP21) for both chains, which a phone opens in its default wallet, usually an SPM ("BTC") wallet even for an XBT payment. The amount is shown and copied separately, and the box says so. |
+| Messages | Flow fee/amount messages and the server's beta-cap message name SPM/XBT. Tests updated. |
+| Chinese | 比特币 XBT / SHA-256 SPM; every changed string re-keyed (81 ticker replacements plus new entries); no duplicate keys; a scan of all three tabs in Chinese leaves no untranslated English. |
+| README | First line and beta cap use the new names; a note that internals keep `xbt`/`btc`. |
+
+### Review 32 condition (B: GREEN WITH CONDITIONS)
+
+Every place that names an SPM wallet now says it shows the coin as "BTC": the wrong-wallet cards (both kinds, English and Chinese, through `aWallet`/`zhWallet`) and the two payment headings ("Pay from your SPM wallet (it shows the coin as BTC), …", "Fund the listing: send from your SPM wallet (it shows the coin as BTC) to"; patterns updated, checked in Chinese).

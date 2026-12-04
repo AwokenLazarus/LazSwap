@@ -337,3 +337,11 @@ html.lang-zh body { word-break: normal; line-break: strict; }
 .chart-note { margin: 0.4rem 0.3rem 0; }
 .swaps-table summary { cursor: pointer; color: var(--muted); }
 .swaps-table table { margin-top: 0.6rem; }
+
+/* Coin names and the coin check before paying (Mike, 2026-12-05). */
+.names-note { margin: 0 0 1rem; color: var(--muted); font-size: 0.9rem; line-height: 1.55; }
+.names-note b { color: var(--ink); }
+.chain-check p { margin: 0 0 0.5rem; }
+.chain-check .chain-ok { margin-top: 0.25rem; white-space: normal; text-align: left; }
+.pay-wrap.pay-xbt .pay-qr { border-radius: var(--r-sm); box-shadow: 0 0 0 3px var(--xbt); }
+.pay-wrap.pay-btc .pay-qr { border-radius: var(--r-sm); box-shadow: 0 0 0 3px var(--btc); }

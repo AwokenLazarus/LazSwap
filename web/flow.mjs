@@ -83,9 +83,9 @@ export class Flow {
   async checkFees(terms) {
     for (const [chain, rate, amount] of [[terms.chain_a, terms.fee_rate_a, terms.amount_a], [terms.chain_b, terms.fee_rate_b, terms.amount_b]]) {
       const going = await this.chains[chain].feeRate();
-      if (rate < Math.max(going, MIN_FEE_RATE)) throw new Error(`the listing's mining fee for ${chain.toUpperCase()} is below today's rate: its transactions might not confirm in time`);
-      if (rate > Math.max(going * 10, 20_000)) throw new Error(`the listing's mining fee for ${chain.toUpperCase()} is far above today's rate`);
-      if (rate * SWAP_TX_VBYTES / 1000 > amount / 10) throw new Error(`the amount of ${chain.toUpperCase()} is too small for its mining fees`);
+      if (rate < Math.max(going, MIN_FEE_RATE)) throw new Error(`the listing's mining fee for ${chain === "btc" ? "SPM" : "XBT"} is below today's rate: its transactions might not confirm in time`);
+      if (rate > Math.max(going * 10, 20_000)) throw new Error(`the listing's mining fee for ${chain === "btc" ? "SPM" : "XBT"} is far above today's rate`);
+      if (rate * SWAP_TX_VBYTES / 1000 > amount / 10) throw new Error(`the amount of ${chain === "btc" ? "SPM" : "XBT"} is too small for its mining fees`);
     }
   }
 
@@ -439,7 +439,7 @@ export class Flow {
       try {
         for (const txid of [chosen.txid, ...inputsOf(seen.hex).map(([t]) => t)]) if ((twin = !!(await there.tx(txid)))) break;
       } catch (e) {
-        return this.save(this.note(rec, null, `Payment confirmed. Checking that it cannot be copied to the ${OTHER[terms.chain_a].toUpperCase()} chain (${e.message}); trying again.`));
+        return this.save(this.note(rec, null, `Payment confirmed. Checking that it cannot be copied to the ${OTHER[terms.chain_a] === "btc" ? "SPM" : "XBT"} chain (${e.message}); trying again.`));
       }
       rec.twin = twin;
       if (twin) {
