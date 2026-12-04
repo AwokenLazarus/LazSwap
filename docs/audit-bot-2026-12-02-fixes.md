@@ -442,3 +442,25 @@ Mike: instead of "+x% vs NonKYC", show what each side is worth in dollars.
 |---|---|
 | Server | `GET /api/price` adds `btc_usd` (mempool.space `/api/v1/prices`, Worker fetch cached 120 s, 5 s timeout), `xbt_usd` (= `btc_usd` × NonKYC mid) and `usd_source`. A failed or absurd USD price (outside 1,000–10,000,000) leaves them `null`; the market price still comes. Display only: no swap, quote or bot decision uses it. Test. |
 | Page | Each listing shows "≈ $" under "You get" and "You pay"; the take form shows it under both big amounts. The "% vs NonKYC" tag is gone. Without a USD price nothing is shown. |
+
+## Chinese (Mike, 2026-12-04): "a Chinese version of LazSwap for IPs detected in China, same as Lazarus pool site"
+
+| Change | Detail |
+|---|---|
+| `site/app/i18n.mjs` (new) | Language: `?lang=zh|en`, else the `lz_lang` cookie (domain `.lazarus-xbt.xyz`, shared with the pool site, same values `zh-CN`/`en`), else a Chinese browser, else a China IP (`loc=CN` from Cloudflare's same-origin `/cdn-cgi/trace`; unknown → English). A 中文/EN button switches, sets the cookie and reloads. In Chinese, a MutationObserver rewrites shown text nodes and `placeholder`/`title`/`aria-label` by exact string or by pattern (amounts, times, ids captured and kept). Never `code`, `textarea`, inputs' values, `svg`, addresses or links. Unknown text stays English. English visitors: nothing changes. |
+| `ui.mjs` / `index.html` / `style.css` | `startI18n()` at start; the button in the top bar. No swap, server or bot code changes. |
+| Checks | Headless Chrome: every tab and sample swap cards in Chinese with no English left in visible text; a China IP with an English browser gets Chinese; a US visitor stays English; the toggle works both ways and sets the shared cookie. |
+
+### Review 23 (A: `botreview23` `9cf7846` GREEN WITH CONDITIONS; B: `botreview23b` `fdb3955` GREEN), on `08ccbf1`
+
+| Finding | What changed |
+|---|---|
+| **R23-1** the dynamic wrong-chain / wrong-wallet cards stayed English | In Chinese, `ui.mjs` writes the `twin_refunds` and `deposit_twins` cards whole (pending and done, copy and wrong wallet, buyer and seller), with the same links in the same places, including the refund time, the refund address on the other chain, opening the key in the other coin's wallet, and keeping the page or the backup. Checked in Chrome. |
+| **R23-2** mixed-language seller statuses | "Waiting for N sats at the deposit address (confirmed)." and "Funded and on the board. Waiting for a buyer." translated whole (the broad partial pattern is gone); a line of " · "-joined parts (the Sell price line) translated part by part when its parts are known; the beta-limit part, the USD title and the release title added. Raw error text from explorers or the server after "等待中：" stays as it is. |
+| **R23-3** a malformed `lz_lang` cookie rejected `startI18n` | The decode is guarded; a damaged cookie is ignored. Checked in Chrome (no page error). |
+
+### Review 24 (A: `botreview24` `bb0b340` GREEN WITH CONDITIONS; B: `botreview24b` `90d75cc` GREEN), on `a302247`
+
+| Finding | What changed |
+|---|---|
+| **R24-1** the China-IP check answers after the first draw; cards written whole in English stayed English | `useZh()` dispatches `lazswap:lang` when the language actually changes; `ui.mjs` redraws the swap cards on it (a hidden tab draws in Chinese when opened). Regression check `scripts/check-zh-delayed.mjs` (Playwright, a 3 s late `/cdn-cgi/trace` answering `loc=CN`, English browser, a buyer and a seller wrong-chain card saved before the page starts): passes with the fix; **fails** on `a302247`'s `ui.mjs` (2 cards left with English sentences). Not part of `node --test` (needs Chrome). |

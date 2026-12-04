@@ -4,6 +4,10 @@ import { loadSwap } from "./lazswap.mjs";
 import { Chain, EXPLORERS } from "./chain.mjs";
 import { Flow, CONFIRMATIONS, FINAL, verifier } from "./flow.mjs";
 import qrcode from "./qrcode.mjs";
+import { startI18n, i18n } from "./i18n.mjs";
+
+// Chinese for visitors who want it (browser, cookie, or a China IP), before anything is drawn.
+startI18n();
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
@@ -366,12 +370,24 @@ function card(r) {
   if (r.twin) c.append(el("div", { className: "warnbox", textContent: `The coins you paid with also exist on the ${NAME[other(t.chain_a)]} chain, where this payment can be copied by anyone. If it is, this page sends that copy back to your refund address at your refund time. Keep this page or your backup until then.` }));
   // Coins seen at this swap's payment address on the other chain: a copy, or a wrong-wallet
   // payment. Each comes back at the refund time (Mike, 2026-12-04; review 18b).
+  // In Chinese these cards are written whole (review 23: they are made of several pieces, which
+  // the translator does not match), with the same links in the same places.
+  const zh = i18n.lang === "zh-CN";
   for (const [key, w] of Object.entries(r.twin_refunds || {})) {
     const oc = other(t.chain_a), what = w.copy ? `A copy of your payment` : `${coins(w.value)} ${NAME[oc]} sent to this swap's address with a ${NAME[oc]} wallet`;
+    if (zh) {
+      const who = w.copy ? "你付款的一份副本" : `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${NAME[oc]} 钱包转到了这个兑换地址，它`;
+      c.append(el("div", { className: "warnbox" }, `${who}出现在 ${NAME[oc]} 链上（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已退回" : "本页面会把它退回"}到你在 ${NAME[oc]} 链上的退款地址${w.done ? "" : `，时间为你的退款时间 ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}：`, txLink(oc, w.txid, "退款交易"), `。该地址属于你填写的退款钱包${w.copy ? "" : `；要使用那里的 ${NAME[oc]}，请把该钱包的私钥导入一个 ${NAME[oc]} 钱包`}。${w.done ? "" : "在此之前请保留本页面或你的备份。"}`));
+      continue;
+    }
     c.append(el("div", { className: "warnbox" }, `${what} is on the ${NAME[oc]} chain (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has come back" : "This page sends it back"} to your refund address on the ${NAME[oc]} chain${w.done ? "" : ` at your refund time, ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}: `, txLink(oc, w.txid, "the refund"), `. That address belongs to the wallet you gave for refunds; ${w.copy ? "" : `to spend ${NAME[oc]} there, open that wallet's key in a ${NAME[oc]} wallet. `}Keep this page or your backup until then.`));
   }
   for (const [key, w] of Object.entries(r.deposit_twins || {})) {
     const oc = other(t.chain_b);
+    if (zh) {
+      c.append(el("div", { className: "warnbox" }, `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${NAME[oc]} 钱包转到了这个挂单的存款地址（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已被归集" : "本页面正在把它归集"}回你在 ${NAME[oc]} 链上的退款地址：`, txLink(oc, w.txid, "归集交易"), `。该地址属于你填写的退款钱包；要使用那里的 ${NAME[oc]}，请把它的私钥导入一个 ${NAME[oc]} 钱包。`));
+      continue;
+    }
     c.append(el("div", { className: "warnbox" }, `${coins(w.value)} ${NAME[oc]} was sent to this listing's deposit address with a ${NAME[oc]} wallet (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has been swept back" : "This page is sweeping it back"} to your refund address on the ${NAME[oc]} chain: `, txLink(oc, w.txid, "the sweep"), `. That address belongs to the wallet you gave for refunds; to spend ${NAME[oc]} there, open its key in a ${NAME[oc]} wallet.`));
   }
   const links = el("p", { className: "small" });
@@ -434,6 +450,8 @@ async function backup(email) {
   if (email) offerMail(email);
 }
 $("export").addEventListener("click", () => backup());
+// The language changed after the page drew (the China-IP check): draw the swap cards again.
+window.addEventListener("lazswap:lang", () => { if (flow) drawMine(); });
 
 // ---- the encrypted backup by email (Mike, first live swap)
 // Encrypted here with a passphrase the user chooses (PBKDF2-SHA-256, 600,000 rounds; AES-256-GCM).

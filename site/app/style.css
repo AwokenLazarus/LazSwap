@@ -293,3 +293,5 @@ button.copy { padding: 0.1rem 0.55rem; font-size: 0.75rem; vertical-align: middl
 @media (max-width: 520px) { svg.qr { width: 144px; height: 144px; } }
 .notebox { margin: 0.6rem 0; padding: 0.55rem 0.8rem; border-left: 3px solid var(--brass-dim); background: var(--bg-inset); font-size: 0.9rem; }
 .usd { display: block; font-size: 0.78rem; color: var(--muted); white-space: nowrap; }
+.lang-switch { padding: 0.15rem 0.6rem; font-size: 0.8rem; margin-right: 0.4rem; }
+html.lang-zh body { word-break: normal; line-break: strict; }
