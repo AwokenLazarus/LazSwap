@@ -482,3 +482,7 @@ The 3 XBT XBT-to-BTC batch was credited and placed a passive sell at stage 0 (ju
 | Server | `GET /api/listings` and `GET /api/listings/<id>` add `bot: true` when the listing's deposit script is one of `OPERATOR_WALLETS` (the deposit proof already shows the lister holds that key). A response field only: no stored listing is read differently or written. Test: a bot listing is `bot: true`, another is `false`, and the other listing's stored record is unchanged. The public-fields test now expects `bot`. |
 | Page | A pill per listing: "🤖 Lazarus bot" (title: answers within minutes, any hour) or "Trader" (title: answers when they come back; otherwise the refund at the refund time). Chinese: "🤖 Lazarus 机器人" / "个人卖家". |
 | Deploy order | Server first (until it sends `bot`, the page shows every listing as "Trader"), then the site. |
+
+## Top-right tag (Mike, 2026-12-05)
+
+The header tag reads "Beta" (Chinese "测试版") instead of "Beta · test amounts only". The beta per-listing limits are unchanged and still stated in "How it works" and enforced by the server and the Sell form. The "Preview · not open yet" tag shown while LazSwap is closed is unchanged.

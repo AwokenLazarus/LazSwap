@@ -20,7 +20,7 @@ const norm = (s) => (/^zh/i.test(s || "") ? "zh-CN" : /^en/i.test(s || "") ? "en
 const EXACT = {
   // header, tabs, footer
   "Listings": "挂单", "Sell": "出售", "My swaps": "我的兑换", "How it works": "使用说明", "Pool": "矿池", "Explorer": "区块浏览器",
-  "Beta · test amounts only": "测试版 · 仅限小额", "Preview · not open yet": "预览 · 尚未开放", "Loading…": "加载中…",
+  "Beta · test amounts only": "测试版 · 仅限小额", "Beta": "测试版", "Preview · not open yet": "预览 · 尚未开放", "Loading…": "加载中…",
   "Lazarus": "Lazarus", "Lazarus Pool": "Lazarus 矿池", "Block explorer": "区块浏览器", "Source code": "源代码", "Connection check": "连接检查", "Release": "版本",
   "Swap XBT and BTC directly with another person. No account, no fee between users, and no one in the middle holds your coins.": "直接与他人兑换 XBT 和 BTC。无需账户，用户之间无手续费，没有任何中间人持有你的币。",
   "Sections": "栏目", "How a swap goes": "兑换流程", "What are you selling?": "你要出售什么？", "Set your price against the market": "参照市场设定你的价格", "How selling goes": "出售流程", "Swap diagram": "兑换示意图",
