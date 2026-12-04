@@ -413,6 +413,18 @@ impl Taker {
         Ok(refund)
     }
 
+    /// The same refund for a copy of the payment on the other chain: a payment from coins that
+    /// exist on both chains can be replayed there, and this returns that copy to the same refund
+    /// script, signed the other chain's way (Mike, 2026-12-04: replay protection).
+    pub fn refund_twin(&self, lock_a_tx: &Transaction) -> Result<Transaction, Error> {
+        let mut other = self.clone();
+        other.terms.chain_a = match self.terms.chain_a {
+            sign::Chain::Btc => sign::Chain::Xbt,
+            sign::Chain::Xbt => sign::Chain::Btc,
+        };
+        other.refund(lock_a_tx)
+    }
+
     /// The seller declined and signed lock A back ([`Seller::decline`]): adds the taker's own
     /// signature. The result returns the coin to the refund address now, with no waiting.
     pub fn cancel(&self, lock_a_tx: &Transaction, sig_s: &[u8]) -> Result<Transaction, Error> {

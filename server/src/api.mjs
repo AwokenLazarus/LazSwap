@@ -1,6 +1,7 @@
 // The LazSwap server: a listings board, a mailbox between the two parties of a swap, and a
 // watchtower (watch.mjs). It never holds a key or a coin. What it stores can at worst be
 // withheld: every transaction it keeps pays an address fixed by the party that signed it.
+import { inputsOf } from "../../web/chain.mjs";
 //
 // `env` is { store, swap, chains: {btc, xbt}, now(), mail(to, subject, text), network }.
 //   swap   the wasm function (web/lazswap.mjs)
@@ -15,6 +16,15 @@ export const MAX_UNFUNDED = 200;
 export const UNFUNDED_TTL = 2 * 3600;
 // How long a taker has, after reserving a listing, to pay and hand in its take.
 export const RESERVE_SECS = 20 * 60;
+// A seller may give its listing a shorter life than LISTING_TTL: a price good for so long and no
+// longer (the Lazarus bot re-lists every half hour). No hold may start or be extended within
+// RESERVE_SECS of the end, so an unpaid hold can never keep an old price alive. Only the last
+// holder may still hand in a take after the end, within TAKE_GRACE: its payment was made in time
+// and is waiting for a block (audit of the bot 2026-12-02, H1).
+export const MIN_TTL = 30 * 60;
+// The most live listings the operator's bot may back with one wallet (see createListing).
+export const MAX_OPERATOR_LISTINGS = 8;
+export const TAKE_GRACE = 45 * 60;
 const HEX = /^[0-9a-f]*$/;
 // Listings that are over: their deposit may back a new listing.
 const ENDED = ["cancelled", "expired", "done"];
@@ -102,31 +112,71 @@ async function limit(env, key, max, windowSecs) {
   if ((await env.store.bump(key, windowSecs, env.now())) > max) throw new HttpError(429, "too many requests, try later");
 }
 
-async function createListing(env, body, ip) {
-  await limit(env, `list/${ip}`, 10, 3600);
+// The operator's code marks the Lazarus bot, which re-lists its standing offers at fresh prices
+// many times a day: it is not held to the per-address listing limit. Everything else applies.
+async function isOperator(env, operator) {
+  return !!env.operatorHash && !!operator && (await authed(operator, env.operatorHash));
+}
+
+// Takes one of the places a deposit has for live listings. A place names its listing as its status,
+// so that taking it over from an ended listing is one compare-and-swap. A place whose listing does
+// not exist (yet) is another request between its two writes, or one that failed: free after a minute.
+const PLACE_GRACE = 60;
+async function takePlace(env, key, id, mark) {
+  if (await env.store.claim("deposit", key, id, mark)) return { ok: true };
+  const held = await env.store.get("deposit", key);
+  const other = held && (await env.store.get("listing", held.status));
+  if (other && !ENDED.includes(other.status)) return { ok: false, other: other.id };
+  if (held && !other && held.updated > mark.updated - PLACE_GRACE) return { ok: false };
+  return { ok: !!held && (await env.store.put("deposit", key, id, mark, [held.status])) };
+}
+
+async function createListing(env, body, ip, operator = null) {
+  const op = await isOperator(env, operator);
+  if (!op) await limit(env, `list/${ip}`, 10, 3600);
   const terms = checkTerms(env, body.terms);
   const listing = { ks: hex(body.listing?.ks, 33, "listing.ks"), recv_a: hexUpTo(body.listing?.recv_a, 34, "listing.recv_a") };
   // The deposit address is the one whose key signed this listing: nobody can list another's coins.
   const deposit_pubkey = hex(body.deposit_pubkey, 33, "deposit_pubkey"), deposit_proof = hexUpTo(body.deposit_proof, 80, "deposit_proof");
   let deposit_script;
   try { deposit_script = env.swap({ op: "listing_check", listing, deposit_pubkey, deposit_proof }).deposit_script; } catch (e) { throw bad(`listing: ${e.message}`); }
+  // The bot's rights hold only for the two wallets pinned in the Worker's settings, and the proof
+  // above needs the wallet's key: the operator's code alone, leaked, gives nothing (review 7, R7-1).
+  const botWallet = op && (env.operatorDeposits || []).includes(deposit_script);
+  if (op && !botWallet) await limit(env, `list/${ip}`, 10, 3600);
   const auth = hex(body.auth_hash, 32, "auth_hash");
   if (!Number.isSafeInteger(body.deposit_sats) || body.deposit_sats < terms.amount_b) throw bad("deposit_sats");
   const email = emailOf(body);
   const now = env.now();
   if ((await env.store.list("listing", ["unfunded"], MAX_UNFUNDED)).length >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
-  const id = newId();
+  const ttl = body.ttl == null ? LISTING_TTL : body.ttl;
+  if (!Number.isSafeInteger(ttl) || ttl < MIN_TTL || ttl > LISTING_TTL) throw bad("ttl");
+  // The bot names its listing itself and saves that before asking, so that a lost answer or a
+  // crash never leaves a listing it cannot find again (review 7, R7-3).
+  let id = newId();
+  if (botWallet && body.id != null) {
+    id = hex(body.id, 9, "id");
+    if (await env.store.get("listing", id)) throw new HttpError(409, "this listing already exists");
+  }
   // One live listing per deposit: otherwise one deposit could fund hundreds of listings and fill
   // the board (audit 2026-12-02, H2). The deposit's record names the listing it backs, as its
   // status, so that taking it over from an ended listing is one atomic compare-and-swap.
+  //
+  // The operator's bot is the exception (Mike, 2026-12-02): it keeps all its coins in one wallet
+  // per coin, whose keys are backed up, and backs several listings of different sizes with that
+  // one wallet. It may hold up to MAX_OPERATOR_LISTINGS live listings on one deposit; it lists
+  // no more than the wallet covers, and each lock spends only the coins that swap needs.
   const mark = { updated: now, listing: id };
-  if (!(await env.store.claim("deposit", deposit_script, id, mark))) {
-    const held = await env.store.get("deposit", deposit_script);
-    const other = held && (await env.store.get("listing", held.status));
-    if (other && !ENDED.includes(other.status)) throw new HttpError(409, `this deposit already backs listing ${other.id}`);
-    if (!held || !(await env.store.put("deposit", deposit_script, id, mark, [held.status]))) throw new HttpError(409, "this deposit is being listed by another request, try again");
+  if (botWallet) {
+    let placed = false;
+    for (let n = 0; n < MAX_OPERATOR_LISTINGS && !placed; n++) placed = (await takePlace(env, `${deposit_script}/${n}`, id, mark)).ok;
+    if (!placed) throw new HttpError(409, `this wallet already backs ${MAX_OPERATOR_LISTINGS} listings`);
+  } else {
+    const place = await takePlace(env, deposit_script, id, mark);
+    if (place.other) throw new HttpError(409, `this deposit already backs listing ${place.other}`);
+    if (!place.ok) throw new HttpError(409, "this deposit is being listed by another request, try again");
   }
-  const doc = { created: now, updated: now, expires: now + LISTING_TTL, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
+  const doc = { created: now, updated: now, expires: now + ttl, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
   // The count of unfunded listings and this one's creation are one statement (re-check, M1).
   if (!(await env.store.claim("listing", id, "unfunded", doc, { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED }))) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
@@ -160,6 +210,10 @@ async function cancel(env, id, token) {
   // A hold that has run out does not stop a seller from cancelling.
   const lapsed = l.status === "reserved" && l.reserved_until <= env.now();
   if (l.status !== "open" && l.status !== "unfunded" && !lapsed) throw new HttpError(409, `the listing is ${l.status}`);
+  // Nor is a listing cancelled while its last holder may still take it: a buyer who paid and
+  // whose hold ran out before the payment confirmed must not find the listing gone (first live
+  // swap, 2026-12-04: the bot tried to reprice a held listing).
+  if (l.reserved_until && env.now() < l.reserved_until + TAKE_GRACE) throw new HttpError(409, "a buyer holds this listing, or held it moments ago");
   // Written only if the listing is still in the state it was read in: a hold that arrives
   // between the read and the write keeps the listing, and the seller is told to try again.
   await save(env, l, "cancelled", l.status);
@@ -185,6 +239,7 @@ async function reserve(env, id, body, ip) {
   const mine = l.status === "reserved" && l.reserved_by === who;
   const free = l.status === "open" || (l.status === "reserved" && l.reserved_until <= now) || mine;
   if (!free) throw new HttpError(409, `the listing is ${l.status}`);
+  if (l.expires - now < RESERVE_SECS) throw new HttpError(409, "this listing's price ends soon: wait for the seller's next listing");
   const h = (l.holds ||= { day: 0, n: 0, takers: {} });
   if (now - h.day > 86400) Object.assign(h, { day: now, n: 0, takers: {} });
   const t = (h.takers[who] ||= { n: 0, last: 0 });
@@ -214,6 +269,8 @@ async function take(env, id, body, ip) {
   const mine = l.status === "reserved" && l.reserved_by === taker;
   const lapsed = l.status === "reserved" && l.reserved_until <= now;
   if (!(l.status === "open" || mine || lapsed)) throw new HttpError(409, `the listing is ${l.status}`);
+  // Past the listing's end only its last holder may take, and only for a while (see TAKE_GRACE).
+  if (now >= l.expires && !(l.reserved_by === taker && now < l.expires + TAKE_GRACE)) throw new HttpError(409, "the listing has expired");
   const t = body.take;
   if (!t || typeof t !== "object") throw bad("take");
   const refund = hexUpTo(body.refund_a_tx, 1000, "refund_a_tx");
@@ -227,6 +284,17 @@ async function take(env, id, body, ip) {
   try { seen = await env.chains[l.terms.chain_a].tx(checked.lock_a_txid); } catch { throw new HttpError(503, "the chain cannot be read right now, try again"); }
   // In a block, not just in a mempool: an unconfirmed payment can be replaced after the take.
   if (!seen || seen.confirmations < 1) throw new HttpError(425, "the payment is not confirmed yet");
+  // A Bitcoin payment copied onto XBT: the seller's collection would be valid on XBT too and
+  // could take the buyer's copy there as well. Not passed to a seller (replay, 2026-12-04).
+  // The payment itself, or any coin it spends, on XBT: either can be copied there (review 18b).
+  // An unreadable XBT chain refuses the take for now: never "not a copy" by default.
+  if (l.terms.chain_a === "btc") {
+    for (const txid of [checked.lock_a_txid, ...inputsOf(seen.hex).map(([t]) => t)]) {
+      let there;
+      try { there = await env.chains.xbt.tx(txid); } catch { throw new HttpError(503, "the XBT chain cannot be read right now, try again"); }
+      if (there) throw bad("this payment can be copied to the XBT chain (it spends coins from before the split): it is refunded, not taken");
+    }
+  }
   // The refund the watchtower will hold: it must be a spend of that same payment.
   const vout = env.swap({ op: "find_output", tx: seen.hex, script: checked.lock_a_script }).vout;
   // A payment that is already spent (cancelled, refunded, paid out) is never offered to a seller.
@@ -257,6 +325,30 @@ function emailOf(body) {
 
 export const takerMail = (id) => `${id}/taker`;
 
+// What the swap pages wait for, and a typical block time, for the emails' wording.
+const CONFIRMATIONS = { btc: 2, xbt: 6 };
+const BLOCK_MIN = { btc: 10, xbt: 13 };
+// A transaction on the block explorer people use for that chain.
+const EXPLORER = { btc: "https://mempool.space", xbt: "https://mempool.lazarus-xbt.xyz" };
+const txUrl = (chain, txid) => (/^[0-9a-f]{64}$/.test(txid || "") ? `${EXPLORER[chain]}/tx/${txid}` : "(not known yet)");
+
+// The swap backup, encrypted in the user's browser with a passphrase that never leaves it, sent
+// to the user's own address (Mike, first live swap). The server only relays the ciphertext: it
+// cannot read it, and keeps nothing.
+const MAX_BACKUP = 48 * 1024;
+async function mailBackup(env, body, ip) {
+  await limit(env, `backup/${ip}`, 6, 3600);
+  const email = emailOf(body);
+  if (!email) throw bad("email");
+  const blob = body?.backup;
+  if (typeof blob !== "string" || blob.length > MAX_BACKUP || !/^LAZSWAP-BACKUP-1:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+:[A-Za-z0-9+/=]+$/.test(blob)) throw bad("backup");
+  await limit(env, `backup-to/${email.toLowerCase()}`, 6, 86400);
+  const lines = blob.match(/.{1,76}/g).join("\n");
+  const text = `Your LazSwap backup, encrypted in your browser with the passphrase you chose. LazSwap cannot read it and does not keep a copy.\n\nTo restore: open https://swap.lazarus-xbt.xyz/ , go to My swaps, choose "Restore from emailed backup", paste everything between the two lines below, and enter your passphrase.\n\n-----BEGIN LAZSWAP BACKUP-----\n${lines}\n-----END LAZSWAP BACKUP-----\n\nKeep this email until your swaps are finished. LazSwap never asks for keys, seed words or payments by email.`;
+  await env.mail(email, "Your encrypted LazSwap backup", text);
+  return {};
+}
+
 // One mail per listing, ever: the address was typed by whoever made the listing, and is not
 // to be mailed again and again by someone taking and re-taking it.
 async function notifySeller(env, l) {
@@ -266,7 +358,7 @@ async function notifySeller(env, l) {
   // The seller must lock while SELLER_MIN_LEFT (20 h) is left on the buyer's lock.
   const hours = Math.max(0, Math.floor((l.swap.refund_a_time - 20 * 3600 - env.now()) / 3600));
   const refundIn = Math.max(0, Math.round((l.swap.refund_a_time - env.now()) / 3600));
-  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do nothing, the buyer is refunded after ${refundIn} hours and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nThe buyer's payment: ${txUrl(l.terms.chain_a, l.swap.lock_a_txid)}\n\nListing ${l.id}. If you do nothing, the buyer is refunded after ${refundIn} hours and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
@@ -275,8 +367,9 @@ async function notifyTaker(env, l) {
   const e = await env.store.get("email", takerMail(l.id));
   if (!e) return;
   await env.store.delete("email", takerMail(l.id));
-  const text = `The seller has locked the coins for your LazSwap swap.\n\nOpen LazSwap in the browser you took the listing with, within the next 5 hours, so that your page can collect them:\nhttps://swap.lazarus-xbt.xyz/\n\nListing ${l.id}. If you do not, the seller's coins return to the seller and your payment returns to you after its waiting time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
-  try { await env.mail(e.email, "Your LazSwap swap is ready to collect", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+  const c = l.terms.chain_b, need = CONFIRMATIONS[c];
+  const text = `The seller has sent their lock for your LazSwap swap. It is confirming now: your page collects your coins by itself once it has ${need} confirmations (about ${need * BLOCK_MIN[c]} minutes). There is no button to press.\n\nOpen LazSwap in the browser you took the listing with, and keep it open, within the next 5 hours:\nhttps://swap.lazarus-xbt.xyz/\n\nThe seller's lock: ${txUrl(c, l.swap.lock_b_txid)}\n\nListing ${l.id}. If your page does not collect in time, the seller's coins return to the seller and your payment returns to you after its waiting time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  try { await env.mail(e.email, "The seller has locked: your LazSwap swap", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // Either party reads the swap's messages with its token.
@@ -367,6 +460,8 @@ async function decline(env, id, body, token) {
   await env.store.put("declined", `${id}-${l.swap.lock_a_txid}`, "kept", { updated: env.now(), cancel_txid: checked.cancel_txid });
   l.declines = [...(l.declines || []), { taker_auth: l.swap.taker_auth, cancel_sig: sig, cancel_txid: checked.cancel_txid, lock_a_txid: l.swap.lock_a_txid, at: env.now() }].slice(-MAX_DECLINES);
   l.swap = null;
+  // The hold was used by a take that is now over: it no longer keeps the seller from cancelling.
+  l.reserved_until = 0;
   await save(env, l, "open", "taken");
   await notifyDeclined(env, l);
   return {};
@@ -376,7 +471,7 @@ async function notifyDeclined(env, l) {
   const e = await env.store.get("email", takerMail(l.id));
   if (!e) return;
   await env.store.delete("email", takerMail(l.id));
-  const text = `The seller of LazSwap listing ${l.id} could not take your payment and has signed it straight back to you.\n\nOpen LazSwap in the browser you took the listing with, and your page sends your coins back to your refund address at once:\nhttps://swap.lazarus-xbt.xyz/\n\nIf you do nothing, your payment still comes back by itself at its refund time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
+  const text = `The seller of LazSwap listing ${l.id} could not take your payment and has signed it straight back to you.\n\nYour payment: ${txUrl(l.terms.chain_a, l.declines?.at(-1)?.lock_a_txid)}\n\nOpen LazSwap in the browser you took the listing with, and your page sends your coins back to your refund address at once:\nhttps://swap.lazarus-xbt.xyz/\n\nIf you do nothing, your payment still comes back by itself at its refund time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
   try { await env.mail(e.email, "Your LazSwap payment is coming back", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
@@ -388,6 +483,8 @@ async function reject(env, id, token) {
   // The taker's refund stays with the watchtower under a record of its own.
   if (!l.swap.refund_kept) await keepRefund(env, l);
   l.swap = null;
+  // The hold was used by a take that is now over: it no longer keeps the seller from cancelling.
+  l.reserved_until = 0;
   await save(env, l, "open", "taken");
   return {};
 }
@@ -409,15 +506,25 @@ export async function handle(env, method, path, body, ip = "local", token = null
     if (!p || !ok(p.bid) || !ok(p.ask) || p.ask < p.bid) throw new HttpError(503, "no market price right now");
     return { pair: "XBT/BTC", bid: p.bid, ask: p.ask, mid: (p.bid + p.ask) / 2, last: ok(p.last) ? p.last : null, source: p.source, at: env.now() };
   }
+  // The bot asks for a person: mailed to LazSwap's own address, a few a day.
+  if (parts.length === 2 && parts[0] === "operator" && parts[1] === "alert" && method === "POST") {
+    if (!(await isOperator(env, operator))) throw new HttpError(404, "not found");
+    if (typeof body?.text !== "string" || !body.text || body.text.length > 1000) throw bad("text");
+    await limit(env, "alert", 8, 86400);
+    await env.mail(env.alertTo, "The Lazarus bot needs attention", body.text);
+    return {};
+  }
   if (parts.length === 1 && parts[0] === "refunds" && method === "POST") return leaveRefund(env, body, ip);
+  if (parts.length === 1 && parts[0] === "backup" && method === "POST") { await gate(env, operator); return mailBackup(env, body, ip); }
   if (parts[0] !== "listings") throw new HttpError(404, "not found");
   if (parts.length === 1 && method === "GET") {
     await limit(env, `read/${ip}`, 600, 3600);
     const now = env.now();
-    const shown = (await env.store.list("listing", ["open", "reserved"])).filter((l) => l.expires > now);
+    // An open listing too near its end to be held is left off: a buyer could not take it.
+    const shown = (await env.store.list("listing", ["open", "reserved"])).filter((l) => l.expires > now && (l.status === "reserved" || l.expires - now >= RESERVE_SECS));
     return { listings: shown.map((l) => ({ ...publicListing(l), status: l.status === "reserved" && l.reserved_until > now ? "reserved" : "open" })) };
   }
-  if (parts.length === 1 && method === "POST") { await gate(env, operator); return createListing(env, body, ip); }
+  if (parts.length === 1 && method === "POST") { await gate(env, operator); return createListing(env, body, ip, operator); }
   const id = parts[1];
   if (parts.length === 2 && method === "GET") return publicListing(await getListing(env, id));
   if (parts.length === 3 && method === "GET" && parts[2] === "swap") return swapView(env, id, token);

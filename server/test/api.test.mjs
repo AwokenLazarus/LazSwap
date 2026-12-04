@@ -127,6 +127,10 @@ test("a swap runs through the server, and the watchtower pays the seller", async
   assert.equal(env.mails.length, 2);
   assert.equal(env.mails[1].to, "buyer@example.org");
   assert.match(env.mails[1].text, /within the next 5 hours/);
+  // Each email links the transaction it speaks of, and says the page collects by itself.
+  assert.match(env.mails[0].text, new RegExp(`https://mempool.space/tx/${lockA.txid}`));
+  assert.match(env.mails[1].text, new RegExp(`https://mempool.lazarus-xbt.xyz/tx/${visit.lock_b_tx.txid}`));
+  assert.match(env.mails[1].text, /no button to press/);
   // The seller was told how long it has: the buyer's 48 hours less the 20 it must leave.
   assert.match(env.mails[0].text, /within the next 28 hours, to complete it:/);
   assert.match(env.mails[1].text, /never asks for keys/);
@@ -289,8 +293,8 @@ test("while LazSwap is not open only the operator starts anything; a lister must
   await asOp(`/api/listings/${id}/reserve`, { auth_hash: await sha(TAKER_TOKEN) });
   assert.equal((await get(env, "/api/listings")).listings.length, 1, "anyone may look");
   assert.equal((await get(env, "/api/health")).open, false);
-  // The seller of an existing listing is never shut out.
-  env.clock += 50 * 60;
+  // The seller of an existing listing is never shut out (once a hold and its grace are over).
+  env.clock += 70 * 60;
   await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
 
   // A listing that names someone else's address as its deposit is refused: the proof is by key.
@@ -764,10 +768,14 @@ test("the board, the health report and the rate limits", async () => {
   env.open = 0;
   assert.equal((await get(env, "/api/health")).open, false);
   env.open = true;
-  // A listing is on the board until the second it expires, and the watchtower then ends it.
+  // A listing is on the board while it can still be held (until RESERVE_SECS before its end),
+  // and the watchtower ends it when it expires.
+  const { RESERVE_SECS } = await import("../src/api.mjs");
   const l = await env.store.get("listing", id);
-  env.clock = l.expires - 1;
+  env.clock = l.expires - RESERVE_SECS;
   assert.equal((await get(env, "/api/listings")).listings.length, 1);
+  env.clock = l.expires - 1;
+  assert.equal((await get(env, "/api/listings")).listings.length, 0);
   await watch(env);
   assert.equal((await env.store.get("listing", id)).status, "open");
   env.clock = l.expires;
@@ -1065,10 +1073,14 @@ test("holds and cancellations at their exact seconds", async () => {
   const { id } = await list(env, null);
   const a = await sha("a".repeat(40));
   const held = await reserveAs(env, id, a);
-  // The seller may cancel from the second the hold has run out, not one before.
+  // The seller may cancel only once the hold, and the 45 minutes its holder may still take it
+  // in, have run out (first live swap, 2026-12-04): not one second before.
+  const { TAKE_GRACE } = await import("../src/api.mjs");
   env.clock = held.reserved_until - 1;
   await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409);
-  env.clock = held.reserved_until;
+  env.clock = held.reserved_until + TAKE_GRACE - 1;
+  await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409);
+  env.clock = held.reserved_until + TAKE_GRACE;
   assert.deepEqual(await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), {});
   // A take from someone else is let in from that same second.
   const env2 = world();
@@ -1386,4 +1398,188 @@ test("the price route passes a sane market price on and refuses a broken one", a
   }
   env.price = async () => { throw new Error("down"); };
   await assert.rejects(get(env, "/api/price"), (e) => e.status === 503);
+});
+
+test("a short-lived listing: no hold keeps its price past its end, and only its last holder may take after it (bot audit H1)", async () => {
+  const { MIN_TTL, RESERVE_SECS, TAKE_GRACE } = await import("../src/api.mjs");
+  const env = world();
+  const body = await listingBody(150);
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, ttl: MIN_TTL - 1 }, "a"), /ttl/);
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, ttl: 1.5 }, "a"), /ttl/);
+  const s = swap({ op: "seller_new", terms, seed: key(150), recv_a: addr(1).script, refund_b: addr(2).script });
+  const { id } = await handle(env, "POST", "/api/listings", { ...body, ttl: MIN_TTL }, "a");
+  env.chains.xbt.coins.set(s.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: s.deposit_sats, confirmed: true }]);
+  await watch(env);
+  const l = await get(env, `/api/listings/${id}`);
+  assert.equal(l.expires, env.clock + MIN_TTL);
+
+  // A hold starts with room to spare; extending it near the end is refused, as is a fresh hold.
+  const mine = await sha(TAKER_TOKEN), other = await sha("o".repeat(40));
+  await post(env, `/api/listings/${id}/reserve`, { auth_hash: mine });
+  env.clock = l.expires - RESERVE_SECS + 1;
+  await assert.rejects(post(env, `/api/listings/${id}/reserve`, { auth_hash: mine }), /ends soon/);
+  await assert.rejects(post(env, `/api/listings/${id}/reserve`, { auth_hash: other }), /ends soon|reserved/);
+
+  // Past the end: a stranger may not take; the last holder may, within the grace.
+  const { lockA, request } = await takeIt(env, id, l.listing);
+  env.chains.btc.add(lockA.hex, { confirmations: 1 });
+  env.clock = l.expires + 60;
+  await watch(env);
+  const strangerReq = { ...request, auth_hash: other };
+  await assert.rejects(post(env, `/api/listings/${id}/take`, strangerReq), /expired/);
+  assert.equal((await get(env, "/api/listings")).listings.length, 0, "an ended listing is off the board");
+  env.clock = l.expires + TAKE_GRACE + 1;
+  await assert.rejects(post(env, `/api/listings/${id}/take`, request), /expired/);
+  env.clock = l.expires + TAKE_GRACE - 60;
+  await post(env, `/api/listings/${id}/take`, request);
+  assert.equal((await get(env, `/api/listings/${id}`)).status, "taken");
+});
+
+test("a listing nobody held ends at its end; one with a holder ends after the grace", async () => {
+  const { MIN_TTL, TAKE_GRACE } = await import("../src/api.mjs");
+  const env = world();
+  const made = [];
+  for (const seed of [160, 161]) {
+    const s = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+    const { id } = await handle(env, "POST", "/api/listings", { ...(await listingBody(seed)), ttl: MIN_TTL }, "a");
+    env.chains.xbt.coins.set(s.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: s.deposit_sats, confirmed: true }]);
+    made.push(id);
+  }
+  await watch(env);
+  await post(env, `/api/listings/${made[1]}/reserve`, { auth_hash: await sha(TAKER_TOKEN) });
+  env.clock += MIN_TTL + 1;
+  await watch(env);
+  assert.equal((await get(env, `/api/listings/${made[0]}`)).status, "expired");
+  assert.notEqual((await get(env, `/api/listings/${made[1]}`)).status, "expired");
+  env.clock += TAKE_GRACE;
+  await watch(env);
+  assert.equal((await get(env, `/api/listings/${made[1]}`)).status, "expired");
+});
+
+test("an open listing too near its end to be held is not shown on the board", async () => {
+  const { MIN_TTL, RESERVE_SECS } = await import("../src/api.mjs");
+  const env = world();
+  const s = swap({ op: "seller_new", terms, seed: key(170), recv_a: addr(1).script, refund_b: addr(2).script });
+  const { id } = await handle(env, "POST", "/api/listings", { ...(await listingBody(170)), ttl: MIN_TTL }, "a");
+  env.chains.xbt.coins.set(s.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: s.deposit_sats, confirmed: true }]);
+  await watch(env);
+  assert.equal((await get(env, "/api/listings")).listings.length, 1);
+  env.clock += MIN_TTL - RESERVE_SECS + 1;
+  assert.equal((await get(env, "/api/listings")).listings.length, 0);
+  assert.equal((await get(env, `/api/listings/${id}`)).status, "open", "still open to its last holder's take");
+});
+
+test("the operator's rights hold only for the pinned wallets: several listings on one, up to a cap, even when raced", async () => {
+  const { MAX_OPERATOR_LISTINGS } = await import("../src/api.mjs");
+  const env = world();
+  env.operatorHash = await sha("p".repeat(40));
+  const OP = "p".repeat(40);
+  // One wallet (seed 180) under listings of different sizes.
+  const bodyFor = async (n, seed = 180) => {
+    const t = { ...terms, amount_a: 30_000 + n, amount_b: 9_000_000 + n * 1000 };
+    const s = swap({ op: "seller_new", terms: t, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+    return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN + n), script: s.deposit_script };
+  };
+  // Not pinned: the code gives nothing, neither several listings nor more than ten an hour.
+  await handle(env, "POST", "/api/listings", await bodyFor(0), "u", null, OP);
+  await assert.rejects(handle(env, "POST", "/api/listings", await bodyFor(1), "u", null, OP), /already backs listing/);
+  for (let i = 0; i < 8; i++) await handle(env, "POST", "/api/listings", await bodyFor(0, 200 + i), "u", null, OP);
+  await assert.rejects(handle(env, "POST", "/api/listings", await bodyFor(0, 210), "u", null, OP), (e) => e.status === 429);
+  // Pinned: 20 at once, and exactly the cap get through.
+  env.operatorDeposits = [(await bodyFor(0, 181)).script];
+  const asked = await Promise.allSettled(Array.from({ length: 20 }, async (_, n) => handle(env, "POST", "/api/listings", await bodyFor(n, 181), "v", null, OP)));
+  const made = asked.filter((r) => r.status === "fulfilled").map((r) => r.value.id);
+  assert.equal(made.length, MAX_OPERATOR_LISTINGS, asked.map((r) => r.reason?.message).join("; "));
+  // Without the code the same wallet has no such rights.
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...(await bodyFor(50, 181)), id: "ab".repeat(9) }, "w", null, "q".repeat(40)).then(() => handle(env, "GET", `/api/listings/${"ab".repeat(9)}`, null, "w")), (e) => e.status === 404);
+  // A swap in progress still holds its place; an ended listing frees it.
+  const l = await env.store.get("listing", made[0]);
+  await env.store.put("listing", made[0], "locked", l);
+  await assert.rejects(handle(env, "POST", "/api/listings", await bodyFor(60, 181), "v", null, OP), /already backs 8/);
+  await env.store.put("listing", made[0], "done", l);
+  await handle(env, "POST", "/api/listings", await bodyFor(61, 181), "v", null, OP);
+});
+
+test("the bot names its own listing, so a lost answer can be looked up; the name is used once", async () => {
+  const env = world();
+  env.operatorHash = await sha("p".repeat(40));
+  const body = await listingBody(190), id = "0123456789abcdef01";
+  env.operatorDeposits = [swap({ op: "seller_new", terms, seed: key(190), recv_a: addr(1).script, refund_b: addr(2).script }).deposit_script];
+  assert.deepEqual(await handle(env, "POST", "/api/listings", { ...body, id }, "a", null, "p".repeat(40)), { id });
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, id }, "a", null, "p".repeat(40)), (e) => e.status === 409 && /already exists/.test(e.message));
+  assert.equal((await get(env, `/api/listings/${id}`)).listing.ks, body.listing.ks);
+  // Anyone else's choice of name is ignored.
+  const other = await handle(env, "POST", "/api/listings", { ...(await listingBody(191)), id: "ff".repeat(9) }, "a");
+  assert.notEqual(other.id, "ff".repeat(9));
+});
+
+test("only the operator can send an alert, and only a few a day", async () => {
+  const env = world();
+  env.operatorHash = await sha("p".repeat(40)); env.alertTo = "ops@example.org";
+  const alert = (code, text = "x") => handle(env, "POST", "/api/operator/alert", { text }, "a", null, code);
+  await assert.rejects(alert("q".repeat(40)), (e) => e.status === 404);
+  await assert.rejects(alert("p".repeat(40), ""), /text/);
+  for (let i = 0; i < 8; i++) await alert("p".repeat(40));
+  await assert.rejects(alert("p".repeat(40)), (e) => e.status === 429);
+  assert.equal(env.mails.length, 8);
+  assert.equal(env.mails[0].to, "ops@example.org");
+});
+
+// ---- Replay and the emailed backup (Mike, 2026-12-04)
+
+test("a Bitcoin payment that also exists on the XBT chain is not passed to the seller", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  env.chains.xbt.add(lockA.hex); // the same payment, replayed on XBT
+  await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 400 && /copied to the XBT chain/.test(e.message));
+  assert.notEqual((await env.store.get("listing", id)).status, "taken");
+});
+
+test("the backup is relayed only encrypted, to a checked address, a few times", async () => {
+  const env = world();
+  const blob = `LAZSWAP-BACKUP-1:${"A".repeat(24)}:${"B".repeat(16)}:${"C".repeat(400)}`;
+  await post(env, "/api/backup", { email: "me@example.org", backup: blob });
+  assert.equal(env.mails.length, 1);
+  assert.equal(env.mails[0].to, "me@example.org");
+  assert.match(env.mails[0].text, /BEGIN LAZSWAP BACKUP/);
+  assert.match(env.mails[0].text, /cannot read it/);
+  // Anything that is not the encrypted form is refused: a plain backup never goes by email.
+  await assert.rejects(post(env, "/api/backup", { email: "me@example.org", backup: JSON.stringify({ lazswap_backup: 1, records: [] }) }), /backup/);
+  await assert.rejects(post(env, "/api/backup", { email: "not an address", backup: blob }), /email/);
+  await assert.rejects(post(env, "/api/backup", { email: "me@example.org", backup: `LAZSWAP-BACKUP-1:A:B:${"C".repeat(50_000)}` }), /backup/);
+  for (let i = 0; i < 5; i++) await post(env, "/api/backup", { email: "me@example.org", backup: blob }).catch(() => {});
+  await assert.rejects(post(env, "/api/backup", { email: "me@example.org", backup: blob }), (e) => e.status === 429);
+});
+
+test("a hold used by a take that was then turned down does not keep the seller from cancelling", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  await reserveAs(env, id, await sha(TAKER_TOKEN));
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  await post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN);
+  assert.equal((await env.store.get("listing", id)).status, "open");
+  assert.deepEqual(await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), {}, "cancelled at once");
+});
+
+test("a Bitcoin payment spending a coin the XBT chain also has is refused, and an unreadable XBT chain refuses for now", async () => {
+  const env = world();
+  const { id, seller } = await list(env, null);
+  const { lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  // Not copied itself, but the coin it spends ("cc…", from before the split) is on XBT too.
+  env.chains.xbt.add(swap({ op: "pay", chain: "xbt", key: key(5), utxos: [{ txid: "ee".repeat(32), vout: 0, value: 60_000 }], dest: addr(9).script, amount: 50_000, fee_rate: 5000, change: addr(9).script }).hex);
+  const parent = [...env.chains.xbt.txs.keys()][0];
+  env.chains.xbt.txs.set("cc".repeat(32), env.chains.xbt.txs.get(parent));
+  await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 400 && /copied to the XBT chain/.test(e.message));
+  // XBT unreadable: not "no copy", a refusal for now.
+  const env2 = world();
+  const two = await list(env2, null);
+  const t2 = await takeIt(env2, two.id, two.seller.listing);
+  env2.chains.btc.add(t2.lockA.hex);
+  env2.chains.xbt.tx = async () => { throw new Error("down"); };
+  await assert.rejects(post(env2, `/api/listings/${two.id}/take`, t2.request), (e) => e.status === 503);
 });

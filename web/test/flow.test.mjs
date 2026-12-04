@@ -115,7 +115,7 @@ for (const sell of ["xbt", "btc"]) {
     let s = await sellerLocks(w, x);
     assert.equal(w.mails.at(-1).to, "buyer@example.org");
     t = await x.taker.takerStep(t);
-    assert.match(t.note, /0 of \d confirmations|not on chain yet/);
+    assert.match(t.note, /confirming: 0 of \d|not on chain yet/);
     w.ledgers[sell].mine(x.taker.confirmations[sell]);
     t = await until("the taker collects", async () => { t = await x.taker.takerStep(t); return t.phase === "claiming" && /on their way/.test(t.note) ? t : null; });
     const report = await watch(w.server);
@@ -1314,7 +1314,7 @@ test("whatever the server keeps saying, the buyer's page sends its refund when i
   let t = await taken(w, x);
   await sellerLocks(w, x);
   for (let i = 0; i < 3; i++) t = await x.taker.takerStep(t);
-  assert.match(t.note, /0 of 1 confirmations/);
+  assert.match(t.note, /confirming: 0 of 1/);
   w.advance(t.refund_time + 3601);
   w.ledgers.xbt.mine(1, []);
   t = await x.taker.takerStep(t);
@@ -1367,13 +1367,13 @@ test("once its claim is out, the buyer's page never sends its refund, however lo
 import { CONFIRMATIONS, FINAL, pick as pickCoins } from "../flow.mjs";
 
 test("defaults and constants are the ones the specification states", async () => {
-  assert.deepEqual(CONFIRMATIONS, { btc: 2, xbt: 3 });
+  assert.deepEqual(CONFIRMATIONS, { btc: 2, xbt: 6 });
   assert.deepEqual(FINAL, ["done", "refunded", "cancelled", "expired"]);
   const w = world();
   // A page made with no clock and no confirmation counts uses the device's time and the defaults.
   const p = w.party();
   const bare = new Flow({ swap, chains: p.chains, api: p.api, store: p.store });
-  assert.deepEqual(bare.confirmations, { btc: 2, xbt: 3 });
+  assert.deepEqual(bare.confirmations, { btc: 2, xbt: 6 });
   assert.equal(bare.network, "main");
   const now = bare.clock();
   assert.ok(Number.isInteger(now) && Math.abs(now - Date.now() / 1000) < 5, "seconds, not milliseconds");
@@ -1702,7 +1702,7 @@ test("small things the page must not trip over", async () => {
   for (const [k, v] of w2.ledgers.xbt.spent) if (v === id) w2.ledgers.xbt.spent.delete(k);
   t2 = await y.taker.takerStep(t2);
   assert.equal(t2.phase, "taken");
-  assert.match(t2.note, /Their transaction is not on chain yet/);
+  assert.match(t2.note, /It is not on chain yet/);
 
   // step() on a seller's record does the seller's work: the note is written anew.
   const blank = { ...structuredClone(y.s), phase: "listed", note: "" };
@@ -1790,4 +1790,136 @@ test("a seller that declines: the buyer's page sends its payment straight back, 
     assert.equal(s.lock_b_tx, undefined);
     await assert.rejects(x.seller.decline(s), /only a buyer who has paid/);
   }
+});
+
+// ---- Replay (Mike, 2026-12-04)
+
+// A payment from coins both chains have: the same transaction on both.
+function payBoth(w, chain, address, sats) {
+  const dest = swap({ op: "address", address, network: "regtest" }).script;
+  const prev = (++coin).toString(16).padStart(64, "0");
+  // The coin it spends exists on both chains (from before they split).
+  for (const c of ["btc", "xbt"]) w.ledgers[c].fund(swap({ op: "pay", chain, key: key(90), utxos: [{ txid: prev, vout: 0, value: sats + 60_000 }], dest: addr(90).script, amount: sats + 55_000, fee_rate: 2000, change: addr(91).script }).hex);
+  const funding = swap({ op: "pay", chain, key: key(90), utxos: [{ txid: prev, vout: 0, value: sats + 60_000 }], dest: addr(90).script, amount: sats + 55_000, fee_rate: 2000, change: addr(91).script });
+  for (const c of ["btc", "xbt"]) w.ledgers[c].mine();
+  const tx = swap({ op: "pay", chain, key: key(90), utxos: [{ txid: funding.txid, vout: 0, value: sats + 55_000 }], dest, amount: sats, fee_rate: 2000, change: addr(91).script });
+  w.ledgers[chain].fund(tx.hex);
+  return tx;
+}
+
+test("a Bitcoin payment from coins XBT also has: the swap stops before the seller, and both copies come back", async () => {
+  const w = world();
+  const x = await start(w, "xbt"); // the buyer pays BTC
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  payBoth(w, "btc", t.lock_a_address, t.amount);
+  t = await x.taker.takerStep(t);
+  assert.equal(t.pay_seen_txid.length, 64, "the payment is shown as seen, with its id");
+  w.ledgers.btc.mine();
+  t = await x.taker.takerStep(t);
+  assert.equal(t.twin, true);
+  assert.equal(t.phase, "lost", t.note);
+  assert.match(t.note, /also exist on the XBT chain/);
+  assert.notEqual((await x.taker.api("GET", "/api/listings")).listings[0]?.status, "taken", "never passed to the seller");
+  // The copy appears on XBT (anyone can replay it there).
+  w.ledgers.xbt.fund(w.ledgers.btc.txs.get(t.lock_a_txid).hex);
+  w.ledgers.xbt.mine();
+  w.advance(t.refund_time + 3601);
+  const back = (r) => Object.values(r.twin_refunds || {}).some((w) => w.copy && w.done);
+  for (let i = 0; i < 8 && !(t.phase === "refunded" && back(t)); i++) {
+    t = await x.taker.step(t);
+    w.ledgers.btc.mine(); w.ledgers.xbt.mine();
+  }
+  assert.equal(t.phase, "refunded", t.note);
+  assert.ok(back(t), "the XBT copy came back too");
+});
+
+test("an XBT payment from coins Bitcoin also has goes ahead, and its Bitcoin copy is refunded later", async () => {
+  const w = world();
+  const x = await start(w, "btc"); // the buyer pays XBT
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  payBoth(w, "xbt", t.lock_a_address, t.amount);
+  w.ledgers.xbt.mine();
+  t = await x.taker.takerStep(t);
+  assert.equal(t.twin, true);
+  assert.equal(t.phase, "taken", "XBT's signatures do not carry over to Bitcoin: the swap goes on");
+});
+
+test("a payment sent with the wrong wallet (to this swap's address on the other chain) comes back at the refund time", async () => {
+  const w = world();
+  const x = await start(w, "btc"); // the buyer should pay XBT
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  w.pay("btc", t.lock_a_address, 123_456); // a BTC wallet scanned the code
+  w.ledgers.btc.mine();
+  t = await x.taker.step(t);
+  const [key, r] = Object.entries(t.twin_refunds || {})[0] || [];
+  assert.ok(r, "the wrong-chain coin is seen and a refund made for it");
+  assert.equal(r.copy, false);
+  assert.equal(r.value, 123_456);
+  w.advance(t.refund_time + 3601);
+  for (let i = 0; i < 6 && !t.twin_refunds[key].done; i++) { t = (await x.taker.twinStep(t)) || t; w.ledgers.btc.mine(); }
+  assert.equal(t.twin_refunds[key].done, true, "the BTC came back to the refund address on the BTC chain");
+});
+
+test("an unreadable other chain is not taken as 'no copy': the take waits", async () => {
+  const w = world();
+  const x = await start(w, "xbt"); // the buyer pays BTC
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  w.pay("btc", t.lock_a_address, t.amount);
+  w.ledgers.btc.mine();
+  for (const base of w.ledgers.xbt.explorers(3)) w.ledgers.xbt.lie(base, () => { throw new Error("down"); });
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "pay", t.note);
+  assert.match(t.note, /cannot be copied/);
+  for (const base of w.ledgers.xbt.explorers(3)) w.ledgers.xbt.lie(base);
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "taken", t.note);
+});
+
+test("a copy first put on the other chain weeks after the swap still comes back (its refund was signed when the payment was seen)", async () => {
+  const w = world();
+  const x = await start(w, "xbt"); // the buyer pays BTC, from coins XBT also has
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  payBoth(w, "btc", t.lock_a_address, t.amount);
+  w.ledgers.btc.mine();
+  t = await x.taker.takerStep(t);
+  const copyKey = Object.keys(t.twin_refunds || {}).find((k) => t.twin_refunds[k].copy);
+  assert.ok(copyKey, "signed at once");
+  // Weeks later someone puts the copy on XBT.
+  w.advance(t.refund_time + 30 * 86400);
+  w.ledgers.xbt.fund(w.ledgers.btc.txs.get(t.lock_a_txid).hex);
+  w.ledgers.xbt.mine();
+  for (let i = 0; i < 6 && !t.twin_refunds[copyKey].done; i++) { t = (await x.taker.twinStep(t)) || t; w.ledgers.xbt.mine(); }
+  assert.equal(t.twin_refunds[copyKey].done, true);
+});
+
+test("BTC sent to an XBT listing's deposit address is swept back to the seller's refund address on the BTC chain", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "xbt", amount: 40_000_000, want: 15_000_000, receive: addr(1).address, refund: addr(2).address });
+  w.pay("btc", s.deposit_address, 222_222); // a BTC wallet scanned the deposit's code
+  w.ledgers.btc.mine();
+  s = (await seller.twinStep(s)) || s;
+  const [key, r] = Object.entries(s.deposit_twins || {})[0] || [];
+  assert.ok(r, "seen and swept");
+  w.ledgers.btc.mine(); w.ledgers.btc.mine();
+  s = (await seller.twinStep(s)) || s;
+  assert.equal(s.deposit_twins[key].done, true);
+  assert.ok(w.ledgers.btc.received(addr(2).address) > 200_000, "on the seller's refund address, on the BTC chain");
+});
+
+test("a deposit coin from before the split (unspent on both chains) is not swept from the other chain: that would spend the real deposit", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "xbt", amount: 40_000_000, want: 15_000_000, receive: addr(1).address, refund: addr(2).address });
+  // The seller funds the XBT deposit from coins that exist on both chains: the same funding
+  // transaction is on both.
+  payBoth(w, "xbt", s.deposit_address, s.deposit_sats);
+  w.ledgers.btc.fund(w.ledgers.xbt.txs.get([...w.ledgers.xbt.txs.keys()].at(-1)).hex);
+  w.ledgers.xbt.mine(); w.ledgers.btc.mine();
+  s = (await seller.twinStep(s)) || s;
+  assert.equal(Object.keys(s.deposit_twins || {}).length, 0, "the shared outpoint is left alone");
+  // An unreadable chain is reported when asked, and quietly retried otherwise.
+  for (const base of w.ledgers.btc.explorers(3)) w.ledgers.btc.lie(base, () => { throw new Error("down"); });
+  assert.equal(await seller.twinStep(s), null);
+  await assert.rejects(seller.twinStep(s, { force: true }));
 });

@@ -24,6 +24,10 @@ async function environment(env) {
     // The most one listing may carry while LazSwap is a beta.
     cap: BETA_CAP,
     operatorHash: env.OPERATOR_HASH || null,
+    // The bot's two wallets (public addresses): the only deposits the operator's rights cover.
+    operatorDeposits: (env.OPERATOR_WALLETS || "").split(",").map((a) => a.trim()).filter(Boolean).map((address) => swap({ op: "address", address, network: "main" }).script),
+    // Where the bot asks for a person: a Worker secret, never in the code.
+    alertTo: env.ALERT_TO || env.SMTP_USER,
     // NonKYC's public XBT/BTC ticker (no key): best bid, best ask, last trade.
     price: async () => {
       const r = await fetch("https://api.nonkyc.io/api/v2/market/getbysymbol/XBT_BTC", { signal: AbortSignal.timeout(5000), cf: { cacheTtl: 60 } });

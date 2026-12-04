@@ -132,6 +132,18 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let utxos: Vec<Utxo> = field(req, "utxos")?;
                 Ok(tx_out(&wallet::sweep(st.chain_b, &st.deposit_key, &utxos, st.refund_b.clone(), st.fee_rate_b).map_err(err)?))
             }
+            // Coins sent to the deposit's address on the OTHER chain (a wrong wallet, or a copy):
+            // the same sweep to the same refund script, signed that chain's way, at its fee rate.
+            "seller_withdraw_twin" => {
+                let st: SellerState = state(req)?;
+                let utxos: Vec<Utxo> = field(req, "utxos")?;
+                let rate: u64 = field(req, "fee_rate")?;
+                let other = match st.chain_b {
+                    sign::Chain::Btc => sign::Chain::Xbt,
+                    sign::Chain::Xbt => sign::Chain::Btc,
+                };
+                Ok(tx_out(&wallet::sweep(other, &st.deposit_key, &utxos, st.refund_b.clone(), rate).map_err(err)?))
+            }
             "taker_new" => {
                 let terms: protocol2::Terms = field(req, "terms")?;
                 let seed: [u8; 32] = fixed(req, "seed")?;
@@ -152,6 +164,11 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "taker_refund" => {
                 let taker: protocol2::Taker = state(req)?;
                 Ok(json!({"refund_a_tx": tx_out(&taker.refund(&tx(req, "lock_a_tx")?).map_err(err)?)}))
+            }
+            // The refund for a copy of the payment on the other chain (replay).
+            "taker_refund_twin" => {
+                let taker: protocol2::Taker = state(req)?;
+                Ok(json!({"refund_a_tx": tx_out(&taker.refund_twin(&tx(req, "lock_a_tx")?).map_err(err)?)}))
             }
             // The seller declined: the taker's payment back now, with both signatures.
             "taker_cancel" => {
@@ -216,7 +233,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
     })())
 }
 
-const KNOWN2: [&str; 17] = ["spend_kind", "listing_check", "take_check", "locked_check", "cancel_check", "terms_check", "seller_new", "seller_lock", "seller_decline", "seller_withdraw", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_cancel", "taker_claim", "finish"];
+const KNOWN2: [&str; 19] = ["spend_kind", "listing_check", "take_check", "locked_check", "cancel_check", "terms_check", "seller_new", "seller_lock", "seller_decline", "seller_withdraw", "seller_withdraw_twin", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_refund_twin", "taker_cancel", "taker_claim", "finish"];
 
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {

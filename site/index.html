@@ -40,9 +40,9 @@
 
     <ol class="journey" aria-label="How a swap goes">
       <li><span class="j-n">1</span><b>Pick a listing</b><span class="j-t">now</span></li>
-      <li><span class="j-n">2</span><b>Pay from your wallet</b><span class="j-t">~20–30 min to confirm</span></li>
+      <li><span class="j-n">2</span><b>Pay from your wallet</b><span class="j-t">scan the QR code · ~20 min (BTC) to ~75 min (XBT) to confirm</span></li>
       <li><span class="j-n">3</span><b>Seller locks their coins</b><span class="j-t">minutes to a few hours</span></li>
-      <li><span class="j-n">4</span><b>Your page collects</b><span class="j-t">~30 min, then done</span></li>
+      <li><span class="j-n">4</span><b>Your page collects</b><span class="j-t">by itself, ~20–75 min, then done</span></li>
     </ol>
     <p class="safety"><span class="ico" aria-hidden="true">↺</span> Seller never answers? Your payment comes back to you automatically after <b>24 or 48 h</b>, whichever you choose.</p>
 
@@ -116,7 +116,7 @@
   <section id="tab-mine" hidden>
     <h1>My swaps</h1>
     <p class="lead">Your swaps live in this browser. Keep this tab open while a swap runs, and keep the backup file it saves.</p>
-    <p><button id="export">Save backup of all swaps</button> <label class="filebtn">Restore from backup <input type="file" id="import" accept="application/json"></label></p>
+    <p><button id="export">Save backup of all swaps</button> <button id="mail-backup">Email me an encrypted backup</button> <label class="filebtn">Restore from backup file <input type="file" id="import" accept="application/json"></label> <button id="restore-mail">Restore from emailed backup</button></p>
     <div id="mine"></div>
   </section>
 
@@ -133,7 +133,7 @@
       </div>
       <div class="d-row">
         <div class="d-box dim">Payment confirms</div>
-        <div class="d-mid"><span class="d-t">~20–30 min</span></div>
+        <div class="d-mid"><span class="d-t">~20–75 min</span></div>
         <div class="d-box dim">Gets told</div>
       </div>
       <div class="d-row">
@@ -167,9 +167,11 @@
     <h2>Good to know</h2>
     <ul class="checks">
       <li><b>Beta.</b> Up to 3 XBT or 0.01 BTC a listing.</li>
-      <li><b>Pay the exact amount</b> in one payment, and don't speed it up or replace it afterwards.</li>
+      <li><b>Pay the exact amount</b> in one payment. Slow to confirm? You may speed it up (replace-by-fee, or child-pays-for-parent from its change) as long as it still pays exactly that amount to that address.</li>
+      <li><b>Confirmations.</b> The buyer's payment is passed to the seller after 1 confirmation. A seller locks after it has 6 on XBT (about 75 minutes) or 2 on BTC (about 20 minutes), and the buyer's page collects the seller's lock after as many. Every step links to its transaction on a block explorer.</li>
+      <li><b>Wrong wallet?</b> XBT and BTC addresses look the same. Coins sent to a swap's address with the other coin's wallet come back to your refund address on that coin's chain: a buyer's at the refund time, a seller's deposit at once while the page is open. "Look for coins sent here by mistake" checks at any time.</li>
       <li><b>Keep the backup file.</b> It's the only copy of your swap outside this browser.</li>
-      <li><b>Old, never-moved coins</b> from before XBT split from BTC: split them first, or the payment can be replayed on the other chain.</li>
+      <li><b>Old, never-moved coins</b> from before XBT split from BTC can be copied to the other chain. Pay with BTC from such coins and the swap stops before the seller and refunds you on both chains; pay with XBT from them and the page refunds the copy on the BTC chain at your refund time. Split them first to avoid the wait.</li>
       <li><b>LazSwap never holds a key or a coin.</b> It runs the board, passes messages, and sends transactions both of you already signed.</li>
     </ul>
   </section>

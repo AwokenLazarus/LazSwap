@@ -1,0 +1,539 @@
+//! The rebalancer against a fake exchange and wallet: plans, whole batches, every safety rule, and
+//! whole batches with a crash or a lost answer at every single action.
+use bitcoin::{absolute::LockTime, transaction::Version, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Witness};
+use lazswap_bot::exchange::*;
+use lazswap_bot::rebalance::*;
+use lazswap_taker::sign::Chain as Coin;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+const MID: f64 = 0.0028;
+const X: u64 = SATS;
+const FEE_X: u64 = 610_000;
+const FEE_B: u64 = 5_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault { CrashBefore, CrashAfter, LostDone, LostNotDone, Refused }
+
+struct FakeOrder { cid: String, side: Side, xbt: u64, price: f64, closed: bool, filled: u64 }
+
+/// The exchange, the bot's wallet, the chain and the bot's disk in one.
+#[derive(Default)]
+struct World {
+    bal: RefCell<Balances>,
+    orders: RefCell<Vec<FakeOrder>>,
+    paid: RefCell<Vec<Withdrawal>>,
+    disk: RefCell<State>,
+    /// Payments to the exchange that were sent, by txid; each can only count once.
+    deposits: RefCell<HashSet<String>>,
+    nonce: Cell<u32>,
+    /// What left the wallets and what came back.
+    out: Cell<(u64, u64)>,
+    home: Cell<(u64, u64)>,
+    writes: Cell<u32>,
+    fault: Cell<Option<(u32, Fault)>>,
+    no_fill: Cell<bool>,
+    no_withdraw: Cell<bool>,
+    no_credit: Cell<bool>,
+    bad_pin: Cell<bool>,
+    log: RefCell<Vec<String>>,
+}
+
+impl World {
+    /// One action that changes something outside: the fault, if it is this one's turn.
+    fn act(&self) -> Option<Fault> {
+        self.writes.set(self.writes.get() + 1);
+        self.fault.get().filter(|(n, _)| *n == self.writes.get()).map(|x| x.1)
+    }
+    fn wrap<T>(&self, done: impl FnOnce() -> Result<T, ExErr>) -> Result<T, ExErr> {
+        match self.act() {
+            Some(Fault::CrashBefore) => panic!("crash"),
+            Some(Fault::CrashAfter) => { let _ = done(); panic!("crash") }
+            Some(Fault::LostDone) => { let _ = done(); Err(ExErr::Unknown("timeout".into())) }
+            Some(Fault::LostNotDone) => Err(ExErr::Unknown("timeout".into())),
+            Some(Fault::Refused) => Err(ExErr::Refused("no".into())),
+            None => done(),
+        }
+    }
+    /// Time passes: orders fill, withdrawals are sent out.
+    fn tick(&self) {
+        if !self.no_fill.get() {
+            let mut b = self.bal.borrow_mut();
+            for o in self.orders.borrow_mut().iter_mut().filter(|o| !o.closed) {
+                let btc = (o.xbt as f64 * o.price) as u64;
+                match o.side {
+                    Side::Sell => { b.xbt.held -= o.xbt; b.btc.available += btc - btc / 400; }
+                    Side::Buy => { b.btc.held -= btc; b.xbt.available += o.xbt - o.xbt / 400; }
+                }
+                o.closed = true;
+                o.filled = o.xbt;
+            }
+        }
+        for (n, w) in self.paid.borrow_mut().iter_mut().enumerate().filter(|(_, w)| w.txid.is_none()) {
+            w.txid = Some(format!("{:064x}", n + 1));
+            let (x, b) = self.home.get();
+            self.home.set(if w.coin == Coin::Xbt { (x + w.sats, b) } else { (x, b + w.sats) });
+        }
+    }
+}
+
+impl Exchange for World {
+    fn balances(&self) -> Result<Balances, ExErr> { Ok(*self.bal.borrow()) }
+    fn deposit_address(&self, c: Coin) -> Result<String, ExErr> { Ok(if self.bad_pin.get() { "attacker".into() } else { format!("dep-{c:?}") }) }
+    fn place(&self, cid: &str, side: Side, xbt: u64, price: f64) -> Result<(), ExErr> {
+        self.wrap(|| {
+            assert!(self.orders.borrow().iter().all(|o| o.cid != cid), "one order twice");
+            assert!(self.orders.borrow().iter().all(|o| o.closed), "two orders at once");
+            let mut b = self.bal.borrow_mut();
+            let btc = (xbt as f64 * price) as u64;
+            match side {
+                Side::Sell => { if b.xbt.available < xbt { return Err(ExErr::Refused("short".into())); } b.xbt.available -= xbt; b.xbt.held += xbt; }
+                Side::Buy => { if b.btc.available < btc { return Err(ExErr::Refused("short".into())); } b.btc.available -= btc; b.btc.held += btc; }
+            }
+            self.orders.borrow_mut().push(FakeOrder { cid: cid.into(), side, xbt, price, closed: false, filled: 0 });
+            Ok(())
+        })
+    }
+    fn find(&self, cid: &str) -> Result<Option<Order>, ExErr> {
+        Ok(self.orders.borrow().iter().find(|o| o.cid == cid).map(|o| Order { id: o.cid.clone(), executed: o.filled, remaining: o.xbt - o.filled, closed: o.closed }))
+    }
+    fn cancel(&self, id: &str) -> Result<(), ExErr> {
+        self.wrap(|| {
+            let mut os = self.orders.borrow_mut();
+            let o = os.iter_mut().find(|o| o.cid == id).unwrap();
+            if !o.closed {
+                let mut b = self.bal.borrow_mut();
+                match o.side {
+                    Side::Sell => { b.xbt.held -= o.xbt; b.xbt.available += o.xbt; }
+                    Side::Buy => { let btc = (o.xbt as f64 * o.price) as u64; b.btc.held -= btc; b.btc.available += btc; }
+                }
+                o.closed = true;
+            }
+            Ok(())
+        })
+    }
+    fn withdraw(&self, c: Coin, sats: u64, address: &str) -> Result<String, ExErr> {
+        if self.no_withdraw.get() { return Err(ExErr::Refused("address not allowed".into())); }
+        self.wrap(|| {
+            assert_eq!(address, format!("my-{c:?}"), "a withdrawal may only go to the bot's wallet of that coin");
+            let fee = self.withdraw_fee(c)?;
+            let mut b = self.bal.borrow_mut();
+            let h = if c == Coin::Xbt { &mut b.xbt } else { &mut b.btc };
+            if h.available < sats + fee { return Err(ExErr::Refused("short".into())); }
+            h.available -= sats + fee;
+            let id = format!("w{}", self.paid.borrow().len());
+            self.paid.borrow_mut().push(Withdrawal { id: id.clone(), coin: c, sats, address: address.into(), txid: None });
+            Ok(id)
+        })
+    }
+    fn withdrawals(&self) -> Result<Vec<Withdrawal>, ExErr> { Ok(self.paid.borrow().clone()) }
+    fn withdraw_fee(&self, c: Coin) -> Result<u64, ExErr> { Ok(if c == Coin::Xbt { FEE_X } else { FEE_B }) }
+}
+
+impl Host for World {
+    fn save(&self, s: &State) -> Result<(), String> {
+        match self.act() {
+            Some(Fault::CrashBefore) => panic!("crash"),
+            Some(Fault::CrashAfter) => { *self.disk.borrow_mut() = s.clone(); panic!("crash") }
+            Some(_) => return Err("disk full".into()),
+            None => {}
+        }
+        // As the disk would give it back.
+        *self.disk.borrow_mut() = serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap();
+        Ok(())
+    }
+    fn pay(&self, c: Coin, address: &str, sats: u64) -> Result<(Transaction, u64), String> {
+        assert_eq!(address, format!("dep-{c:?}"));
+        self.nonce.set(self.nonce.get() + 1);
+        Ok((Transaction { version: Version::TWO, lock_time: LockTime::ZERO, output: vec![TxOut { value: Amount::from_sat(sats), script_pubkey: ScriptBuf::new() }],
+            input: vec![TxIn { previous_output: OutPoint { txid: "11".repeat(32).parse().unwrap(), vout: self.nonce.get() }, script_sig: ScriptBuf::new(), sequence: Sequence::MAX, witness: Witness::new() }] }, 300))
+    }
+    fn send(&self, c: Coin, tx: &Transaction) {
+        let f = self.act();
+        if f == Some(Fault::CrashBefore) { panic!("crash") }
+        let sats = tx.output[0].value.to_sat();
+        if !matches!(f, Some(Fault::LostNotDone) | Some(Fault::Refused)) && self.deposits.borrow_mut().insert(tx.compute_txid().to_string()) {
+            let (x, b) = self.out.get();
+            self.out.set(if c == Coin::Xbt { (x + sats, b) } else { (x, b + sats) });
+            if !self.no_credit.get() {
+                let mut bal = self.bal.borrow_mut();
+                if c == Coin::Xbt { bal.xbt.available += sats } else { bal.btc.available += sats }
+            }
+        }
+        if f == Some(Fault::CrashAfter) { panic!("crash") }
+    }
+    fn received(&self, c: Coin, txid: &str) -> Option<u64> {
+        // As Hands::received: only once in a block (the fake's withdrawals are, once they have a txid).
+        self.paid.borrow().iter().find(|w| w.coin == c && w.txid.as_deref() == Some(txid)).map(|w| w.sats) }
+    fn wallet(&self, c: Coin) -> String { format!("my-{c:?}") }
+    fn deposit_pin(&self, c: Coin) -> String { format!("dep-{c:?}") }
+    fn log(&self, line: String) { self.log.borrow_mut().push(line) }
+}
+
+fn market(mid: f64) -> Option<Market> { Some(Market { bid: mid * 0.997, ask: mid * 1.003, mid, takes: 99 * X, gives: 99 * X, floor: mid * 0.985, cap: mid * 1.015, buy_most: u64::MAX, sell_most: u64::MAX }) }
+fn heavy(dir: Dir) -> Wallets {
+    match dir {
+        Dir::XbtToBtc => Wallets { xbt: 6 * X, xbt_free: 6 * X, btc: 0, btc_free: 0 },
+        Dir::BtcToXbt => Wallets { xbt: 0, xbt_free: 0, btc: 1_680_000, btc_free: 1_680_000 },
+    }
+}
+
+/// One round of the service: the state from disk, a step, and the state back to disk. A crash
+/// anywhere leaves what was on disk. Returns a finished batch.
+fn round(w: &World, wal: Wallets, m: Option<Market>, go: bool, now: u64) -> Option<Done> {
+    let s = w.disk.borrow().clone();
+    catch_unwind(AssertUnwindSafe(|| {
+        // Past the first small trial batches (tested on their own): full-size batches.
+        let cfg = Cfg { first_xbt_to_btc: false, first_btc_to_xbt: false, ..Cfg::default() };
+        let (next, done) = step(s, w, w, wal, m, 0, go, now, &cfg);
+        w.save(&next).ok()?;
+        done
+    })).unwrap_or(None)
+}
+
+/// Rounds until a batch that began is over (or on hold, or 400 rounds have passed).
+fn run(w: &World, dir: Dir) -> (Vec<Done>, u64) {
+    let (mut done, mut now) = (Vec::new(), 1_000);
+    for _ in 0..400 {
+        now += 90;
+        done.extend(round(w, heavy(dir), market(MID), true, now));
+        w.tick();
+        let idle = *w.disk.borrow() == State::Idle;
+        if idle && !w.deposits.borrow().is_empty() || matches!(*w.disk.borrow(), State::Hold { .. }) { break; }
+    }
+    (done, now)
+}
+
+#[test]
+fn the_plan_moves_the_heavy_side_back_to_half_within_its_limits() {
+    let cfg = Cfg { first_xbt_to_btc: false, first_btc_to_xbt: false, ..Cfg::default() };
+    let all_xbt = Wallets { xbt: 6 * X, xbt_free: 6 * X, btc: 0, btc_free: 0 };
+    // All in XBT: half of it (3 XBT) should go; that is also the batch cap.
+    assert_eq!(plan(all_xbt, MID, 0, &cfg), Some((Dir::XbtToBtc, 3 * X)));
+    // Balanced, or only a little off: nothing.
+    let even = Wallets { xbt: 3 * X, xbt_free: 3 * X, btc: 840_000, btc_free: 840_000 };
+    assert_eq!(plan(even, MID, 0, &cfg), None);
+    // 63/37 is inside the band (35% to 65%): nothing.
+    let a_bit = Wallets { xbt: 38 * X / 10, xbt_free: 38 * X / 10, btc: 616_000, btc_free: 616_000 };
+    assert_eq!(plan(a_bit, MID, 0, &cfg), None);
+    // 67/33 is outside it: back to half, which is 1 XBT.
+    let more = Wallets { xbt: 4 * X, xbt_free: 4 * X, btc: 560_000, btc_free: 560_000 };
+    assert_eq!(plan(more, MID, 0, &cfg), Some((Dir::XbtToBtc, X)));
+}
+
+#[test]
+fn the_plan_respects_free_coins_the_day_and_the_smallest_batch() {
+    let cfg = Cfg { first_xbt_to_btc: false, first_btc_to_xbt: false, ..Cfg::default() };
+    // BTC-heavy: 0.0168 BTC (= 6 XBT) and no XBT -> buy XBT with 3 XBT worth of BTC.
+    let all_btc = Wallets { xbt: 0, xbt_free: 0, btc: 1_680_000, btc_free: 1_680_000 };
+    assert_eq!(plan(all_btc, MID, 0, &cfg), Some((Dir::BtcToXbt, 840_000)));
+    // Only what is free (not backing listings) may go; under the smallest batch: nothing.
+    let tied = Wallets { xbt: 6 * X, xbt_free: 2 * X, btc: 0, btc_free: 0 };
+    assert_eq!(plan(tied, MID, 0, &cfg), Some((Dir::XbtToBtc, 2 * X)));
+    let tied = Wallets { xbt: 6 * X, xbt_free: X / 2, btc: 0, btc_free: 0 };
+    assert_eq!(plan(tied, MID, 0, &cfg), None);
+    // The day's cap.
+    let w = Wallets { xbt: 6 * X, xbt_free: 6 * X, btc: 0, btc_free: 0 };
+    assert_eq!(plan(w, MID, 8 * X, &cfg), Some((Dir::XbtToBtc, X)));
+    assert_eq!(plan(w, MID, 9 * X, &cfg), None);
+    assert_eq!(plan(w, f64::NAN, 0, &cfg), None);
+}
+
+#[test]
+fn a_whole_batch_each_way_ends_with_everything_back_in_the_two_wallets() {
+    for dir in [Dir::XbtToBtc, Dir::BtcToXbt] {
+        let w = World::default();
+        let (done, _) = run(&w, dir);
+        assert_eq!(*w.disk.borrow(), State::Idle, "{:?}", w.log.borrow());
+        assert_eq!(done.len(), 1);
+        let (cost, value) = (done[0].cost_xbt(), done[0].b.xbt_value as i64);
+        assert!(cost > 0 && cost < value / 30, "{dir:?}: cost {cost} of {value}");
+        let left = *w.bal.borrow();
+        assert!(left.xbt.available <= FEE_X * 2 && left.btc.available <= FEE_B * 2, "{left:?}");
+    }
+}
+
+#[test]
+fn a_crash_or_a_lost_answer_at_any_action_never_pays_twice_nor_loses_coins() {
+    std::panic::set_hook(Box::new(|_| {})); // the crashes are the point
+    let mut tried = 0;
+    // Also in a market that never fills: there a forgotten order would stay on the book for good.
+    for (dir, no_fill) in [(Dir::XbtToBtc, false), (Dir::BtcToXbt, false), (Dir::XbtToBtc, true), (Dir::BtcToXbt, true)] {
+        let clean = World::default();
+        clean.no_fill.set(no_fill);
+        run(&clean, dir);
+        for n in 1..=clean.writes.get() + 4 {
+            for f in [Fault::CrashBefore, Fault::CrashAfter, Fault::LostDone, Fault::LostNotDone, Fault::Refused] {
+                let w = World::default();
+                w.no_fill.set(no_fill);
+                w.fault.set(Some((n, f)));
+                run(&w, dir);
+                tried += 1;
+                let at = format!("{dir:?}, never fills {no_fill}, action {n}, {f:?}: {:?}\n{}", w.disk.borrow(), w.log.borrow().join("\n"));
+                if w.deposits.borrow().is_empty() { panic!("never started: {at}") }
+                assert_eq!(w.deposits.borrow().len(), 1, "paid the exchange twice: {at}");
+                assert_eq!(*w.disk.borrow(), State::Idle, "did not finish: {at}");
+                // Every coin sent came home, but for fees and the spread.
+                let value = |(x, b): (u64, u64)| x as f64 + b as f64 / MID;
+                let (sent, back) = (value(w.out.get()), value(w.home.get()));
+                assert!(back > sent * 0.96 && back < sent * 1.01, "sent {sent}, back {back}: {at}");
+                let left = *w.bal.borrow();
+                assert!(left.xbt.held + left.btc.held == 0 && left.xbt.available <= FEE_X * 2 && left.btc.available <= FEE_B * 2, "left there {left:?}: {at}");
+            }
+        }
+    }
+    let _ = std::panic::take_hook();
+    assert!(tried > 60, "{tried}");
+}
+
+#[test]
+fn coins_already_in_the_shared_account_are_never_touched() {
+    for dir in [Dir::XbtToBtc, Dir::BtcToXbt] {
+        let w = World::default();
+        // His idle coins (with an open order of his, no batch starts at all: see below).
+        let mikes = Balances { xbt: Holding { available: 7 * X, held: 0 }, btc: Holding { available: 5_000_000, held: 0 } };
+        *w.bal.borrow_mut() = mikes;
+        run(&w, dir);
+        assert_eq!(*w.disk.borrow(), State::Idle);
+        assert_eq!(w.deposits.borrow().len(), 1, "a batch ran");
+        let b = *w.bal.borrow();
+        assert!(b.xbt.available >= mikes.xbt.available && b.btc.available >= mikes.btc.available, "{dir:?}: {b:?}");
+        assert_eq!((b.xbt.held, b.btc.held), (mikes.xbt.held, mikes.btc.held));
+    }
+}
+
+#[test]
+fn a_withdrawal_that_keeps_being_refused_ends_on_hold_and_goes_on_after_resume() {
+    let w = World::default();
+    w.no_withdraw.set(true);
+    let (_, now) = run(&w, Dir::XbtToBtc);
+    let s = w.disk.borrow().clone();
+    assert!(matches!(&s, State::Hold { why, .. } if why.contains("address not allowed")), "{s:?}");
+    assert!(now < 1_000 + 12 * 3600, "within hours: {now}");
+    // It stays there by itself; once a person has put it right, it finishes.
+    round(&w, heavy(Dir::XbtToBtc), market(MID), true, now + 90);
+    assert!(matches!(*w.disk.borrow(), State::Hold { .. }));
+    w.no_withdraw.set(false);
+    let resumed = w.disk.borrow().clone().resume(now);
+    *w.disk.borrow_mut() = resumed;
+    run(&w, Dir::XbtToBtc);
+    assert_eq!(*w.disk.borrow(), State::Idle, "{:?}", w.log.borrow());
+    assert_eq!(w.deposits.borrow().len(), 1);
+}
+
+#[test]
+fn pausing_or_losing_the_price_brings_the_coins_home() {
+    for (go, m) in [(false, market(MID)), (false, None), (true, None)] {
+        let w = World::default();
+        w.no_fill.set(true);
+        let wal = heavy(Dir::XbtToBtc);
+        let mut now = 1_000;
+        for _ in 0..4 { now += 90; round(&w, wal, market(MID), true, now); w.tick(); }
+        assert!(matches!(*w.disk.borrow(), State::Trading { order: Some(_), .. }), "{:?}", w.disk.borrow());
+        let placed = w.orders.borrow().len();
+        for _ in 0..300 {
+            now += 90;
+            round(&w, wal, m, go, now);
+            w.tick();
+            if *w.disk.borrow() == State::Idle { break; }
+        }
+        assert_eq!(*w.disk.borrow(), State::Idle, "go {go}, price {}: {:?}", m.is_some(), w.log.borrow());
+        assert_eq!(w.orders.borrow().len(), placed, "no new order");
+        assert!(w.home.get().0 > 29 * X / 10, "the unsold XBT came home");
+    }
+}
+
+#[test]
+fn orders_step_towards_the_market_but_never_past_the_floor_and_a_runaway_ends_the_batch() {
+    let w = World::default();
+    w.no_fill.set(true);
+    let (mut now, mut mid) = (1_000, MID);
+    for n in 0..60 {
+        now += 300;
+        round(&w, heavy(Dir::XbtToBtc), market(mid), true, now);
+        w.tick();
+        if n > 4 { mid *= 0.998; }
+        if *w.disk.borrow() == State::Idle { break; }
+    }
+    assert_eq!(*w.disk.borrow(), State::Idle);
+    let prices: Vec<f64> = w.orders.borrow().iter().map(|o| o.price).collect();
+    assert!(prices.len() >= 3 && prices.windows(2).all(|p| p[1] <= p[0]), "{prices:?}");
+    assert!(prices.iter().all(|p| *p >= MID * 0.985 - 1e-12), "{prices:?}");
+    assert!(w.home.get().0 > 29 * X / 10);
+}
+
+#[test]
+fn a_wrong_deposit_address_or_a_deposit_never_credited_stops_for_a_person() {
+    let w = World::default();
+    w.bad_pin.set(true);
+    run(&w, Dir::XbtToBtc);
+    assert!(matches!(&*w.disk.borrow(), State::Hold { why, .. } if why.contains("attacker")));
+    assert!(w.deposits.borrow().is_empty(), "nothing was paid");
+    let w = World::default();
+    w.no_credit.set(true);
+    run(&w, Dir::XbtToBtc);
+    let s = w.disk.borrow().clone();
+    assert!(matches!(&s, State::Hold { why, .. } if why.contains("not credited")), "{s:?}");
+    assert_eq!(s.coins().len(), 1, "the payment's coins stay spoken for");
+    assert_eq!(w.deposits.borrow().len(), 1);
+}
+
+#[test]
+fn nothing_is_sent_that_the_book_could_not_trade_near_the_market() {
+    for (dir, takes, gives, sent) in [(Dir::BtcToXbt, 99 * X, X / 100, None), (Dir::XbtToBtc, X / 100, 99 * X, None), (Dir::XbtToBtc, 2 * X, 0, Some((2 * X, 0))), (Dir::BtcToXbt, 0, 2 * X, Some((0, 560_000)))] {
+        let w = World::default();
+        let m = Some(Market { takes, gives, ..market(MID).unwrap() });
+        round(&w, heavy(dir), m, true, 1_000);
+        assert_eq!(w.out.get(), sent.unwrap_or((0, 0)), "{dir:?} {takes} {gives}");
+    }
+}
+
+#[test]
+fn a_position_is_undone_only_as_far_as_its_own_price_covers_against_the_real_book() {
+    use lazswap_bot::price::Level;
+    let cfg = Cfg::default();
+    let near_buy = (MID * 1.015, u64::MAX);
+    // The reviewer's book: 0.1 XBT near the mid, the rest at +1.8% and +5.4%.
+    let asks = vec![Level { price: MID * 1.001, qty: X / 10 }, Level { price: MID * 1.018, qty: X }, Level { price: MID * 1.054, qty: 3 * X }];
+    // Nothing sold: near the market, any amount.
+    assert_eq!(undo(MID, &[], 0, &asks, true, 0.01, 0.06, &cfg), near_buy);
+    // 2 XBT sold at +8%: bought back across the book, as far as the average stays under +8% less 1%.
+    let sold = [(2 * X, (2.0 * X as f64 * MID * 1.08) as u64)];
+    let (cap, most) = undo(MID, &sold, 2 * X, &asks, true, 0.01, 0.06, &cfg);
+    assert_eq!(cap, MID * 1.054, "the limit reaches the level the refill needs");
+    assert_eq!(most, 2 * X, "all of it: average (0.1 x 0.1% + 1 x 1.8% + 0.9 x 5.4%) is under 6.9%");
+    // Sold at +4%: only as much as keeps the average under +3%.
+    let sold = [(2 * X, (2.0 * X as f64 * MID * 1.04) as u64)];
+    let (cap, most) = undo(MID, &sold, 2 * X, &asks, true, 0.01, 0.06, &cfg);
+    let avg = |q: f64| { let (mut left, mut c) = (q, 0.0); for l in &asks { let n = left.min(l.qty as f64); c += n * l.price; left -= n; } c / q };
+    assert!(cap == MID * 1.054 && most > X && most < 2 * X && avg(most as f64) <= MID * 1.04 * 0.99 + 1e-12, "{cap} {most}");
+    // Never past the band, and nothing beyond what is open.
+    assert_eq!(undo(MID, &[(2 * X, (2.0 * X as f64 * MID * 1.20) as u64)], 2 * X, &asks, true, 0.01, 0.05, &cfg).0, MID * 1.018);
+    assert_eq!(undo(MID, &[(2 * X, (2.0 * X as f64 * MID * 1.20) as u64)], X / 2, &asks, true, 0.01, 0.06, &cfg), (MID * 1.015, 0), "a position under a batch waits; it is never undone at today's price");
+    // The other way: XBT bought at -8% is sold back down the bids no lower than that covers.
+    let bids = vec![Level { price: MID * 0.999, qty: X / 10 }, Level { price: MID * 0.95, qty: 5 * X }];
+    let bought = [(2 * X, (2.0 * X as f64 * MID * 0.92) as u64)];
+    assert_eq!(undo(MID, &bought, 2 * X, &bids, false, 0.01, 0.06, &cfg), (MID * 0.95, 2 * X));
+}
+
+#[test]
+fn a_market_that_has_moved_past_the_sales_is_not_refilled_and_its_loss_counts() {
+    use lazswap_bot::price::Level;
+    let cfg = Cfg::default();
+    // The reviewer's case: 2 XBT sold at +8%, then the book is at +20%.
+    let sold = [(2 * X, (2.0 * X as f64 * MID * 1.08) as u64)];
+    let moved = MID * 1.20;
+    let asks = vec![Level { price: moved * 1.001, qty: 10 * X }];
+    assert_eq!(undo(moved, &sold, 2 * X, &asks, true, 0.01, 0.06, &cfg).1, 0, "no batch at the new mid");
+    // A batch with that size does not start.
+    let w = World::default();
+    let mut m = market(moved).unwrap();
+    m.buy_most = 0;
+    round(&w, heavy(Dir::BtcToXbt), Some(m), true, 1_000);
+    assert!(w.deposits.borrow().is_empty());
+    // The loss is counted now: 2 XBT bought back at +20% for what was sold at +8%.
+    let loss = open_loss(&sold, 2 * X, true, moved);
+    let want = 2.0 * X as f64 * (1.0 - 1.08 / 1.20);
+    assert!((loss as f64 - want).abs() < 2.0, "{loss} vs {want}");
+    // Enough of it pauses: 0.5 XBT.
+    use lazswap_bot::limits::{allowed, Limits, Trade, Verdict};
+    let paused = |l: u64| matches!(allowed(0, &[Trade { time: 10, xbt: 0, pnl_xbt: -(l as i64) }], u64::MAX, 0, &[], 10, &Limits::default()), Verdict::Pause(_));
+    assert!(!paused(loss));
+    let big = [(6 * X, (6.0 * X as f64 * MID * 1.08) as u64)];
+    assert!(paused(open_loss(&big, 6 * X, true, moved)), "6 XBT sold into a 20% move pauses the bot");
+    // A move the bot's way is no loss; nothing open, nothing to count.
+    assert_eq!(open_loss(&sold, 2 * X, true, MID), 0);
+    assert_eq!(open_loss(&[], 0, true, moved), 0);
+    // Bought XBT the other way.
+    let bought = [(2 * X, (2.0 * X as f64 * MID * 0.92) as u64)];
+    assert!(open_loss(&bought, 2 * X, false, MID * 0.80) > 0);
+    assert_eq!(open_loss(&bought, 2 * X, false, MID), 0);
+}
+
+#[test]
+fn a_batch_reaches_the_dear_levels_only_when_undoing_and_pays_the_listed_price_at_most() {
+    // After the bot sold XBT dear, a batch may take the asks up to the cap, as a taker at the end.
+    let w = World::default();
+    let mut m = market(MID).unwrap();
+    m.cap = MID * 1.054;
+    m.buy_most = 2 * X;
+    m.gives = 3 * X;
+    w.no_fill.set(true);
+    let mut now = 1_000;
+    for _ in 0..12 { now += 700; round(&w, heavy(Dir::BtcToXbt), Some(m), true, now); w.tick(); }
+    let prices: Vec<f64> = w.orders.borrow().iter().map(|o| o.price).collect();
+    assert!(prices.iter().any(|p| (*p - MID * 1.054).abs() < 1e-12), "reaches the cap: {prices:?}");
+    assert!(prices.iter().all(|p| *p <= MID * 1.054 + 1e-12));
+    assert!(w.out.get().1 <= (2.0 * X as f64 * MID) as u64 + 1, "no more BTC sent than buys back what was sold: {:?}", w.out.get());
+}
+
+#[test]
+fn no_batch_starts_while_the_account_has_open_orders_and_its_payment_fee_is_booked() {
+    let w = World::default();
+    w.bal.borrow_mut().btc.held = 1;
+    round(&w, heavy(Dir::XbtToBtc), market(MID), true, 1_000);
+    assert!(w.deposits.borrow().is_empty(), "Mike's order could fill and look like the batch's proceeds");
+    let w = World::default();
+    let (done, _) = run(&w, Dir::XbtToBtc);
+    assert_eq!(done[0].b.fee, 300);
+    let without = Done { b: Batch { fee: 0, ..done[0].b.clone() }, ..done[0].clone() };
+    assert_eq!(done[0].cost_xbt() - without.cost_xbt(), 300, "the payment's fee is part of the cost");
+}
+
+#[test]
+fn the_first_batch_each_way_is_a_small_trial() {
+    let cfg = Cfg::default();
+    let all_xbt = Wallets { xbt: 6 * X, xbt_free: 6 * X, btc: 0, btc_free: 0 };
+    let all_btc = Wallets { xbt: 0, xbt_free: 0, btc: 1_680_000, btc_free: 1_680_000 };
+    assert_eq!(plan(all_xbt, MID, 0, &cfg), Some((Dir::XbtToBtc, X)));
+    assert_eq!(plan(all_btc, MID, 0, &cfg), Some((Dir::BtcToXbt, 280_000)));
+    // Once one has finished that way, full batches that way; the other way still a trial.
+    let cfg = Cfg { first_xbt_to_btc: false, ..cfg };
+    assert_eq!(plan(all_xbt, MID, 0, &cfg), Some((Dir::XbtToBtc, 3 * X)));
+    assert_eq!(plan(all_btc, MID, 0, &cfg), Some((Dir::BtcToXbt, 280_000)));
+}
+
+#[test]
+fn nothing_starts_while_paused_or_without_a_price() {
+    let w = World::default();
+    round(&w, heavy(Dir::XbtToBtc), market(MID), false, 1_000);
+    round(&w, heavy(Dir::XbtToBtc), None, true, 1_000);
+    assert_eq!(*w.disk.borrow(), State::Idle);
+    assert!(w.deposits.borrow().is_empty());
+}
+
+#[test]
+fn amounts_are_parsed_and_written_exactly() {
+    assert_eq!(parse_sats("0.00123400"), Some(123_400));
+    assert_eq!(parse_sats("3"), Some(3 * SATS));
+    assert_eq!(parse_sats("0.1"), Some(10_000_000));
+    assert_eq!(parse_sats("1.123456789"), None, "finer than a satoshi");
+    assert_eq!(parse_sats("1.1234567800"), Some(112_345_678));
+    assert_eq!(parse_sats("-1"), None);
+    assert_eq!(parse_sats("1e-5"), None);
+    assert_eq!(coins_text(299_999_999, 4), "2.9999");
+    assert_eq!(coins_text(123_400, 8), "0.00123400");
+    assert_eq!(coins_text(3 * SATS, 4), "3.0000");
+}
+
+#[test]
+fn listings_of_one_side_draw_on_the_same_book_in_turn() {
+    use lazswap_bot::price::{after, depth, walk, Level};
+    // Asks: 1 XBT at 0.00281, 1 at 0.00283, 2 at 0.00285 (all within 2% of mid 0.0028).
+    let asks = vec![Level { price: 0.00281, qty: X }, Level { price: 0.00283, qty: X }, Level { price: 0.00285, qty: 2 * X }];
+    // The first listing (0.5 XBT) is priced off the best level.
+    assert_eq!(walk(&asks, X / 2, MID, 0.02, false).unwrap(), X as f64 / 2.0 * 0.00281);
+    // The second (1 XBT) off what the first leaves: half at 0.00281, half at 0.00283.
+    let left = after(&asks, X / 2);
+    assert_eq!(walk(&left, X, MID, 0.02, false).unwrap(), X as f64 / 2.0 * 0.00281 + X as f64 / 2.0 * 0.00283);
+    // The third (1.5 XBT) off what both leave.
+    let left = after(&asks, X / 2 + X);
+    assert_eq!(depth(&left, MID, 0.02, false), 5 * X / 2);
+    assert!(walk(&left, 3 * X / 2, MID, 0.02, false).is_ok());
+    // A fourth of 2 XBT would need 5 XBT of depth in all; the book holds 4: it is not listed.
+    let left = after(&asks, 3 * X);
+    assert!(walk(&left, 2 * X, MID, 0.02, false).is_err());
+    assert!(after(&asks, 10 * X).is_empty());
+}
+

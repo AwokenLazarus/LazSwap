@@ -127,7 +127,10 @@ test("RECHECK C1: measure ordinary and maximum-active watchtower runs", async ()
   };
   const bases = ["https://a.example", "https://b.example", "https://c.example"];
   const verifySpend = verifier(swap);
-  const chains = Object.fromEntries(["btc", "xbt"].map((coin) => [coin, new Explorer(bases, { fetchFn, verifySpend, tipTtlMs: 20_000 })]));
+  // The XBT chain has never seen the buyer's Bitcoin payment (it is not replayed there).
+  const btcOnly = new Set();
+  const elsewhere = (url, init) => ([...btcOnly].some((t) => String(url).includes(`/tx/${t}/`)) ? Promise.resolve(new Response("not found", { status: 404 })) : fetchFn(url, init));
+  const chains = Object.fromEntries(["btc", "xbt"].map((coin) => [coin, new Explorer(bases, { fetchFn: coin === "btc" ? fetchFn : elsewhere, verifySpend, tipTtlMs: 20_000 })]));
   const env = { store: new CountingStore(counter), swap, chains, clock: NOW, network: "main", open: true, mail: async () => {} };
   env.now = () => env.clock;
 
@@ -136,6 +139,7 @@ test("RECHECK C1: measure ordinary and maximum-active watchtower runs", async ()
   const taker = swap({ op: "taker_new", terms, seed: key(22), listing: seller.listing, recv_b: addr(3).script, refund_a: addr(4).script, now: env.clock });
   const lock = swap({ op: "pay", chain: "btc", key: key(5), utxos: [{ txid: "cc".repeat(32), vout: 0, value: 50_000 }], dest: taker.lock_a_script, amount: 30_000, fee_rate: 5000, change: addr(4).script });
   txs.set(lock.txid, lock.hex);
+  btcOnly.add(lock.txid);
   const made = swap({ op: "taker_take", state: taker.state, lock_a_tx: lock.hex });
   await handle(env, "POST", `/api/listings/${id}/take`, { take: made.take, refund_a_tx: made.refund_a_tx.hex, auth_hash: await sha("t".repeat(40)) }, "buyer");
   const visit = swap({ op: "seller_lock", state: seller.state, take: made.take, utxos: [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats }], now: env.clock });

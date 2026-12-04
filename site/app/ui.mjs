@@ -3,6 +3,7 @@
 import { loadSwap } from "./lazswap.mjs";
 import { Chain, EXPLORERS } from "./chain.mjs";
 import { Flow, CONFIRMATIONS, FINAL, verifier } from "./flow.mjs";
+import qrcode from "./qrcode.mjs";
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, props = {}, ...kids) => {
@@ -77,16 +78,29 @@ async function loadBoard() {
   try { ({ listings } = await api("GET", "/api/listings")); } catch (e) { box.replaceChildren(el("p", { className: "out bad", textContent: `Could not load the listings: ${e.message}` })); return; }
   if (!listings.length) { box.replaceChildren(el("p", { className: "lead", textContent: "No listings right now. Be the first: open the Sell tab." })); return; }
   const mine = new Set((await flow.records()).map((r) => r.id));
+  // NonKYC's mid, for each listing's distance from the market (Mike, 2026-12-04).
+  const mid = await api("GET", "/api/price").then((p) => p.mid, () => null);
+  // Coloured for whoever takes it: paying more than the market for XBT, or getting less than
+  // the market for it, is the dear side.
+  const vsMarket = (t) => {
+    if (!mid) return "";
+    const d = (perXbt(t) / mid - 1) * 100;
+    const dear = t.chain_b === "xbt" ? d > 0 : d < 0;
+    return el("span", { className: `vs ${Math.abs(d) < 0.05 ? "" : dear ? "dear" : "cheap"}`, title: `NonKYC midpoint now: ${mid.toFixed(8)} BTC per XBT`, textContent: Math.abs(d) < 0.05 ? "at market" : `${d > 0 ? "+" : "−"}${Math.abs(d).toFixed(1)}% vs NonKYC` });
+  };
   const rows = listings.sort((a, b) => Number(b.funded) - Number(a.funded) || a.price - b.price).map((l) => {
     const t = l.terms;
     const state = l.status === "reserved" ? el("span", { className: "pill warn", textContent: "being taken" }) : l.funded ? el("span", { className: "pill good", textContent: "funded" }) : el("span", { className: "pill", textContent: "not funded yet" });
     const btn = el("button", { textContent: mine.has(l.id) ? "Yours" : "Take", disabled: mine.has(l.id) || l.status === "reserved" || !l.funded });
     btn.addEventListener("click", () => takeForm(l));
     return el("tr", {}, el("td", {}, chip(t.chain_b), ` ${coins(t.amount_b)}`), el("td", {}, chip(t.chain_a), ` ${coins(t.amount_a)}`),
-      el("td", { textContent: t.chain_b === "xbt" ? `${(t.amount_a / t.amount_b).toFixed(8)} BTC per XBT` : `${(t.amount_b / t.amount_a).toFixed(8)} BTC per XBT` }), el("td", {}, state), el("td", {}, btn));
+      el("td", {}, `${perXbt(t).toFixed(8)} BTC per XBT `, el("br"), vsMarket(t)), el("td", {}, state), el("td", {}, btn));
   });
   box.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["You get", "You pay", "Price", "", ""].map((h) => el("th", { textContent: h })))), el("tbody", {}, ...rows)));
 }
+
+// A listing's price in BTC per XBT, whichever way it goes.
+const perXbt = (t) => (t.chain_b === "xbt" ? t.amount_a / t.amount_b : t.amount_b / t.amount_a);
 
 // An address field marked with its coin, so it is clear which wallet it comes from.
 function addrField(name, coin, title, why) {
@@ -124,7 +138,7 @@ function takeForm(l) {
     btn.disabled = true; out.className = "out"; out.textContent = "Working…";
     try {
       await exclusive(l.id, () => flow.take(l, { receive: form.receive.value.trim(), refund: form.refund.value.trim(), email: form.email.value.trim() || undefined, lockHours: Number(form.lock.value) }));
-      await backup();
+      await backup(form.email.value.trim() || undefined);
       $("take").hidden = true;
       show("mine");
     } catch (err) { out.className = "out bad"; out.textContent = err.message; btn.disabled = false; }
@@ -231,8 +245,9 @@ $("sell-form").addEventListener("submit", async (e) => {
     const sell = f.sell.value;
     const amount = sats(f.amount.value), want = sats(f.want.value);
     if (amount > CAP[sell] || want > CAP[other(sell)]) throw new Error(`During the beta a listing is limited to ${coins(CAP.xbt)} XBT or ${coins(CAP.btc)} BTC.`);
-    await flow.list({ sell, amount, want, receive: f.receive.value.trim(), refund: f.refund.value.trim(), email: f.email.value.trim() || undefined });
-    await backup();
+    const email = f.email.value.trim() || undefined;
+    await flow.list({ sell, amount, want, receive: f.receive.value.trim(), refund: f.refund.value.trim(), email });
+    await backup(email);
     f.reset(); pricePct = null; sellCoins(); showPrice(); out.textContent = "";
     show("mine");
   } catch (err) { out.className = "out bad"; out.textContent = err.message; }
@@ -247,15 +262,49 @@ function download(name, data) {
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
 
-function payBox(label, address, amount, chain) {
-  return el("div", { className: "pay" }, el("div", { className: "small", textContent: label }), el("div", {}, el("code", { textContent: address })),
-    el("div", {}, "Amount: ", el("code", { textContent: coins(amount) }), ` ${NAME[chain]}`));
+// A QR code of a payment request, drawn as SVG from the code's module matrix (no HTML strings).
+function qr(text) {
+  const q = qrcode(0, "M");
+  q.addData(text);
+  q.make();
+  const n = q.getModuleCount(), NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", `-4 -4 ${n + 8} ${n + 8}`);
+  svg.setAttribute("class", "qr");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "QR code of the payment request");
+  const bg = document.createElementNS(NS, "rect");
+  Object.entries({ x: -4, y: -4, width: n + 8, height: n + 8, fill: "#fff" }).forEach(([k, v]) => bg.setAttribute(k, v));
+  let d = "";
+  for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) if (q.isDark(r, c)) d += `M${c} ${r}h1v1h-1z`;
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", d);
+  path.setAttribute("fill", "#000");
+  svg.append(bg, path);
+  return svg;
+}
+
+function copyButton(text) {
+  const b = el("button", { type: "button", className: "copy", textContent: "Copy" });
+  b.addEventListener("click", async () => { try { await navigator.clipboard.writeText(text); b.textContent = "Copied"; } catch { b.textContent = "Select and copy"; } setTimeout(() => { b.textContent = "Copy"; }, 2000); });
+  return b;
+}
+
+// Where to pay: the address and amount with copy buttons, and a QR code of both (BIP21) for
+// scanning with a phone wallet (Mike, first live swap).
+function payBox(label, address, amount, chain, role = "taker") {
+  const uri = `bitcoin:${address}?amount=${coins(amount)}`;
+  return el("div", { className: "pay" }, el("div", { className: "pay-qr" }, qr(uri)),
+    el("div", { className: "pay-text" }, el("div", { className: "small", textContent: label }),
+      el("div", {}, el("code", { textContent: address }), " ", copyButton(address)),
+      el("div", {}, "Amount: ", el("code", { textContent: coins(amount) }), ` ${NAME[chain]} `, copyButton(coins(amount))),
+      el("div", { className: chain === "xbt" ? "small warn-hint" : "small", textContent: chain === "xbt" ? (role === "seller" ? "Scan with your XBT wallet only. XBT and BTC addresses look the same: BTC sent here by mistake is swept back to your refund address on the BTC chain by this page, while it is open." : "Scan with your XBT wallet only. XBT and BTC addresses look the same: BTC sent here by mistake only comes back at your refund time, to your refund address on the BTC chain.") : `Scan with your ${NAME[chain]} wallet: the code holds the address and the exact amount.` })));
 }
 
 const txLink = (chain, txid, text) => el("a", { href: `${EXPLORER[chain]}/tx/${txid}`, target: "_blank", rel: "noopener noreferrer", textContent: text });
 
 // Where a swap is, as steps, with what to expect next.
-const MIN = { btc: "~20 min", xbt: "~30 min" };
+const MIN = { btc: "~20 min", xbt: "~75 min" };
 function stages(r) {
   const t = r.terms, at = (s) => new Date(s * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
   const refundAt = r.refund_time ? at(r.refund_time + 3600) : null;
@@ -265,8 +314,9 @@ function stages(r) {
     const next = [
       `Pay now: the listing is held until ${new Date(r.reserved_until * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`,
       `Your payment is confirming: ${MIN[t.chain_a]}.`,
-      `Waiting for the seller: usually minutes to a few hours.${refundAt ? ` No answer by ${refundAt}? Your payment comes back.` : ""}`,
-      `Collecting your ${NAME[t.chain_b]}: ${MIN[t.chain_b]}. Keep this tab open.`,
+      r.lock_b_txid ? `The seller's lock is confirming (${CONFIRMATIONS[t.chain_b]} confirmations, ${MIN[t.chain_b]}). This page then collects for you by itself: there is nothing to press. Keep it open.`
+        : `Waiting for the seller to lock: usually minutes to a few hours.${refundAt ? ` No answer by ${refundAt}? Your payment comes back.` : ""}`,
+      `Collecting your ${NAME[t.chain_b]} now: it arrives in ${MIN[t.chain_b]}. Keep this tab open.`,
     ][i];
     return { steps, i, next };
   }
@@ -295,23 +345,57 @@ function card(r) {
   const t = r.terms;
   const title = r.role === "seller" ? `Selling ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}` : `Buying ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}`;
   const c = el("div", { className: "card" }, el("h3", { textContent: title }), stepper(r), el("p", { className: "note", textContent: r.note || "" }));
-  if (r.role === "seller" && r.phase === "listed" && !r.funded) c.append(payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet to`, r.deposit_address, r.deposit_sats, t.chain_b));
+  if (r.role === "seller" && r.phase === "listed" && !r.funded) c.append(payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet to`, r.deposit_address, r.deposit_sats, t.chain_b, "seller"));
   if (r.role === "taker" && r.phase === "pay") {
-    c.append(payBox(`Pay from your ${NAME[t.chain_a]} wallet, exactly this amount, to`, r.lock_a_address, r.amount, t.chain_a));
-    c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}, and longer once your payment is seen. Pay now, in one payment of exactly this amount, and do not replace or speed up the payment afterwards. Keep this page open until it says the seller has been told.` }));
+    if (r.pay_seen_txid) {
+      c.append(el("p", { className: "seen" }, "✓ Payment seen on chain: ", txLink(t.chain_a, r.pay_seen_txid, "view it"), " · waiting for its first confirmation."));
+    } else {
+      c.append(payBox(`Pay from your ${NAME[t.chain_a]} wallet, exactly this amount, to`, r.lock_a_address, r.amount, t.chain_a));
+    }
+    c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}, and longer once your payment is seen. Pay in one payment of exactly this amount. If it is slow to confirm you may speed it up (replace-by-fee, or child-pays-for-parent from its change), as long as the faster version still pays exactly this amount to this address: the swap starts from whichever version confirms. Keep this page open until it says the seller has been told.` }));
   }
-  if (r.twin) c.append(el("div", { className: "warnbox", textContent: `Warning: the coins you paid with also exist on the ${NAME[t.chain_a === "xbt" ? "btc" : "xbt"]} chain, where this payment can be repeated by anyone. Keep your backup: it is needed to recover them there.` }));
+  // A collection sped up by a higher fee: one payment, though a wallet may list both versions.
+  // Only when the version on chain is a later one, or none is seen yet and a later one was sent.
+  if (r.role === "taker" && (r.claim_live_txid ? (r.claim_live_step ?? 0) > 0 : (r.claim_step ?? 0) > 0)) {
+    const first = (r.claim_txs?.[0] || r.claim_tx)?.txid;
+    c.append(el("div", { className: "notebox" }, `Your collection was sped up with a higher network fee. `,
+      first ? txLink(t.chain_b, first, "The earlier version") : "The earlier version", " is replaced and will never arrive; some wallets and exchanges briefly list both. ",
+      r.claim_live_sats ? `You receive ${coins(r.claim_live_sats)} ${NAME[t.chain_b]}, once` : "You receive it once", r.claim_live_txid ? el("span", {}, ": ", txLink(t.chain_b, r.claim_live_txid, "this one")) : "", "."));
+  }
+  if (r.twin) c.append(el("div", { className: "warnbox", textContent: `The coins you paid with also exist on the ${NAME[other(t.chain_a)]} chain, where this payment can be copied by anyone. If it is, this page sends that copy back to your refund address at your refund time. Keep this page or your backup until then.` }));
+  // Coins seen at this swap's payment address on the other chain: a copy, or a wrong-wallet
+  // payment. Each comes back at the refund time (Mike, 2026-12-04; review 18b).
+  for (const [key, w] of Object.entries(r.twin_refunds || {})) {
+    const oc = other(t.chain_a), what = w.copy ? `A copy of your payment` : `${coins(w.value)} ${NAME[oc]} sent to this swap's address with a ${NAME[oc]} wallet`;
+    c.append(el("div", { className: "warnbox" }, `${what} is on the ${NAME[oc]} chain (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has come back" : "This page sends it back"} to your refund address on the ${NAME[oc]} chain${w.done ? "" : ` at your refund time, ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}: `, txLink(oc, w.txid, "the refund"), `. That address belongs to the wallet you gave for refunds; ${w.copy ? "" : `to spend ${NAME[oc]} there, open that wallet's key in a ${NAME[oc]} wallet. `}Keep this page or your backup until then.`));
+  }
+  for (const [key, w] of Object.entries(r.deposit_twins || {})) {
+    const oc = other(t.chain_b);
+    c.append(el("div", { className: "warnbox" }, `${coins(w.value)} ${NAME[oc]} was sent to this listing's deposit address with a ${NAME[oc]} wallet (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has been swept back" : "This page is sweeping it back"} to your refund address on the ${NAME[oc]} chain: `, txLink(oc, w.txid, "the sweep"), `. That address belongs to the wallet you gave for refunds; to spend ${NAME[oc]} there, open its key in a ${NAME[oc]} wallet.`));
+  }
   const links = el("p", { className: "small" });
   if (r.lock_a_txid) links.append(txLink(t.chain_a, r.lock_a_txid, "buyer's payment"), " · ");
-  if (r.lock_b_tx?.txid) links.append(txLink(t.chain_b, r.lock_b_tx.txid, "seller's lock"), " · ");
-  if (r.claim_tx?.txid) links.append(txLink(t.chain_b, r.claim_tx.txid, "collected"), " · ");
+  else if (r.pay_seen_txid) links.append(txLink(t.chain_a, r.pay_seen_txid, "your payment (confirming)"), " · ");
+  const lockB = r.lock_b_tx?.txid || r.lock_b_txid;
+  if (lockB) links.append(txLink(t.chain_b, lockB, "seller's lock"), " · ");
+  if (r.claim_live_txid || r.claim_tx?.txid) links.append(txLink(t.chain_b, r.claim_live_txid || r.claim_tx.txid, "collected"), " · ");
   if (r.payout_txid) links.append(txLink(t.chain_a, r.payout_txid, "payout to seller"), " · ");
   if (r.cancel_txid) links.append(txLink(t.chain_a, r.cancel_txid, "payment returned"), " · ");
   links.append(`listing ${r.id}`);
   c.append(links);
   if (r.refund_time && !FINAL.includes(r.phase) && !(r.role === "taker" && ["paid", "taken"].includes(r.phase))) c.append(el("p", { className: "small", textContent: `If it stops here, your refund becomes valid about ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}.` }));
-  if (r.role === "taker" && r.phase === "taken") c.append(el("p", { className: "small", textContent: "Once the seller locks, this page collects for you. Keep it open, or come back within an hour or two: collecting must happen within about 5 hours of the seller's lock." }));
+  if (r.role === "taker" && r.phase === "taken") c.append(el("p", { className: "small", textContent: "Once the seller's lock is confirmed, this page collects for you by itself: there is no button. Keep it open, or come back within an hour or two: collecting must happen within about 5 hours of the seller's lock." }));
   const actions = el("p", {});
+  // Coins sent to this swap's address with the wrong wallet, or a copy, at any time (review 19).
+  if ((r.role === "taker" && r.lock_a_address) || (r.role === "seller" && r.deposit_address)) {
+    const look = el("button", { textContent: "Look for coins sent here by mistake" });
+    look.addEventListener("click", async () => {
+      look.disabled = true;
+      try { await exclusive(r.id, async () => flow.twinStep(await store.get(`swap/${r.id}`), { force: true })); status("Looked on the other chain. Anything found is shown on the swap, with its refund."); } catch (e) { status(e.message, true); }
+      drawMine();
+    });
+    actions.append(look, " ");
+  }
   if (r.refund_tx) {
     const b = el("button", { textContent: "Save safety file" });
     b.addEventListener("click", () => download(`lazswap-safety-${r.id}.json`, flow.safetyFile(r)));
@@ -343,14 +427,76 @@ async function drawMine() {
 
 // The backup holds the keys of every swap in this browser. It is offered after each new
 // listing or take, before any coin is sent.
-async function backup() {
+async function backup(email) {
   download(`lazswap-backup-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.json`, { lazswap_backup: 1, records: await flow.records() });
   status("A backup file was just saved to your downloads. Keep it until the swap is finished: it is the only copy of your swap outside this browser.");
+  if (email) offerMail(email);
 }
-$("export").addEventListener("click", backup);
-$("import").addEventListener("change", async (e) => {
+$("export").addEventListener("click", () => backup());
+
+// ---- the encrypted backup by email (Mike, first live swap)
+// Encrypted here with a passphrase the user chooses (PBKDF2-SHA-256, 600,000 rounds; AES-256-GCM).
+// The passphrase never leaves this page; the server only relays the ciphertext to the address.
+const b64 = (u8) => btoa(String.fromCharCode(...u8));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function backupKey(pass, salt) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 600_000 }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function seal(data, pass) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await backupKey(pass, salt), new TextEncoder().encode(JSON.stringify(data))));
+  return `LAZSWAP-BACKUP-1:${b64(salt)}:${b64(iv)}:${b64(ct)}`;
+}
+async function unseal(text, pass) {
+  const m = /LAZSWAP-BACKUP-1:([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)/.exec(text.replace(/\s+/g, ""));
+  if (!m) throw new Error("that is not an emailed LazSwap backup");
   try {
-    const data = JSON.parse(await e.target.files[0].text());
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(m[2]) }, await backupKey(pass, unb64(m[1])), unb64(m[3]));
+    return JSON.parse(new TextDecoder().decode(pt));
+  } catch { throw new Error("wrong passphrase, or the text is incomplete"); }
+}
+
+function offerMail(email) {
+  const form = el("form", { className: "card mailbox", autocomplete: "off" },
+    el("h3", { textContent: "Email yourself an encrypted backup" }),
+    el("p", { className: "small", textContent: "Choose a passphrase. The backup is locked with it here in your browser before it is sent; LazSwap cannot read it and keeps no copy. Without the passphrase the email is useless, so write it down." }),
+    el("label", {}, "Email ", el("input", { name: "email", type: "email", value: email || "", required: true, spellcheck: false })),
+    el("label", {}, "Passphrase ", el("input", { name: "pass", type: "password", minLength: 10, required: true, autocomplete: "new-password" })),
+    el("label", {}, "Passphrase again ", el("input", { name: "again", type: "password", minLength: 10, required: true, autocomplete: "new-password" })),
+    el("button", { type: "submit", className: "primary", textContent: "Send encrypted backup" }), " ",
+    el("button", { type: "button", className: "skip", textContent: "Not now" }),
+    el("p", { className: "out" }));
+  form.querySelector(".skip").addEventListener("click", () => form.remove());
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const out = form.querySelector(".out");
+    if (form.pass.value !== form.again.value) { out.className = "out bad"; out.textContent = "The two passphrases differ."; return; }
+    out.className = "out"; out.textContent = "Encrypting…";
+    try {
+      const sealed = await seal({ lazswap_backup: 1, records: await flow.records() }, form.pass.value);
+      await api("POST", "/api/backup", { email: form.email.value.trim(), backup: sealed });
+      form.replaceChildren(el("p", { className: "out", textContent: `Sent to ${form.email.value.trim()}. Keep that email and your passphrase until your swaps are finished.` }));
+    } catch (err) { out.className = "out bad"; out.textContent = err.message; }
+  });
+  $("mine").before(form);
+}
+$("mail-backup").addEventListener("click", () => offerMail(""));
+
+$("restore-mail").addEventListener("click", () => {
+  const form = el("form", { className: "card mailbox", autocomplete: "off" },
+    el("h3", { textContent: "Restore from an emailed backup" }),
+    el("label", {}, "Paste the backup from the email ", el("textarea", { name: "text", rows: 6, required: true, spellcheck: false })),
+    el("label", {}, "Passphrase ", el("input", { name: "pass", type: "password", required: true, autocomplete: "current-password" })),
+    el("button", { type: "submit", className: "primary", textContent: "Restore" }), el("p", { className: "out" }));
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const out = form.querySelector(".out");
+    try { await restore(await unseal(form.text.value, form.pass.value)); form.remove(); } catch (err) { out.className = "out bad"; out.textContent = err.message; }
+  });
+  $("mine").before(form);
+});
+async function restore(data) {
     if (data.lazswap_backup !== 1 || !Array.isArray(data.records)) throw new Error("not a LazSwap backup");
     for (const r of data.records) {
       if (!/^[0-9a-f]{18}$/.test(r.id) || !["seller", "taker"].includes(r.role)) throw new Error("a record in the file is not valid");
@@ -361,7 +507,10 @@ $("import").addEventListener("change", async (e) => {
       });
     }
     status(`Restored ${data.records.length} swaps.`);
-  } catch (err) { status(`Could not restore: ${err.message}`, true); }
+    drawMine();
+}
+$("import").addEventListener("change", async (e) => {
+  try { await restore(JSON.parse(await e.target.files[0].text())); } catch (err) { status(`Could not restore: ${err.message}`, true); }
   e.target.value = "";
   drawMine();
 });
@@ -374,12 +523,19 @@ async function tick() {
   if (busy) return;
   busy = true;
   try {
+    const now = Date.now() / 1000;
+    // A finished buyer's swap is still looked at for coins on the other chain until a week after
+    // its refund time, or while one of their refunds is out (flow.twinStep).
+    const watching = (r) => r.role === "taker"
+      ? r.refund_time && (now < r.refund_time + 7 * 86400 || Object.values(r.twin_refunds || {}).some((w) => !w.done))
+      : r.deposit_address && (now < (r.updated || 0) + 7 * 86400 || Object.values(r.deposit_twins || {}).some((w) => !w.done));
     for (const listed of await flow.records()) {
-      if (FINAL.includes(listed.phase)) continue;
+      if (FINAL.includes(listed.phase) && !watching(listed)) continue;
       await exclusive(listed.id, async () => {
         // Read again inside the lock: another tab may have moved it on.
         const r = await store.get(`swap/${listed.id}`);
-        if (!r || FINAL.includes(r.phase)) return;
+        if (!r) return;
+        if (FINAL.includes(r.phase)) { if (watching(r)) await flow.twinStep(r).catch(() => {}); return; }
         try { await flow.step(r); } catch (e) {
           // The step is not half-kept: the stored record gets the message and nothing else.
           const kept = await store.get(`swap/${listed.id}`);
@@ -429,7 +585,7 @@ try {
   const verifySpend = verifier(swap);
   flow = new Flow({ swap, chains: { btc: new Chain(EXPLORERS.btc, { verifySpend }), xbt: new Chain(EXPLORERS.xbt, { verifySpend }) }, api, store });
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
-  status(operator() ? `Ready. Payments count after ${CONFIRMATIONS.xbt} confirmations on XBT and ${CONFIRMATIONS.btc} on BTC.` : "LazSwap is still being tested and is not open yet. You can look around; listing and taking are switched off.");
+  status(operator() ? `Ready. A seller's lock is collected after ${CONFIRMATIONS.xbt} confirmations on XBT or ${CONFIRMATIONS.btc} on BTC; a seller locks after the buyer's payment has as many.` : "LazSwap is still being tested and is not open yet. You can look around; listing and taking are switched off.");
   gate();
   // swap.lazarus-xbt.xyz/#check shows whether this browser reaches the explorers and agrees
   // with them on the time.

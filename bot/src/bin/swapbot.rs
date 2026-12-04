@@ -1,0 +1,1314 @@
+//! swapbot: the Lazarus bot as a service. It keeps a ladder of standing listings on the LazSwap
+//! board in both directions, priced off the NonKYC book, re-lists them when the market moves,
+//! carries every swap through with the seller code in `seller.rs`, and keeps its coins in a hot
+//! wallet of one key per coin (all payouts and refunds come back there).
+//!
+//!   swapbot address              the wallet's two addresses (where to fund the bot)
+//!   swapbot status               balances, slots and open swaps
+//!   swapbot fingerprints         fingerprints of its keys (not the keys), for the backup check
+//!   swapbot run [--dry]          the service; --dry prices and plans, and changes nothing
+//!   swapbot resume               rebalancing goes on after a person has looked at why it stopped
+//!   swapbot split <xbt|btc> <sats> <n>
+//!                                one payment from the wallet to itself, making n coins of that size
+//!   swapbot send <xbt|btc> <address> <sats|all>
+//!                                pay out of the wallet (the operator, by hand)
+//!
+//! Environment: SWAPBOT_DIR (the store, default ~/.local/state/swapbot; it holds keys),
+//! LAZSWAP_API (default https://swap.lazarus-xbt.xyz). The operator code, which lets the bot
+//! re-list often, is read from SWAPBOT_DIR/operator.
+//! A file SWAPBOT_DIR/PAUSE stops new listings, takes the bot's open ones off the board, and
+//! declines any buyer who has paid but not yet been locked for; swaps already locked are carried
+//! through. The bot writes that file itself when the loss limit is reached.
+
+use bitcoin::Network;
+use lazswap_bot::chain::{Chain, Ureq, BTC_EXPLORERS, XBT_EXPLORERS};
+use lazswap_bot::buyer::{self, Purchase};
+use lazswap_bot::exchange::NonKyc;
+use lazswap_bot::ledger::{self, End};
+use lazswap_bot::rebalance;
+use lazswap_bot::limits;
+use lazswap_bot::nonkyc;
+use lazswap_bot::price::{self, Config, Fees, Quote, Side, Stock, SATS};
+use lazswap_bot::seller::{lock_fee, lock_selection, pick, Bot, Error, HttpApi, ListOpts, Phase, Record, MAX_INPUTS};
+use lazswap_bot::store::Store;
+use lazswap_taker::sign::{self, Chain as Coin};
+use lazswap_taker::wallet;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// One standing offer: which way, and its size in XBT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SlotSpec {
+    side: String,
+    xbt: f64,
+}
+
+fn default_ladder() -> Vec<SlotSpec> {
+    let s = |side: &str, xbt: f64| SlotSpec { side: side.into(), xbt };
+    // Several listings of different sizes, all backed by the coin's one wallet (Mike: only the
+    // two wallets in Proton Pass). Sized for a ~6 XBT pilot: a listing may use at most 30% of its
+    // coin's stock (limits.rs), so 1.5 XBT needs 5 XBT; the buys wait for BTC from sales.
+    vec![s("sell_xbt", 0.5), s("sell_xbt", 1.0), s("sell_xbt", 1.5), s("buy_xbt", 0.5), s("buy_xbt", 1.0)]
+}
+
+/// The bot's own keys.
+#[derive(Serialize, Deserialize)]
+struct WalletKeys {
+    xbt: String,
+    btc: String,
+    /// Transactions the wallet sent: their unconfirmed change may be spent again.
+    #[serde(default)]
+    own: Vec<String>,
+}
+
+
+/// XBT value the bot may sell or buy in a day, counted ahead (limits.rs stage 1).
+const PER_DAY_XBT: u64 = 12 * SATS;
+/// A listing is re-listed when its price is this far from a fresh quote, ...
+const REPRICE: f64 = 0.005;
+/// ... but not more often than this, unless the market has moved by FAST_REPRICE.
+const REPRICE_MIN_AGE: u64 = 10 * 60;
+const FAST_REPRICE: f64 = 0.02;
+/// Listings come off the board when there has been no trustworthy price for this long.
+const PRICE_GRACE: u64 = 5 * 60;
+const LOOP_SECS: u64 = 90;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn log(msg: impl AsRef<str>) {
+    println!("{} {}", now(), msg.as_ref());
+}
+
+fn parse_key(s: &str) -> [u8; 32] {
+    hex::decode(s).ok().and_then(|v| v.try_into().ok()).expect("a stored key is 32 bytes of hex")
+}
+
+fn coin_of(side: Side) -> (Coin, Coin) {
+    // (chain_b: what the bot gives, chain_a: what it is paid)
+    match side {
+        Side::SellXbt => (Coin::Xbt, Coin::Btc),
+        Side::BuyXbt => (Coin::Btc, Coin::Xbt),
+    }
+}
+
+fn name(c: Coin) -> &'static str {
+    match c {
+        Coin::Xbt => "XBT",
+        Coin::Btc => "BTC",
+    }
+}
+
+fn coins(sats: u64) -> String {
+    format!("{:.8}", sats as f64 / SATS as f64)
+}
+
+/// Held by the service during each round and by every command that spends: never both at once.
+fn only_one() -> std::fs::File {
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store_dir().join("lock")).expect("the lock file");
+    f.lock().expect("the lock");
+    f
+}
+
+type Coins = Vec<lazswap_bot::chain::Utxo>;
+
+struct Ctx<'a> {
+    bot: Bot<'a>,
+    store: &'a Store,
+    keys: WalletKeys,
+    dry: bool,
+}
+
+impl Ctx<'_> {
+    fn key(&self, c: Coin) -> [u8; 32] {
+        parse_key(match c {
+            Coin::Xbt => &self.keys.xbt,
+            Coin::Btc => &self.keys.btc,
+        })
+    }
+
+    fn address_of_key(&self, k: &[u8; 32]) -> String {
+        let pk = sign::pubkey(k).expect("a valid key");
+        self.bot.address(&sign::p2wpkh_script(&pk)).expect("an address")
+    }
+
+    fn wallet_address(&self, c: Coin) -> String {
+        self.address_of_key(&self.key(c))
+    }
+
+    /// The wallet's spendable coins: confirmed ones, and unconfirmed change of its own payments.
+    fn wallet_coins(&self, c: Coin) -> Result<Vec<lazswap_bot::chain::Utxo>, Error> {
+        let all = self.bot.chain(c).utxos(&self.wallet_address(c))?;
+        // Never a coin that a signed lock of the bot's spends, seen on chain yet or not (check 6, C10).
+        let taken = self.reserved(true)?;
+        Ok(all.into_iter().filter(|u| (u.confirmed || self.keys.own.contains(&u.txid.to_string())) && !taken.contains(&(u.txid, u.vout))).collect())
+    }
+
+    /// Coins spoken for: by swaps and listings, and by a payment on its way to the exchange.
+    fn reserved(&self, listed: bool) -> Result<std::collections::HashSet<(bitcoin::Txid, u32)>, Error> {
+        let mut out = self.bot.reserved_coins("", listed)?;
+        out.extend(self.store.get::<rebalance::State>("rebalance")?.unwrap_or_default().coins());
+        Ok(out)
+    }
+
+    fn balance(&self, c: Coin) -> Result<u64, Error> {
+        Ok(self.bot.chain(c).utxos(&self.wallet_address(c))?.iter().map(|u| u.value).sum())
+    }
+
+    /// One transaction from the wallet to itself: `n` outputs of `sats` and the rest as change,
+    /// all to the wallet's own address.
+    fn split(&mut self, c: Coin, amounts: &[u64], from: Option<&[lazswap_bot::chain::Utxo]>) -> Result<(String, u64), Error> {
+        use bitcoin::{absolute::LockTime, transaction::Version, Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
+        let n = amounts.len();
+        if n == 0 || n > 20 || amounts.iter().any(|a| *a < 100_000) {
+            return Err(Error::Stop("split: 1 to 20 coins of at least 100,000 sats".into()));
+        }
+        let key = self.key(c);
+        let pubkey = sign::pubkey(&key).map_err(|e| Error::Stop(format!("{e:?}")))?;
+        let own = sign::p2wpkh_script(&pubkey);
+        // From the coins given (those no listing is to be locked from), or any confirmed ones.
+        let have: Vec<_> = match from {
+            Some(coins) => coins.to_vec(),
+            None => self.wallet_coins(c)?.into_iter().filter(|u| u.confirmed).collect(),
+        };
+        let rate = (self.bot.chain(c).fee_rate()? * 5 / 4).max(1000);
+        let want: u64 = amounts.iter().sum();
+        let fee_for = |inputs: usize| (rate * (11 + 68 * inputs as u64 + 31 * (n as u64 + 1))).div_ceil(1000);
+        // As many coins as it takes, each counted with its own fee.
+        let mut ins = pick(&have, want, MAX_INPUTS);
+        while ins.iter().map(|u| u.value).sum::<u64>() < want + fee_for(ins.len()) {
+            let more = pick(&have, want + fee_for(ins.len()), MAX_INPUTS);
+            if more.len() <= ins.len() {
+                break;
+            }
+            ins = more;
+        }
+        let total: u64 = ins.iter().map(|u| u.value).sum();
+        let fee = fee_for(ins.len());
+        if total < want + fee {
+            return Err(Error::Retry(format!("the {} wallet's confirmed coins ({}) do not cover {} and the fee", name(c), coins(total), coins(want))));
+        }
+        let mut output: Vec<TxOut> = amounts.iter().map(|a| TxOut { value: Amount::from_sat(*a), script_pubkey: own.clone() }).collect();
+        if total - want - fee >= wallet::DUST {
+            output.push(TxOut { value: Amount::from_sat(total - want - fee), script_pubkey: own.clone() });
+        }
+        let mut tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: ins.iter().map(|u| TxIn { previous_output: OutPoint { txid: u.txid, vout: u.vout }, script_sig: bitcoin::ScriptBuf::new(), sequence: Sequence::ENABLE_RBF_NO_LOCKTIME, witness: Witness::new() }).collect(),
+            output,
+        };
+        let spent: Vec<TxOut> = ins.iter().map(|u| TxOut { value: Amount::from_sat(u.value), script_pubkey: own.clone() }).collect();
+        for i in 0..tx.input.len() {
+            let hash = c.sighash_p2wpkh_input(&tx, i, &pubkey, &spent).map_err(|e| Error::Stop(format!("{e:?}")))?;
+            tx.input[i].witness = sign::p2wpkh_witness(&c.sign(&key, &hash).map_err(|e| Error::Stop(format!("{e:?}")))?, &pubkey);
+        }
+        // Every output pays the wallet itself: checked before anything is sent.
+        if tx.output.iter().any(|o| o.script_pubkey != own) {
+            return Err(Error::Stop("split: an output does not pay the wallet".into()));
+        }
+        let txid = tx.compute_txid().to_string();
+        if self.dry {
+            return Ok((format!("(dry) {txid}"), fee));
+        }
+        self.keys.own.push(txid.clone());
+        self.store.put("wallet", &self.keys).map_err(|e| Error::Stop(e.to_string()))?;
+        let sent = self.bot.chain(c).broadcast(&tx);
+        if sent.accepted == 0 {
+            return Err(Error::Retry(format!("could not send: {}", sent.errors.first().map_or("no explorer answered", |s| s))));
+        }
+        Ok((txid, fee))
+    }
+
+    /// Pays `amount` sats from the wallet to `address`, the change back to the wallet. `None`
+    /// pays everything less the fee.
+    fn pay(&mut self, c: Coin, address: &str, amount: Option<u64>) -> Result<String, Error> {
+        let have = self.wallet_coins(c)?;
+        let (tx, _) = self.build(c, address, amount, &have)?;
+        let txid = tx.compute_txid().to_string();
+        if self.dry {
+            return Ok(format!("(dry) {txid}"));
+        }
+        // Remembered before it is sent: its change is the wallet's own.
+        self.keys.own.push(txid.clone());
+        let keep = self.keys.own.len().saturating_sub(200);
+        self.keys.own.drain(..keep);
+        self.store.put("wallet", &self.keys).map_err(|e| Error::Stop(e.to_string()))?;
+        let sent = self.bot.chain(c).broadcast(&tx);
+        if sent.accepted == 0 {
+            return Err(Error::Retry(format!("could not send: {}", sent.errors.first().map_or("no explorer answered", |s| s))));
+        }
+        Ok(txid)
+    }
+
+    /// A signed payment from the given coins, not sent, and its fee.
+    fn build(&self, c: Coin, address: &str, amount: Option<u64>, have: &Coins) -> Result<(bitcoin::Transaction, u64), Error> {
+        self.build_at_most(c, address, amount, have, MAX_INPUTS)
+    }
+
+    /// As `build`, from at most `most` coins.
+    fn build_at_most(&self, c: Coin, address: &str, amount: Option<u64>, have: &Coins, most: usize) -> Result<(bitcoin::Transaction, u64), Error> {
+        let dest = self.bot.script(address).map_err(Error::Stop)?;
+        // A little over the going rate: these payments are not urgent, but must not get stuck.
+        let rate = (self.bot.chain(c).fee_rate()? * 5 / 4).max(1000);
+        let key = self.key(c);
+        let change = sign::p2wpkh_script(&sign::pubkey(&key).map_err(|e| Error::Stop(format!("{e:?}")))?);
+        let tx = match amount {
+            // The largest coins until the amount and a few inputs' fee are covered, not twenty
+            // coins for a small top-up (bot audit 2026-12-02, M4); all of them only if that falls short.
+            Some(a) => {
+                let few = pick(have, a + rate * 400 / 1000 + wallet::DUST, most);
+                match wallet::pay(c, &key, &few, dest.clone(), a, rate, change.clone()) {
+                    Err(wallet::Error::Short(_)) => wallet::pay(c, &key, &pick(have, u64::MAX, most), dest, a, rate, change),
+                    other => other,
+                }
+            }
+            None => wallet::sweep(c, &key, &pick(have, u64::MAX, most), dest, rate),
+        }
+        .map_err(|e| Error::Retry(format!("the {} wallet cannot pay that: {e:?}", name(c))))?;
+        let spent: u64 = tx.input.iter().filter_map(|i| have.iter().find(|u| u.txid == i.previous_output.txid && u.vout == i.previous_output.vout).map(|u| u.value)).sum();
+        let fee = ledger::tx_fee(spent, &tx).unwrap_or(0);
+        Ok((tx, fee))
+    }
+}
+
+fn open_store() -> Store {
+    let dir = std::env::var("SWAPBOT_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").expect("HOME")).join(".local/state/swapbot"));
+    Store::open(&dir).expect("the store")
+}
+
+/// Mike's rule (2026-12-02): only wallets whose keys are backed up in his Proton Pass are used.
+/// SWAPBOT_DIR/backed-up lists the fingerprints of the keys backed up (one per line,
+/// `fingerprint()`); written after the backup has been read back and checked. A key not on it is
+/// never funded, and the wallet's keys not being on it keeps the bot paused.
+fn fingerprint(key_hex: &str) -> String {
+    use bitcoin::hashes::{sha256, Hash};
+    hex::encode(&sha256::Hash::hash(key_hex.as_bytes()).to_byte_array()[..8])
+}
+
+fn backed_up() -> std::collections::HashSet<String> {
+    std::fs::read_to_string(store_dir().join("backed-up")).unwrap_or_default().lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+}
+
+fn store_dir() -> PathBuf {
+    std::env::var("SWAPBOT_DIR").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(std::env::var("HOME").expect("HOME")).join(".local/state/swapbot"))
+}
+
+/// The wallet: one key per asset, the keys in Mike's Proton Pass ("LazSwap wallet keys"),
+/// installed by hand. The bot never makes a wallet key (Mike 2026-12-02: one wallet per asset,
+/// never one without its keys backed up in Proton Pass): with no wallet it stops.
+fn load_keys(store: &Store) -> WalletKeys {
+    match store.get::<WalletKeys>("wallet").expect("the wallet record") {
+        Some(k) if k.xbt.len() == 64 && k.btc.len() == 64 => k,
+        _ => {
+            eprintln!("no wallet in SWAPBOT_DIR/wallet.json: install the keys from Proton Pass (\"LazSwap wallet keys\"); the bot never makes its own");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn ladder() -> Vec<(String, Side, u64)> {
+    let path = store_dir().join("ladder.json");
+    let specs: Vec<SlotSpec> = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(default_ladder);
+    let mut out = Vec::new();
+    for s in specs {
+        let side = match s.side.as_str() {
+            "sell_xbt" => Side::SellXbt,
+            "buy_xbt" => Side::BuyXbt,
+            other => panic!("ladder.json: side {other}"),
+        };
+        let size = (s.xbt * SATS as f64).round() as u64;
+        // Listings are told apart by side and size: one of each.
+        if out.iter().any(|(_, sd, sz): &(String, Side, u64)| *sd == side && *sz == size) {
+            log(format!("ladder.json: a second {} listing of {} XBT is ignored", s.side, s.xbt));
+            continue;
+        }
+        let mut n = format!("{}-{}", s.side.replace('_', "-"), size);
+        while out.iter().any(|(x, _, _): &(String, Side, u64)| *x == n) {
+            n.push('b');
+        }
+        out.push((n, side, size));
+    }
+    out
+}
+
+/// XBT value of a swap (what crosses the XBT side).
+fn xbt_value(rec: &Record) -> u64 {
+    if rec.terms.chain_b == Coin::Xbt {
+        rec.terms.amount_b
+    } else {
+        rec.terms.amount_a
+    }
+}
+
+/// The bot's price for a listing, as BTC per XBT.
+fn listed_price(rec: &Record) -> f64 {
+    if rec.terms.chain_b == Coin::Xbt {
+        rec.terms.amount_a as f64 / rec.terms.amount_b as f64
+    } else {
+        rec.terms.amount_b as f64 / rec.terms.amount_a as f64
+    }
+}
+
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let http = Arc::new(Ureq::new(Duration::from_secs(30)));
+    let btc = Chain::new(Coin::Btc, &BTC_EXPLORERS, http.clone());
+    let xbt = Chain::new(Coin::Xbt, &XBT_EXPLORERS, http.clone());
+    let operator = std::fs::read_to_string(store_dir().join("operator")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let api_base = std::env::var("LAZSWAP_API").unwrap_or_else(|_| "https://swap.lazarus-xbt.xyz".into());
+    let api = HttpApi::new(&api_base, operator.clone(), Duration::from_secs(60));
+    let store = open_store();
+    let clock = now;
+    let bot = Bot { api: &api, btc: &btc, xbt: &xbt, store: &store, clock: &clock, network: Network::Bitcoin, conf_btc: 2, conf_xbt: 6, spare_wallet: true };
+    let keys = load_keys(&store);
+    let dry = args.iter().any(|a| a == "--dry");
+    let mut ctx = Ctx { bot, store: &store, keys, dry };
+
+    match args.first().map(String::as_str) {
+        Some("address") => {
+            println!("XBT {}", ctx.wallet_address(Coin::Xbt));
+            println!("BTC {}", ctx.wallet_address(Coin::Btc));
+        }
+        Some("status") => status(&ctx),
+        // Fingerprints (not keys) of every key in the store, to check against the Proton Pass
+        // backup before writing SWAPBOT_DIR/backed-up.
+        Some("fingerprints") => {
+            println!("{} wallet XBT", fingerprint(&ctx.keys.xbt));
+            println!("{} wallet BTC", fingerprint(&ctx.keys.btc));
+        }
+        // Splits the wallet's coins into `n` coins of `sats` each (and the rest), all at the
+        // wallet's own address: several listings can then each be locked from a coin of their
+        // own. No other key or address is involved.
+        Some("split") => {
+            let c = match args.get(1).map(String::as_str) {
+                Some("xbt") => Coin::Xbt,
+                Some("btc") => Coin::Btc,
+                _ => return eprintln!("swapbot split <xbt|btc> <sats> <n>"),
+            };
+            let (Some(sats), Some(n)) = (args.get(2).and_then(|v| v.parse::<u64>().ok()), args.get(3).and_then(|v| v.parse::<usize>().ok())) else { return eprintln!("swapbot split <xbt|btc> <sats> <n>") };
+            let _one = only_one();
+            if let Err(why) = manual_ok(&ctx, c) {
+                return eprintln!("refused: {why}");
+            }
+            match ctx.split(c, &vec![sats; n], None) {
+                Ok((txid, _)) => println!("split {txid}"),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        // After a person has looked at what the rebalancing stopped for.
+        Some("resume") => {
+            let _one = only_one();
+            let s = store.get::<rebalance::State>("rebalance").expect("the rebalance record").unwrap_or_default();
+            if !matches!(s, rebalance::State::Hold { .. }) {
+                return eprintln!("rebalancing is not on hold");
+            }
+            store.put("rebalance", &s.resume(now())).expect("saving");
+            println!("rebalancing goes on from where it stood");
+        }
+        Some("send") => {
+            let c = match args.get(1).map(String::as_str) {
+                Some("xbt") => Coin::Xbt,
+                Some("btc") => Coin::Btc,
+                _ => return eprintln!("swapbot send <xbt|btc> <address> <sats|all>"),
+            };
+            let (Some(addr), Some(amount)) = (args.get(2), args.get(3)) else { return eprintln!("swapbot send <xbt|btc> <address> <sats|all>") };
+            let amount = if amount == "all" { None } else { Some(amount.parse::<u64>().expect("sats")) };
+            let _one = only_one();
+            if let Err(why) = manual_ok(&ctx, c) {
+                return eprintln!("refused: {why}");
+            }
+            match ctx.pay(c, addr, amount) {
+                Ok(txid) => println!("sent {txid}"),
+                Err(e) => eprintln!("{e}"),
+            }
+        }
+        Some("run") => {
+            if operator.is_none() {
+                log("warning: no operator code in SWAPBOT_DIR/operator; re-listing is limited to 10 an hour");
+            }
+            let mut state = LoopState::default();
+            loop {
+                if let Err(e) = round(&mut ctx, &mut state) {
+                    log(format!("round failed: {e}"));
+                }
+                if dry {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(LOOP_SECS));
+            }
+        }
+        _ => eprintln!("swapbot address | status | run [--dry] | send <xbt|btc> <address> <sats|all>"),
+    }
+}
+
+/// A command typed by a person may spend a wallet only if its keys are backed up (check 6, C9)
+/// and nothing of that coin is on the board or in a swap: those coins are promised (C10).
+/// (`send all` moves at most 20 coins at a time; run it again for more.)
+fn manual_ok(ctx: &Ctx, c: Coin) -> Result<(), String> {
+    let saved = backed_up();
+    if !saved.contains(&fingerprint(&ctx.keys.xbt)) || !saved.contains(&fingerprint(&ctx.keys.btc)) {
+        return Err("the wallet's keys are not marked as backed up in Proton Pass (SWAPBOT_DIR/backed-up)".into());
+    }
+    if !store_dir().join("PAUSE").exists() {
+        return Err("pause the bot first (create SWAPBOT_DIR/PAUSE)".into());
+    }
+    let live = ctx.bot.records().map_err(|e| e.to_string())?.into_iter().filter(|r| r.terms.chain_b == c && !r.phase.is_final()).count()
+        + ctx.bot.purchases().map_err(|e| e.to_string())?.into_iter().filter(|p| p.terms.chain_a == c && !p.phase.is_final()).count();
+    if live > 0 {
+        return Err(format!("{live} listing(s) or swap(s) are backed by the {} wallet right now: pause the bot (PAUSE file) and let them end first", name(c)));
+    }
+    Ok(())
+}
+
+fn status(ctx: &Ctx) {
+    let saved = backed_up();
+    println!("wallet keys backed up: {}", saved.contains(&fingerprint(&ctx.keys.xbt)) && saved.contains(&fingerprint(&ctx.keys.btc)));
+    for c in [Coin::Xbt, Coin::Btc] {
+        match ctx.balance(c) {
+            Ok(b) => println!("wallet {} {} at {}", name(c), coins(b), ctx.wallet_address(c)),
+            Err(e) => println!("wallet {}: {e}", name(c)),
+        }
+    }
+    let recs = ctx.bot.records().unwrap_or_default();
+    for (slot, side, size) in ladder() {
+        let (cb, _) = coin_of(side);
+        let k = ctx.key(cb);
+        let live: Vec<&Record> = recs.iter().filter(|r| r.deposit_key == k && r.terms.chain_b == cb && xbt_value(r) == size && !r.phase.is_final()).collect();
+        let what = live.first().map_or("no listing".to_string(), |r| format!("{} {:?} at {:.8} BTC/XBT: {}", r.id, r.phase, listed_price(r), r.note));
+        println!("listing {slot} ({:?} {} XBT, backed by the {} wallet): {what}", side, coins(size), name(cb));
+    }
+    for r in recs.iter().filter(|r| !r.phase.is_final() && r.phase != Phase::Listed) {
+        println!("swap {} {:?}: {}", r.id, r.phase, r.note);
+    }
+}
+
+
+/// What the service keeps between rounds and across restarts.
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    /// When a trustworthy price was last read (bot audit M5: kept across restarts).
+    last_price: u64,
+    /// When the bot first ran: the start of its record for `limits`.
+    started: u64,
+    /// Per slot, recent quotes: (time, the amount that moves with the price). The listing uses
+    /// the one worst for the bot over `WINDOW` (bot audit H2).
+    history: HashMap<String, Vec<(u64, u64)>>,
+    /// The market's mid each round, for a day: what a lock is booked at (review 3, R3).
+    #[serde(default)]
+    mids: Vec<(u64, f64)>,
+    /// When each wallet's coins were last reshaped (a payment to itself).
+    #[serde(default)]
+    shaped: HashMap<String, u64>,
+}
+
+/// A finished swap, marked to the market when it finished.
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    time: u64,
+    xbt: u64,
+    pnl_xbt: i64,
+    mid: f64,
+}
+
+#[derive(Default)]
+struct LoopState {
+    notes: HashMap<String, (Phase, String)>,
+    said_no_exchange: bool,
+}
+
+/// Quotes are taken as the worst for the bot over this long, so that a price someone props up
+/// on the exchange has to stay there, open to be filled, for all of it.
+const WINDOW: u64 = 15 * 60;
+/// After a start or a gap, no listing until the whole window has been watched (re-audit N2).
+const WARMUP: u64 = WINDOW;
+/// Each listing's life on the board (the server's ttl): a price good for this long and no longer.
+const LISTING_LIFE: u64 = 45 * 60;
+/// The server takes no new hold in a listing's last 20 minutes (RESERVE_SECS), so a listing is
+/// replaced by a fresh one (same deposit) once it has less than this left: holdable all along.
+const REFRESH_LEFT: u64 = 25 * 60;
+/// The exchange's XBT/BTC mid must be within this of XBT/USDT over BTC/USDT.
+const CROSS_BAND: f64 = 0.05;
+
+fn cross_mid(http: &Ureq) -> Result<f64, String> {
+    use lazswap_bot::chain::Http;
+    let mid = |sym: &str| -> Result<f64, String> {
+        let body = http.get(&format!("{}/market/getbysymbol/{sym}", nonkyc::API))?.ok_or("not found")?;
+        let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let f = |k: &str| v[k].as_str().and_then(|x| x.parse::<f64>().ok()).filter(|x| x.is_finite() && *x > 0.0);
+        match (f("bestBid"), f("bestAsk")) {
+            (Some(b), Some(a)) if a >= b => Ok((a + b) / 2.0),
+            _ => Err(format!("{sym}: no book")),
+        }
+    };
+    Ok(mid("XBT_USDT")? / mid("BTC_USDT")?)
+}
+
+/// Asks for a person: in the log, and by mail through the server (once a day for the same text).
+fn alert(ctx: &Ctx, text: &str) {
+    log(format!("ATTENTION: {text}"));
+    let k = format!("alert-{}", fingerprint(text));
+    if ctx.dry || ctx.store.get::<u64>(&k).ok().flatten().is_some_and(|at| at + 86_400 > now()) {
+        return;
+    }
+    match ctx.bot.api.call("POST", "/api/operator/alert", Some(serde_json::json!({"text": text.chars().take(1000).collect::<String>()})), None) {
+        Ok(_) => {
+            let _ = ctx.store.put(&k, &now());
+        }
+        Err(e) => log(format!("the alert could not be mailed: {}", e.message)),
+    }
+}
+
+fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
+    let _one = only_one();
+    let t = now();
+    let pause_file = store_dir().join("PAUSE");
+    let mut saved: Saved = ctx.store.get("state")?.unwrap_or_default();
+    if saved.started == 0 {
+        saved.started = t;
+    }
+    let mut paused = pause_file.exists();
+    let saved_keys = backed_up();
+    if !saved_keys.contains(&fingerprint(&ctx.keys.xbt)) || !saved_keys.contains(&fingerprint(&ctx.keys.btc)) {
+        log("the wallet's keys are not marked as backed up in Proton Pass (SWAPBOT_DIR/backed-up): staying paused");
+        paused = true;
+    }
+
+    // 1. Every swap in flight moves on. While paused, a buyer who has just paid is declined (its
+    //    payment signed straight back) rather than left waiting a day or two for its refund.
+    for mut rec in ctx.bot.records()? {
+        if rec.phase.is_final() {
+            continue;
+        }
+        if !ctx.dry {
+            let r = if paused && rec.phase == Phase::Taken { ctx.bot.decline(&mut rec, "the bot is paused") } else { ctx.bot.step(&mut rec) };
+            match r {
+                Err(Error::Stop(e)) => alert(ctx, &format!("swap {} ({:?}): {e}", rec.id, rec.phase)),
+                Err(e) => log(format!("{} {:?}: {e}", rec.id, rec.phase)),
+                Ok(()) => {}
+            }
+        }
+        let now_note = (rec.phase, rec.note.clone());
+        if st.notes.get(&rec.id) != Some(&now_note) {
+            log(format!("{} {:?}: {}", rec.id, rec.phase, rec.note));
+            st.notes.insert(rec.id.clone(), now_note);
+        }
+    }
+    if !ctx.dry {
+        if let Err(e) = ctx.bot.adopt_pending() {
+            log(format!("pending listings: {e}"));
+        }
+    }
+    for mut p in ctx.bot.purchases()? {
+        if p.phase.is_final() || ctx.dry {
+            continue;
+        }
+        match ctx.bot.take_step(&mut p) {
+            Err(Error::Stop(e)) => alert(ctx, &format!("purchase {} ({:?}): {e}", p.id, p.phase)),
+            Err(e) => log(format!("purchase {} {:?}: {e}", p.id, p.phase)),
+            Ok(()) => {}
+        }
+        let now_note = (Phase::Listed, format!("{:?}: {}", p.phase, p.note));
+        if st.notes.get(&format!("take-{}", p.id)) != Some(&now_note) {
+            log(format!("purchase {} {:?}: {}", p.id, p.phase, p.note));
+            st.notes.insert(format!("take-{}", p.id), now_note);
+        }
+    }
+    let recs = ctx.bot.records()?;
+    let takes = ctx.bot.purchases()?;
+
+    // 2. Chains and price. Any of them unreadable means no new prices (fail closed, M5).
+    let fees = match (ctx.bot.fee_rate(Coin::Btc), ctx.bot.fee_rate(Coin::Xbt)) {
+        (Ok(btc), Ok(xbt)) => Some(Fees { btc, xbt }),
+        (a, b) => {
+            log(format!("chains: {:?} {:?}", a.err().map(|e| e.to_string()), b.err().map(|e| e.to_string())));
+            None
+        }
+    };
+    let cfg = Config::default();
+    let http = Ureq::new(Duration::from_secs(20));
+    let book = nonkyc::snapshot(&http).map_err(|e| e.to_string()).and_then(|(raw, market, assets)| {
+        let b = price::read_book(&raw, &market, t, &cfg).map_err(|e| e.to_string())?;
+        let cross = cross_mid(&http)?;
+        if (b.mid / cross - 1.0).abs() > CROSS_BAND {
+            return Err(format!("XBT/BTC mid {:.8} is more than {}% from XBT/USDT over BTC/USDT ({cross:.8})", b.mid, CROSS_BAND * 100.0));
+        }
+        Ok((b, assets))
+    });
+    let book = match book {
+        Ok(b) => {
+            saved.last_price = t;
+            saved.mids.push((t, b.0.mid));
+            saved.mids.retain(|(at, _)| at + 26 * 3600 > t);
+            Some(b)
+        }
+        Err(e) => {
+            log(format!("no price: {e}"));
+            None
+        }
+    };
+    let stale = t.saturating_sub(saved.last_price) > PRICE_GRACE;
+
+    // 3. The ledger (re-audit N1, review 3 R3): each swap booked when the bot signed its lock,
+    //    at the market of that moment, with the real fees of its own transactions; see ledger.rs.
+    if let Some((b, _)) = &book {
+        for r in recs.iter().filter(|r| r.lock_b_tx.is_some()) {
+            let (ca, cb) = (r.terms.chain_a, r.terms.chain_b);
+            let lock_tx = r.lock_b_tx.as_ref().expect("filtered");
+            let lock_in: u64 = r.coins.iter().filter(|u| lock_tx.input.iter().any(|i| i.previous_output.txid == u.txid && i.previous_output.vout == u.vout)).map(|u| u.value).sum();
+            let Some(lock_fee) = ledger::tx_fee(lock_in, lock_tx) else {
+                log(format!("ledger {}: the lock's inputs are not all known; not booked", r.id));
+                continue;
+            };
+            let k = format!("ledger-{}", r.id);
+            let commit = match ctx.store.get::<Entry>(&k)? {
+                Some(e) => e,
+                None => {
+                    let pnl_at = |m: f64| ledger::commit_pnl(ca, r.terms.amount_a, cb, r.terms.amount_b, lock_fee, m);
+                    let mid = ledger::commit_mid(r.locked_at, &saved.mids, b.mid, pnl_at);
+                    let e = Entry { time: r.locked_at.unwrap_or(t), xbt: xbt_value(r), pnl_xbt: pnl_at(mid), mid };
+                    log(format!("ledger {}: committed {} XBT, {:+} sats of XBT at mid {:.8}", r.id, coins(e.xbt), e.pnl_xbt, mid));
+                    if !ctx.dry {
+                        ctx.store.put(&k, &e)?;
+                    }
+                    e
+                }
+            };
+            let endk = format!("ledger-{}-end", r.id);
+            if !matches!(r.phase, Phase::Done | Phase::Refunded | Phase::Expired) || ctx.store.get::<Entry>(&endk)?.is_some() {
+                continue;
+            }
+            // The real fee of the transaction that ended it.
+            let end = match r.phase {
+                Phase::Done => r.payout_txid.and_then(|id| ctx.bot.chain(ca).tx(&id).ok().flatten()).and_then(|s| ledger::tx_fee(r.terms.amount_a, &s.tx)).map(|f| End::Done { payout_fee: f }),
+                Phase::Refunded => r.refund_tx.as_ref().and_then(|tx| ledger::tx_fee(r.terms.amount_b, tx)).map(|f| End::Refunded { lock_fee, refund_fee: f }),
+                _ => r.void_confirmed.or_else(|| r.void_candidates().into_iter().find(|id| ctx.bot.chain(cb).tx(id).ok().flatten().is_some_and(|s| s.confirmations >= 2))).and_then(|id| if r.void_tx.as_ref().is_some_and(|v| v.compute_txid() == id) { r.void_tx.clone() } else { ctx.bot.chain(cb).tx(&id).ok().flatten().map(|s| s.tx) }).and_then(|tx| ledger::tx_fee(lock_in, &tx)).map(|f| End::Voided { void_fee: f }),
+            };
+            let Some(end) = end else {
+                log(format!("ledger {}: the {:?} transaction cannot be read yet; booking later", r.id, r.phase));
+                continue;
+            };
+            let pnl = ledger::end_pnl(commit.pnl_xbt, end, ca, cb, b.mid);
+            log(format!("ledger {}: ended {:?}, {:+} sats of XBT", r.id, end, pnl));
+            if !ctx.dry {
+                ctx.store.put(&endk, &Entry { time: commit.time, xbt: 0, pnl_xbt: pnl, mid: b.mid })?;
+            }
+        }
+    }
+    // Listings the bot took: what came back against what was paid, at the mid when taken.
+    if let Some((b, _)) = &book {
+        for p in takes.iter().filter(|p| p.phase.is_final()) {
+            let k = format!("ledger-take-{}", p.id);
+            if ctx.store.get::<Entry>(&k)?.is_some() {
+                continue;
+            }
+            let mid = if p.mid > 0.0 { p.mid } else { b.mid };
+            let v = |c: Coin, s: u64| ledger::to_xbt(c, s as f64, mid);
+            let paid = v(p.terms.chain_a, p.terms.amount_a + p.pay_fee);
+            // What really came back: the claim's output, or the payment less its way back's real fee
+            // (review 9, R9-2).
+            let got = match p.phase {
+                buyer::Phase::Done => p.got.map_or(0.0, |g| v(p.terms.chain_b, g)),
+                _ => p.returned.as_ref().map_or(0.0, |tx| v(p.terms.chain_a, tx.output.iter().map(|o| o.value.to_sat()).sum())),
+            };
+            // Booked when it ends, so that a loss counts in the day it is known, not the day it began.
+            let e = Entry { time: t, xbt: p.xbt(), pnl_xbt: (got - paid).round() as i64, mid };
+            log(format!("ledger take {}: {:?}, {:+} sats of XBT", p.id, p.phase, e.pnl_xbt));
+            if !ctx.dry {
+                ctx.store.put(&k, &e)?;
+            }
+        }
+    }
+    // One trade per swap for the limits: its volume, and its net result so far.
+    let mut by_swap: HashMap<String, limits::Trade> = HashMap::new();
+    for k in ctx.store.keys("ledger-")? {
+        if let Some(e) = ctx.store.get::<Entry>(&k)? {
+            let id = k.trim_start_matches("ledger-").trim_end_matches("-end").to_string();
+            let tr = by_swap.entry(id).or_insert(limits::Trade { time: e.time, xbt: 0, pnl_xbt: 0 });
+            tr.xbt += e.xbt;
+            tr.pnl_xbt += e.pnl_xbt;
+            tr.time = tr.time.min(e.time);
+        }
+    }
+    let lim = limits::Limits::default();
+    let mut trades: Vec<limits::Trade> = by_swap.into_values().collect();
+    // What the open position would lose if undone now counts too: a market that has moved past the
+    // bot's sales is a loss before any refill books it (review 9b, B9-1).
+    if let Some((b, _)) = &book {
+        let (deals, net, _) = position(ctx)?;
+        let side = |sold: bool| deals.iter().filter(|d| d.1 == sold).map(|d| (d.2, d.3)).collect::<Vec<_>>();
+        let sold = net > 0;
+        let gap = rebalance::open_loss(&side(sold), net.unsigned_abs() as u64, sold, b.mid);
+        if gap > 0 {
+            if gap * 4 > lim.loss_per_day {
+                log(format!("the open position ({} XBT {}) would lose {} XBT if undone now", coins(net.unsigned_abs() as u64), if sold { "sold" } else { "bought" }, coins(gap)));
+            }
+            trades.push(limits::Trade { time: t, xbt: 0, pnl_xbt: -(gap as i64) });
+        }
+    }
+    if let limits::Verdict::Pause(why) = limits::allowed(0, &trades, u64::MAX, saved.started, &[], t, &lim) {
+        if !paused {
+            alert(ctx, &format!("loss limit: {why}; the bot has paused itself (remove {} to go on)", pause_file.display()));
+            if !ctx.dry {
+                std::fs::write(&pause_file, format!("loss limit at {t}: {why}\n")).map_err(|e| Error::Stop(e.to_string()))?;
+            }
+        }
+        paused = true;
+    }
+
+    // 4. The day's volume, counted ahead (bot audit H3): every swap a buyer paid for in the last
+    //    24 hours, plus every listing on the board now, plus the one about to be made.
+    // Each buyer payment counts at its own time (review 3, R2); a take seen but not yet read
+    // counts too.
+    let mut day_paid: u64 = 0;
+    for r in &recs {
+        let times = r.payment_times();
+        let recent = times.iter().filter(|at| *at + 86_400 > t).count() as u64;
+        // A record from before payments were kept: its one payment, by its last change.
+        let legacy = (times.is_empty() && r.lock_a_txid.is_some() && r.updated + 86_400 > t) as u64;
+        day_paid += (recent + legacy) * xbt_value(r);
+    }
+    day_paid += takes.iter().filter(|p| p.created + 86_400 > t).map(|p| p.xbt()).sum::<u64>();
+    let mut on_board: u64 = recs.iter().filter(|r| r.phase == Phase::Listed).map(xbt_value).sum();
+
+    let stop_why = if paused {
+        Some("paused".to_string())
+    } else if stale {
+        Some("no trustworthy price".to_string())
+    } else if fees.is_none() {
+        Some("the chains cannot be read".to_string())
+    } else {
+        None
+    };
+
+    // Mike (2026-12-02): only the two wallets in his Proton Pass note "LazSwap wallet keys" are
+    // used, and every listing is backed by its coin's wallet. Each wallet's coins are read once a
+    // round: `spare` are the confirmed ones worth spending that nothing has a claim to.
+    let ladder = ladder();
+    let taken_coins = ctx.reserved(true)?;
+    let mut wallets: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut spare: HashMap<&str, Coins> = HashMap::new();
+    let mut there: std::collections::HashSet<(bitcoin::Txid, u32)> = Default::default();
+    // Replay (Mike, 2026-12-04; PR #885 review): a BTC coin whose very outpoint is also unspent on
+    // the XBT chain (a payment from before the fork, or one replayed there) would let a lock the
+    // bot signs on Bitcoin be replayed onto XBT, locking the twin there too. Such coins are never
+    // spent automatically. The BTC wallet's address is the same on both chains, so one read finds
+    // them. Unreadable: no BTC is spent this round.
+    let twins: Option<std::collections::HashSet<(bitcoin::Txid, u32)>> = match ctx.bot.chain(Coin::Xbt).utxos(&ctx.wallet_address(Coin::Btc)) {
+        Ok(us) => Some(us.into_iter().map(|u| (u.txid, u.vout)).collect()),
+        Err(e) => {
+            log(format!("the BTC wallet's coins cannot be checked for twins on the XBT chain ({e}); no BTC is spent this round"));
+            None
+        }
+    };
+    for c in [Coin::Xbt, Coin::Btc] {
+        match ctx.bot.chain(c).utxos(&ctx.wallet_address(c)) {
+            Ok(us) => {
+                let us: Coins = us.into_iter().filter(|u| u.value >= wallet::DUST).collect();
+                let confirmed = us.iter().filter(|u| u.confirmed).map(|u| u.value).sum::<u64>();
+                wallets.insert(name(c), (confirmed, us.iter().map(|u| u.value).sum::<u64>()));
+                there.extend(us.iter().map(|u| (u.txid, u.vout)));
+                let twin_free = |u: &lazswap_bot::chain::Utxo| c != Coin::Btc || twins.as_ref().is_some_and(|t| !t.contains(&(u.txid, u.vout)));
+                let (free, twinned): (Coins, Coins) = us.into_iter().filter(|u| u.confirmed && !taken_coins.contains(&(u.txid, u.vout))).partition(twin_free);
+                if c == Coin::Btc && twins.is_some() && !twinned.is_empty() {
+                    log(format!("{} BTC coin(s) also unspent on the XBT chain are left alone (replay)", twinned.len()));
+                }
+                spare.insert(name(c), free);
+            }
+            Err(e) => log(format!("the {} wallet is unreadable: {e}", name(c))),
+        }
+    }
+    let stock: HashMap<&str, u64> = wallets.iter().map(|(k, v)| (*k, v.1)).collect();
+    // Confirmed coins only, for the 35% floor: a coin on its way in neither adds to what a wallet
+    // can give nor to the total it is measured against (review 15).
+    let firm: HashMap<&str, u64> = wallets.iter().map(|(k, v)| (*k, v.0)).collect();
+    let held = |stock: &HashMap<&str, u64>, c: Coin| stock.get(name(c)).copied().unwrap_or(0);
+    // Takes the coins a new listing would be locked from out of `spare`, with the very selection
+    // the lock uses.
+    let set_aside = |spare: &mut HashMap<&str, Coins>, c: Coin, amount: u64, rate: u64| -> Option<Vec<(bitcoin::Txid, u32)>> {
+        let free = spare.get_mut(name(c))?;
+        let chosen: Vec<_> = lazswap_bot::seller::listing_selection(free, amount, rate)?.iter().map(|u| (u.txid, u.vout)).collect();
+        free.retain(|u| !chosen.contains(&(u.txid, u.vout)));
+        Some(chosen)
+    };
+    let pending = ctx.bot.pending()?;
+    // Everything still owed out of each wallet, from coins not yet gone: the 35% floor of an
+    // absorbed listing, and of a take, is kept after all of it (review 14, R14-1).
+    let rebal_state: rebalance::State = ctx.store.get("rebalance")?.unwrap_or_default();
+    // A deposit on Hold is the same signed payment, and can be resumed (review 15).
+    let deposit = rebal_state.deposit();
+    let pending_recs: Vec<Record> = pending.iter().map(|(_, r)| r.clone()).collect();
+    let owed = buyer::owed(&recs, &pending_recs, &takes, deposit, &there);
+    let owed_of = |c: Coin| if c == Coin::Xbt { owed.0 } else { owed.1 };
+    // Sizes that could not be given a coin although the wallet holds enough in all: the wallet's
+    // coins need reshaping (see the end of the round).
+    let mut unshaped: HashMap<&str, Vec<u64>> = HashMap::new();
+
+    // Every live and pending listing's draw on the book, reserved before any slot is priced:
+    // ladder order no longer decides who gets the depth (review 16, R14-3).
+    let xbt_withdraw = book.as_ref().and_then(|(_, a)| price::coin_sats(&a.xbt.withdraw_fee).ok()).unwrap_or(SATS / 100);
+    let mut book_drawn: HashMap<bool, u64> = HashMap::new();
+    let ours = |r: &Record| r.deposit_key == ctx.key(r.terms.chain_b);
+    for r in recs.iter().filter(|r| ours(r)).chain(pending_recs.iter()) {
+        let (sells, n) = buyer::book_reserve(r, xbt_withdraw);
+        *book_drawn.entry(sells).or_insert(0) += n;
+    }
+    let mut absorb_drawn: HashMap<bool, u64> = HashMap::new();
+    for (slot_name, side, size) in ladder.clone() {
+        let (cb, ca) = coin_of(side);
+        // The deposit is the wallet of the coin given: never any other key. A slot's listing is
+        // the bot's live record of that coin and size.
+        let dkey = ctx.key(cb);
+        let live: Vec<Record> = recs.iter().filter(|r| r.deposit_key == dkey && r.terms.chain_b == cb && xbt_value(r) == size && !r.phase.is_final()).cloned().collect();
+        if live.len() > 1 {
+            log(format!("slot {slot_name}: {} live listings of this size; leaving it alone", live.len()));
+            continue;
+        }
+
+        // Asked for, its answer not seen: not asked for again until that is cleared up.
+        if pending.iter().any(|(_, r)| r.terms.chain_b == cb && xbt_value(r) == size) {
+            log(format!("slot {slot_name}: waiting to learn whether its listing was made"));
+            continue;
+        }
+
+        // A fresh quote, then the worst for the bot over the window.
+        let mut quote: Option<Quote> = None;
+        let mut why_not = stop_why.clone();
+        if let (None, Some((b, assets)), Some(fees)) = (&stop_why, &book, fees) {
+            // Each wallet aims at half the total value (the rebalancer's target): quotes lean
+            // when a side is below it.
+            let total_xbt = held(&stock, Coin::Xbt) as f64 + held(&stock, Coin::Btc) as f64 / b.mid;
+            let target = if cb == Coin::Xbt { (total_xbt / 2.0) as u64 } else { (total_xbt / 2.0 * b.mid) as u64 };
+            // The listings of one side draw on the same exchange book: this one is priced off
+            // what the ones before it in the ladder leave, and is not listed if that is not
+            // enough within the band (what is listed is what the exchange can actually take).
+            let drawn = book_drawn.entry(side == Side::SellXbt).or_insert(0u64);
+            // A live slot is repriced against the book less everyone else's reserve.
+            let own_reserve: u64 = live.iter().map(|r| buyer::book_reserve(r, xbt_withdraw).1).sum();
+            let mut left = b.clone();
+            if side == Side::SellXbt {
+                left.asks = price::after(&b.asks, drawn.saturating_sub(own_reserve));
+            } else {
+                left.bids = price::after(&b.bids, drawn.saturating_sub(own_reserve));
+            }
+            // What the listings before this one on the same side would take from the wallet: a
+            // swap is absorbed only if the wallets can take all of them (price::absorbed).
+            // Counted: all that is owed out of the wallet (live, pending, takes, a deposit) except
+            // this slot's own live listing, and the new listings priced before it this round.
+            let own = live.first().map_or(0, |r| buyer::listing_owes(r, &there));
+            let committed = owed_of(cb).saturating_sub(own) + *absorb_drawn.entry(side == Side::SellXbt).or_insert(0u64);
+            let firm_total = held(&firm, Coin::Xbt) as f64 + held(&firm, Coin::Btc) as f64 / b.mid;
+            let firm_target = if cb == Coin::Xbt { (firm_total / 2.0) as u64 } else { (firm_total / 2.0 * b.mid) as u64 };
+            let fresh = price::listing_quote(side, size, &left, assets, fees, Stock { have: held(&stock, cb), target, committed }, Stock { have: held(&firm, cb), target: firm_target, committed }, &cfg);
+            // All that undoing it would take from the book, fees included (none if absorbed). A
+            // live listing keeps at least its whole size counted, whatever its fresh quote: it may
+            // have been listed off the book (review 14, R14-3).
+            // A live listing is already reserved, at its saved terms; a new one adds its need.
+            if live.is_empty() {
+                *drawn += fresh.as_ref().map_or(size, |q| q.book_xbt);
+            }
+            // A new listing's draw on the giving wallet; a live one is already in `owed`.
+            if live.is_empty() {
+                // With its lock's mining fee, as `owed` counts it once it exists (review 15).
+                *absorb_drawn.get_mut(&(side == Side::SellXbt)).unwrap() += fresh.as_ref().map_or(if cb == Coin::Xbt { size } else { (size as f64 * b.mid) as u64 }, |q| q.amount_b) + ((if cb == Coin::Xbt { fees.xbt } else { fees.btc }) * price::VB_LOCK).div_ceil(1000);
+            }
+            match fresh {
+                Ok(q) => {
+                    let h = saved.history.entry(slot_name.clone()).or_default();
+                    match price::worst_over(h, t, &q, WINDOW, WARMUP) {
+                        Some(w) => quote = Some(w),
+                        None => why_not = Some("warming up: not enough recent prices yet".into()),
+                    }
+                }
+                Err(e) => why_not = Some(format!("no quote: {e}")),
+            }
+        }
+        // Limits: the loss pause, the per-swap cap and stock share (limits.rs), and the day's
+        // volume counted ahead.
+        if quote.is_some() {
+            let own_listed = live.iter().filter(|r| r.phase == Phase::Listed).map(xbt_value).sum::<u64>();
+            let stock_xbt = match (cb, &book) {
+                (Coin::Xbt, _) => held(&stock, Coin::Xbt),
+                (Coin::Btc, Some((b, _))) => (held(&stock, Coin::Btc) as f64 / b.mid) as u64,
+                _ => 0,
+            };
+            if let limits::Verdict::No(w) | limits::Verdict::Pause(w) = limits::allowed(size, &trades, stock_xbt, saved.started, &[], t, &lim) {
+                why_not = Some(w);
+                quote = None;
+            } else if day_paid + on_board.saturating_sub(own_listed) + size > PER_DAY_XBT {
+                why_not = Some(format!("the day's {} XBT would be passed", coins(PER_DAY_XBT)));
+                quote = None;
+            }
+        }
+
+        if let Some(rec) = live.into_iter().next() {
+            if rec.phase != Phase::Listed {
+                continue; // a buyer is paying or has paid: the swap runs on its own
+            }
+            let off = match &quote {
+                _ if wallets.contains_key(name(cb)) && rec.alloc.iter().any(|o| !there.contains(o)) => Some("the coins set aside for it are gone".into()),
+                None => {
+                    // A brief gap in the price leaves listings be (their life is short anyway);
+                    // a pause, a stale price, a limit or unreadable chains take them off.
+                    let brief = book.is_none() && !stale && fees.is_some() && !paused;
+                    (!brief).then(|| why_not.clone().unwrap_or_else(|| "no quote".into()))
+                }
+                Some(q) => {
+                    let moved = (q.price / listed_price(&rec) - 1.0).abs();
+                    let age = t.saturating_sub(rec.created);
+                    if moved > FAST_REPRICE || (moved > REPRICE && age > REPRICE_MIN_AGE) {
+                        Some(format!("price moved {:.2}%", moved * 100.0))
+                    } else if age + REFRESH_LEFT > LISTING_LIFE {
+                        Some("refreshing before it can no longer be held".into())
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(why) = off {
+                log(format!("slot {slot_name}: taking {} off the board ({why})", rec.id));
+                if !ctx.dry {
+                    let mut r = rec.clone();
+                    match ctx.bot.cancel_listing(&mut r) {
+                        Ok(()) if r.phase != Phase::Listed => {
+                            on_board = on_board.saturating_sub(xbt_value(&rec));
+                            // A buyer got there first: that is paid volume now, counted at once
+                            // so that a later slot this round cannot use it again (re-audit N1).
+                            if r.phase == Phase::Taken {
+                                day_paid += xbt_value(&rec);
+                            }
+                        }
+                        Ok(()) => {}
+                        Err(e) => log(format!("slot {slot_name}: {e}")),
+                    }
+                }
+            }
+            continue;
+        }
+
+        // No listing: fund the deposit if needed, then list.
+        let Some(q) = quote else {
+            if let Some(w) = &why_not {
+                if !paused {
+                    log(format!("slot {slot_name}: not listing: {w}"));
+                }
+            }
+            continue;
+        };
+        if !wallets.contains_key(name(cb)) {
+            continue; // the wallet could not be read this round
+        }
+        // One reading of the fees for the quote, this check and the listing's terms.
+        let Some(f) = fees else { continue };
+        let (rate_a, rate_b) = if cb == Coin::Xbt { (f.btc, f.xbt) } else { (f.xbt, f.btc) };
+        // The wallet must have coins of its own for this listing, by the very selection the lock
+        // will use (at most MAX_LOCK_INPUTS coins, the real fee, under a tenth of the amount),
+        // after what every listing it already backs needs: nothing is listed that could not be
+        // locked, and the same coins are never promised twice (check 6, C8).
+        let Some(alloc) = set_aside(&mut spare, cb, q.amount_b, rate_b) else {
+            let left: u64 = spare.get(name(cb)).map_or(0, |v| v.iter().map(|u| u.value).sum());
+            log(format!("slot {slot_name}: no coin of the {} wallet's is free for {} (free now: {}, in {} coins)", name(cb), coins(q.amount_b), coins(left), spare.get(name(cb)).map_or(0, |v| v.len())));
+            unshaped.entry(name(cb)).or_default().push(q.amount_b + lock_fee(1, rate_b) * 3);
+            continue;
+        };
+        log(format!(
+            "slot {slot_name}: listing {} {} for {} {} ({:.8} BTC/XBT, {:+.2}% vs mid {:.8})",
+            coins(q.amount_b),
+            name(cb),
+            coins(q.amount_a),
+            name(ca),
+            q.price,
+            (q.price / q.mid - 1.0) * 100.0,
+            q.mid
+        ));
+        if !ctx.dry {
+            match ctx.bot.list_for(cb, q.amount_b, q.amount_a, dkey, &ctx.wallet_address(ca), &ctx.wallet_address(cb), ListOpts { ttl: Some(LISTING_LIFE), fees: Some((rate_a, rate_b)), alloc }) {
+                Ok(r) => {
+                    log(format!("slot {slot_name}: listed {}", r.id));
+                    on_board += size;
+                }
+                Err(e) => log(format!("slot {slot_name}: could not list: {e}")),
+            }
+        }
+    }
+    // Taking other people's listings, when one beats the exchange by a clear margin.
+    if !ctx.dry && stop_why.is_none() {
+        if let (Some((b, assets)), Some(f)) = (&book, fees) {
+            // What each wallet can still give and keep 35% of the total value, after everything
+            // owed and the new listings of this round (review 14, R14-1).
+            let total_xbt = held(&firm, Coin::Xbt) as f64 + held(&firm, Coin::Btc) as f64 / b.mid;
+            let floor = price::Config::default().absorb_floor;
+            let room = |c: Coin, out: u64| {
+                let whole = if c == Coin::Xbt { total_xbt } else { total_xbt * b.mid };
+                (held(&firm, c).saturating_sub(owed_of(c)).saturating_sub(out) as f64 - whole * floor).max(0.0) as u64
+            };
+            let room = (room(Coin::Xbt, absorb_drawn.get(&true).copied().unwrap_or(0)), room(Coin::Btc, absorb_drawn.get(&false).copied().unwrap_or(0)));
+            if let Err(e) = take_one(ctx, &takes, b, assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, saved.started, t) {
+                log(format!("taking: {e}"));
+            }
+        }
+    }
+
+    // Shaping the wallet: a listing could not be given a coin although the wallet's free coins
+    // hold enough in all (one large coin, say). One payment from the wallet to itself makes a
+    // coin for each such listing. Not while a buyer's payment is being locked for, and at most
+    // once in half an hour per coin.
+    let mut reshaped = false;
+    if !ctx.dry && !paused {
+        for c in [Coin::Xbt, Coin::Btc] {
+            let Some(all) = unshaped.get(name(c)) else { continue };
+            let free: u64 = spare.get(name(c)).map_or(0, |v| v.iter().map(|u| u.value).sum());
+            let busy = recs.iter().any(|r| r.terms.chain_b == c && matches!(r.phase, Phase::Taken | Phase::Locking));
+            let recent = t.saturating_sub(*saved.shaped.get(name(c)).unwrap_or(&0)) < 30 * 60;
+            // As many of the sizes as the free coins hold (launch, 2026-12-03): all or nothing
+            // left a wallet smaller than the whole ladder with no listing at all.
+            let wanted = lazswap_bot::seller::shapeable(all, free, 20_000);
+            if busy || recent || wanted.is_empty() {
+                continue;
+            }
+            match ctx.split(c, wanted, spare.get(name(c)).map(|v| v.as_slice())) {
+                Ok((txid, fee)) => {
+                    // An operating cost like any other: in the ledger (review 8, R8-6).
+                    if let Some((b, _)) = &book {
+                        ctx.store.put(&format!("ledger-fee-{}", &txid[..16.min(txid.len())]), &Entry { time: t, xbt: 0, pnl_xbt: -(ledger::to_xbt(c, fee as f64, b.mid).round() as i64), mid: b.mid })?;
+                    }
+                    log(format!("the {} wallet's coins were reshaped for {} listing(s): {txid}", name(c), wanted.len()));
+                    saved.shaped.insert(name(c).to_string(), t);
+                    reshaped = true;
+                }
+                Err(e) => log(format!("could not reshape the {} wallet: {e}", name(c))),
+            }
+        }
+    }
+
+    // Rebalancing between the two wallets through the exchange (rebalance.rs). It runs when the
+    // exchange credentials and the pinned deposit addresses are installed; without them the bot
+    // lists as before and says so.
+    if !ctx.dry {
+        let creds = std::fs::read_to_string(store_dir().join("nonkyc")).ok();
+        let pins: Option<rebalance::Pins> = std::fs::read(store_dir().join("exchange-pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        match (creds, pins) {
+            (Some(creds), Some(pins)) => match NonKyc::new(&creds) {
+                Ok(ex) => rebalance_round(ctx, &ex, &pins, &wallets, &spare, book.as_ref().map(|b| (&b.0, &b.1)), fees, !(paused || stale || fees.is_none()), reshaped, t)?,
+                Err(e) => log(format!("rebalancing is off: {e}")),
+            },
+            _ => {
+                if !st.said_no_exchange {
+                    log("rebalancing is off: SWAPBOT_DIR/nonkyc (key:secret) and exchange-pins.json are not both installed");
+                    st.said_no_exchange = true;
+                }
+            }
+        }
+        ctx.store.put("state", &saved)?;
+    }
+    Ok(())
+}
+
+/// Takes the best listing on the board, if one is well worth taking and the limits allow it.
+#[allow(clippy::too_many_arguments)]
+fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), started: u64, t: u64) -> Result<(), Error> {
+    let open = takes.iter().filter(|p| !p.phase.is_final()).count();
+    let today = takes.iter().filter(|p| p.created + 86_400 > t).count();
+    if open >= buyer::OPEN_TAKES || today >= buyer::TAKES_A_DAY {
+        return Ok(());
+    }
+    // Sellers who left the bot waiting (no lock, a decline) in the last week are not taken again.
+    let shy: Vec<&bitcoin::ScriptBuf> = takes.iter().filter(|p| p.created + 7 * 86_400 > t && p.claimed.is_none() && p.phase.is_final()).map(|p| &p.seller).collect();
+    let ours = [ctx.bot.script(&ctx.wallet_address(Coin::Xbt)).map_err(Error::Stop)?, ctx.bot.script(&ctx.wallet_address(Coin::Btc)).map_err(Error::Stop)?];
+    let board = ctx.bot.api.call("GET", "/api/listings", None, None)?;
+    let mut fit: Vec<(f64, serde_json::Value)> = Vec::new();
+    for l in board["listings"].as_array().into_iter().flatten() {
+        let Some(script) = l["deposit_script"].as_str().and_then(|h| hex::decode(h).ok()).map(bitcoin::ScriptBuf::from_bytes) else { continue };
+        if l["status"] != "open" || l["funded"] != true || ours.contains(&script) || shy.contains(&&script) || l["expires"].as_u64().unwrap_or(0) < t + 25 * 60 {
+            continue;
+        }
+        let Ok(terms) = serde_json::from_value::<lazswap_taker::protocol2::Terms>(l["terms"].clone()) else { continue };
+        let xbt = if terms.chain_b == Coin::Xbt { terms.amount_b } else { terms.amount_a };
+        // The paying wallet keeps 35% of the total after this and all it owes (R14-1); a fee of
+        // up to 1% of the payment is allowed for.
+        if terms.amount_a + terms.amount_a / 100 > if terms.chain_a == Coin::Xbt { room.0 } else { room.1 } {
+            continue;
+        }
+        let stock_xbt = match terms.chain_a {
+            Coin::Xbt => stock.get("XBT").copied().unwrap_or(0),
+            Coin::Btc => (stock.get("BTC").copied().unwrap_or(0) as f64 / b.mid) as u64,
+        };
+        if !matches!(limits::allowed(xbt, trades, stock_xbt, started, &[], t, &limits::Limits::default()), limits::Verdict::Ok { .. }) || day + xbt > PER_DAY_XBT {
+            continue;
+        }
+        if buyer::worth(&terms, b, assets, f, mids, t).is_err() {
+            continue;
+        }
+        // Best first: the most below (buying XBT) or above (selling XBT) the mid.
+        let p = if terms.chain_b == Coin::Xbt { terms.amount_a as f64 / terms.amount_b as f64 } else { terms.amount_b as f64 / terms.amount_a as f64 };
+        fit.push((if terms.chain_b == Coin::Xbt { -p } else { p }, l.clone()));
+    }
+    fit.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let Some((_, l)) = fit.into_iter().next() else { return Ok(()) };
+    let terms: lazswap_taker::protocol2::Terms = serde_json::from_value(l["terms"].clone()).map_err(|e| Error::Stop(e.to_string()))?;
+    let (ca, cb) = (terms.chain_a, terms.chain_b);
+    // Paid only from coins nothing else has a claim to.
+    let have: Coins = spare.get(name(ca)).cloned().unwrap_or_default();
+    let key = ctx.key(ca);
+    let change = sign::p2wpkh_script(&sign::pubkey(&key).map_err(|e| Error::Stop(format!("{e:?}")))?);
+    let rate = ctx.bot.fee_rate(ca)?;
+    // At most four coins, as the price budgets (`price::VB_LOCK`), and a fee of at most 1% of the
+    // payment; otherwise the listing is not taken (review 9, R9-1).
+    let pay = |c: Coin, to: bitcoin::ScriptBuf, sats: u64| -> Result<(bitcoin::Transaction, u64), Error> {
+        let selection = lock_selection(&have, sats, rate).ok_or_else(|| Error::Retry(format!("no four free {} coins cover {sats} sats and the fee", name(c))))?;
+        let tx = wallet::pay(c, &key, &selection, to, sats, rate, change.clone()).map_err(|e| Error::Retry(format!("the {} wallet cannot pay that: {e:?}", name(c))))?;
+        let spent: u64 = selection.iter().map(|u| u.value).sum();
+        let fee = ledger::tx_fee(spent, &tx).unwrap_or(u64::MAX);
+        if fee.saturating_mul(100) > sats {
+            return Err(Error::Retry(format!("its mining fee would be {fee} sats, over 1% of {sats}")));
+        }
+        Ok((tx, fee))
+    };
+    let p = ctx.bot.take(&l, &ctx.wallet_address(cb), &ctx.wallet_address(ca), b.mid, &pay)?;
+    if let Some(v) = spare.get_mut(name(ca)) {
+        v.retain(|u| !p.pay_tx.input.iter().any(|i| i.previous_output.txid == u.txid && i.previous_output.vout == u.vout));
+    }
+    log(format!("took listing {}: {} {} for {} {} (mid {:.8})", p.id, coins(terms.amount_b), name(cb), coins(terms.amount_a), name(ca), b.mid));
+    Ok(())
+}
+
+/// The bot's own position: what it sold and bought of XBT (listings, takes), newest first, as
+/// (when, sold XBT?, XBT sats, BTC sats), and how much XBT is sold (positive) or bought (negative)
+/// net of the rebalancing batches that undid it.
+/// The bot's open position (see `buyer::deals`), XBT sold (positive) or bought (negative) net of
+/// the batches that undid it, and what is on its way back to the wallets.
+type Position = (Vec<buyer::Deal>, i128, (u64, u64));
+
+fn position(ctx: &Ctx) -> Result<Position, Error> {
+    let (deals, back) = buyer::deals(&ctx.bot.records()?, &ctx.bot.purchases()?);
+    let mut net: i128 = deals.iter().map(|d| if d.1 { d.2 as i128 } else { -(d.2 as i128) }).sum();
+    for k in ctx.store.keys("rebal-")? {
+        if let Some(r) = ctx.store.get::<Rebalanced>(&k)? {
+            net += r.sold as i128 - r.bought as i128;
+        }
+    }
+    Ok((deals, net, back))
+}
+
+/// One finished rebalancing batch, kept for the day's cap.
+#[derive(Serialize, Deserialize)]
+struct Rebalanced {
+    time: u64,
+    xbt: u64,
+    /// XBT that came back from buying, and XBT sold.
+    #[serde(default)]
+    bought: u64,
+    #[serde(default)]
+    sold: u64,
+}
+
+/// The rebalancer's hands: the wallet, the chains and the store.
+struct Hands<'a, 'b> {
+    ctx: &'a Ctx<'b>,
+    pins: &'a rebalance::Pins,
+    spare: &'a HashMap<&'a str, Coins>,
+}
+
+impl rebalance::Host for Hands<'_, '_> {
+    fn save(&self, s: &rebalance::State) -> Result<(), String> {
+        self.ctx.store.put("rebalance", s).map_err(|e| e.to_string())
+    }
+    fn pay(&self, c: Coin, address: &str, sats: u64) -> Result<(bitcoin::Transaction, u64), String> {
+        if address != self.pins.of(c) {
+            return Err(format!("{address} is not the pinned {c:?} deposit address"));
+        }
+        // Only coins no listing, swap or payment has a claim to; at most four of them, and a fee
+        // of at most 1% of the payment (review 8, R8-3: the price budgets for no more).
+        let none = Vec::new();
+        let (tx, fee) = self.ctx.build_at_most(c, address, Some(sats), self.spare.get(name(c)).unwrap_or(&none), 4).map_err(|e| e.to_string())?;
+        if fee.saturating_mul(100) > sats {
+            return Err(format!("its mining fee would be {fee} sats, over 1% of {sats}"));
+        }
+        Ok((tx, fee))
+    }
+    fn send(&self, c: Coin, tx: &bitcoin::Transaction) {
+        self.ctx.bot.chain(c).broadcast(tx);
+    }
+    fn received(&self, c: Coin, txid: &str) -> Option<u64> {
+        // In a block: a withdrawal only counts once it cannot be swapped out (review 8, R8-4).
+        let seen = self.ctx.bot.chain(c).tx(&txid.parse().ok()?).ok()?.filter(|s| s.confirmations > 0)?;
+        let own = self.ctx.bot.script(&self.ctx.wallet_address(c)).ok()?;
+        Some(seen.tx.output.iter().filter(|o| o.script_pubkey == own).map(|o| o.value.to_sat()).sum())
+    }
+    fn wallet(&self, c: Coin) -> String {
+        self.ctx.wallet_address(c)
+    }
+    fn deposit_pin(&self, c: Coin) -> String {
+        self.pins.of(c).to_string()
+    }
+    fn log(&self, line: String) {
+        log(line);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &HashMap<&str, (u64, u64)>, spare: &HashMap<&str, Coins>, book: Option<(&price::Book, &price::Assets)>, fees: Option<price::Fees>, go: bool, reshaped: bool, t: u64) -> Result<(), Error> {
+    let state: rebalance::State = ctx.store.get("rebalance")?.unwrap_or_default();
+    let idle = state == rebalance::State::Idle;
+    // A batch starts only when both wallets were read this round and their coins are as read.
+    let both = wallets.contains_key("XBT") && wallets.contains_key("BTC");
+    if idle && (!both || reshaped) {
+        return Ok(());
+    }
+    let total = |c: &str| wallets.get(c).map_or(0, |v| v.1);
+    let free = |c: &str| spare.get(c).map_or(0, |v| v.iter().map(|u| u.value).sum::<u64>()).saturating_sub(20_000);
+    let rc = rebalance::Cfg::default();
+    let (deals, net, back) = position(ctx)?;
+    // Coins on their way back count as at home: their absence is no imbalance to trade on.
+    let w = rebalance::Wallets { xbt: total("XBT") + back.0, xbt_free: free("XBT"), btc: total("BTC") + back.1, btc_free: free("BTC") };
+    let side = |sold: bool| deals.iter().filter(|d| d.1 == sold).map(|d| (d.2, d.3)).collect::<Vec<_>>();
+    let band = price::Config::default().max_impact;
+    // Without the fees a refill's cost is unknown: no market, so no batch starts this round.
+    let market = book.zip(fees).and_then(|((b, assets), f)| {
+        let (open_sold, open_bought) = (net.max(0) as u64, (-net).max(0) as u64);
+        // Undoing a deal may cost no more than it brought in, all fees counted (refill_keep).
+        let keep = |buying: bool| price::refill_keep(buying, b.mid, rc.min_batch, rc.trade_fee, assets, f, 0.0025).ok();
+        let (cap, buy_most) = rebalance::undo(b.mid, &side(true), open_sold, &b.asks, true, keep(true)?, band, &rc);
+        let (floor, sell_most) = rebalance::undo(b.mid, &side(false), open_bought, &b.bids, false, keep(false)?, band, &rc);
+        let (bid, ask) = (b.bids.first()?.price, b.asks.first()?.price);
+        let takes = b.bids.iter().filter(|l| l.price >= floor).map(|l| l.qty).sum();
+        let gives = b.asks.iter().filter(|l| l.price <= cap).map(|l| l.qty).sum();
+        Some(rebalance::Market { bid, ask, mid: b.mid, floor, cap, takes, gives, buy_most, sell_most })
+    });
+    let mut done_today = 0u64;
+    for k in ctx.store.keys("rebal-")? {
+        if let Some(r) = ctx.store.get::<Rebalanced>(&k)? {
+            if r.time + 86_400 > t {
+                done_today += r.xbt;
+            }
+        }
+    }
+    let was_held = matches!(state, rebalance::State::Hold { .. });
+    let mut cfg = rebalance::Cfg::default();
+    for k in ctx.store.keys("rebal-")? {
+        if let Some(r) = ctx.store.get::<Rebalanced>(&k)? {
+            // Only a real trade lifts the trial: at least half of a trial batch (review 10b).
+            cfg.first_xbt_to_btc &= r.sold < cfg.first_batch / 2;
+            cfg.first_btc_to_xbt &= r.bought < cfg.first_batch / 2;
+        }
+    }
+    let (next, done) = rebalance::step(state, ex, &Hands { ctx, pins, spare }, w, market, done_today, go, t, &cfg);
+    if let Some(d) = done {
+        // Booked under the batch's own name before the batch is closed: a crash in between books
+        // the same entries again, never twice over.
+        let cost = d.cost_xbt();
+        log(format!("rebalance: batch of {} XBT value cost {cost} sats of XBT (fees, spread, slippage)", coins(d.b.xbt_value)));
+        ctx.store.put(&format!("rebal-{}", d.b.id), &Rebalanced { time: d.b.started, xbt: d.b.xbt_value, bought: if d.b.dir == rebalance::Dir::BtcToXbt { d.got_xbt } else { 0 }, sold: if d.b.dir == rebalance::Dir::XbtToBtc { d.b.sats.saturating_sub(d.got_xbt) } else { 0 } })?;
+        ctx.store.put(&format!("ledger-rebal-{}", d.b.id), &Entry { time: t, xbt: 0, pnl_xbt: -cost, mid: d.b.mid })?;
+    }
+    if let (rebalance::State::Hold { why, .. }, false) = (&next, was_held) {
+        alert(ctx, &format!("rebalancing has stopped: {why}. After checking: swapbot resume"));
+    }
+    ctx.store.put("rebalance", &next)?;
+    Ok(())
+}

@@ -1,0 +1,232 @@
+//! The bot's pricing and limits on made-up books (the same cases as the first JS draft).
+
+use lazswap_bot::limits::{allowed, swap_cap, Limits, Trade, Verdict};
+use lazswap_bot::price::*;
+
+const NOW: u64 = 1_800_000_000;
+
+fn raw(bids: &[(f64, f64)], asks: &[(f64, f64)], age: u64) -> RawBook {
+    let lv = |v: &[(f64, f64)]| v.iter().map(|(p, q)| RawLevel { price: p.to_string(), quantity: q.to_string() }).collect();
+    RawBook { timestamp: (NOW - age) * 1000, bids: lv(bids), asks: lv(asks) }
+}
+fn market() -> Market {
+    Market { is_active: true, ..Default::default() }
+}
+fn asset(fee: &str) -> Asset {
+    Asset { withdraw_fee: fee.into(), deposit_active: true, withdrawal_active: true }
+}
+fn assets() -> Assets {
+    Assets { btc: asset("0.00005"), xbt: asset("0.0054") }
+}
+const FEES: Fees = Fees { btc: 4000, xbt: 2000 };
+const FULL: Stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0 };
+fn cfg() -> Config {
+    Config::default()
+}
+fn deep() -> Book {
+    read_book(&raw(&[(0.00299, 4.0), (0.00298, 4.0), (0.00297, 4.0)], &[(0.00301, 4.0), (0.00302, 4.0), (0.00303, 4.0)], 5), &market(), NOW, &cfg()).unwrap()
+}
+fn err<T: std::fmt::Debug>(r: Result<T, NoQuote>) -> String {
+    r.unwrap_err().0
+}
+
+#[test]
+fn book_refused_when_stale_crossed_wide_empty_or_paused() {
+    let c = cfg();
+    assert!(err(read_book(&raw(&[(0.003, 1.0)], &[(0.00301, 1.0)], 500), &market(), NOW, &c)).contains("old"));
+    assert!(err(read_book(&raw(&[(0.0031, 1.0)], &[(0.003, 1.0)], 5), &market(), NOW, &c)).contains("crossed"));
+    assert!(err(read_book(&raw(&[(0.002, 1.0)], &[(0.003, 1.0)], 5), &market(), NOW, &c)).contains("spread"));
+    assert!(err(read_book(&raw(&[], &[(0.003, 1.0)], 5), &market(), NOW, &c)).contains("empty"));
+    assert!(err(read_book(&raw(&[(0.003, 1.0)], &[(0.00301, 1.0)], 5), &Market { is_paused: true, ..market() }, NOW, &c)).contains("paused"));
+    // A book stamped in the future is as suspect as an old one.
+    let mut future = raw(&[(0.003, 1.0)], &[(0.00301, 1.0)], 0);
+    future.timestamp = (NOW + 3600) * 1000;
+    assert!(read_book(&future, &market(), NOW, &c).is_err());
+}
+
+#[test]
+fn walk_prices_the_whole_size_and_stops_at_the_impact_limit() {
+    let b = deep();
+    let got = walk(&b.bids, 5 * SATS, b.mid, 0.02, true).unwrap();
+    assert_eq!(got.round(), (4.0 * SATS as f64 * 0.00299 + SATS as f64 * 0.00298).round());
+    assert!(err(walk(&b.bids, 20 * SATS, b.mid, 0.02, true)).contains("less than"));
+    assert_eq!(depth(&b.bids, b.mid, 0.005, true), 4 * SATS);
+}
+
+#[test]
+fn selling_xbt_covers_cost_margin_and_the_top_fee() {
+    let b = deep();
+    for refill in [XbtRefill::Pool, XbtRefill::Book] {
+        let c = Config { xbt_refill: refill, ..cfg() };
+        let q = quote(Side::SellXbt, 2 * SATS, &b, &assets(), FEES, FULL, &c).unwrap();
+        assert_eq!(q.amount_b, 2 * SATS);
+        assert!(q.amount_a as f64 >= q.refill_btc as f64 * (1.0 + c.spread), "margin");
+        assert!(q.amount_a - (FEES.btc * c.guard_bump * 200).div_ceil(1000) >= q.refill_btc, "payout fee at the guard rung");
+        assert_eq!(c.guard_bump, 3);
+        assert!(q.price > b.mid * (1.0 + c.spread), "above mid by more than the margin");
+        assert_eq!(c.spread, 0.015, "1.5% (Mike, 2026-12-02)");
+    }
+}
+
+#[test]
+fn buying_xbt_gives_less_than_the_sale_fetches() {
+    let b = deep();
+    let c = cfg();
+    let q = quote(Side::BuyXbt, 2 * SATS, &b, &assets(), FEES, FULL, &c).unwrap();
+    assert_eq!(q.amount_a, 2 * SATS);
+    assert!(q.amount_b as f64 * (1.0 + c.spread) <= q.refill_btc as f64, "margin");
+    assert!(q.price < b.mid * (1.0 - c.spread), "below mid by more than the margin");
+}
+
+#[test]
+fn no_quote_on_thin_book_closed_exchange_or_paused_side() {
+    let c = cfg();
+    let thin = read_book(&raw(&[(0.00299, 0.5)], &[(0.00301, 0.5)], 5), &market(), NOW, &c).unwrap();
+    assert!(err(quote(Side::BuyXbt, 2 * SATS, &thin, &assets(), FEES, FULL, &c)).contains("less than"));
+    let book = Config { xbt_refill: XbtRefill::Book, ..cfg() };
+    assert!(err(quote(Side::SellXbt, 2 * SATS, &thin, &assets(), FEES, FULL, &book)).contains("less than"));
+    let mut shut = assets();
+    shut.xbt.deposit_active = false;
+    assert!(err(quote(Side::BuyXbt, SATS, &deep(), &shut, FEES, FULL, &c)).contains("deposits"));
+    let paused = read_book(&raw(&[(0.00299, 4.0)], &[(0.00301, 4.0)], 5), &Market { pause_sells: true, ..market() }, NOW, &c).unwrap();
+    assert!(err(quote(Side::BuyXbt, SATS, &paused, &assets(), FEES, FULL, &c)).contains("paused"));
+    let mut unknown = assets();
+    unknown.btc.withdraw_fee = "n/a".into();
+    assert!(err(quote(Side::BuyXbt, SATS, &deep(), &unknown, FEES, FULL, &c)).contains("unknown"));
+    assert!(err(quote(Side::BuyXbt, 10_000, &deep(), &assets(), FEES, FULL, &c)).contains("too small"));
+}
+
+#[test]
+fn low_stock_makes_the_side_it_gives_dearer() {
+    let c = cfg();
+    assert_eq!(skew(10, 10, &c), 0.0);
+    assert_eq!(skew(0, 10, &c), c.skew);
+    let b = deep();
+    let plenty = quote(Side::SellXbt, SATS, &b, &assets(), FEES, FULL, &c).unwrap();
+    let low = quote(Side::SellXbt, SATS, &b, &assets(), FEES, Stock { have: 2 * SATS, target: 10 * SATS, committed: 0 }, &c).unwrap();
+    assert!(low.amount_a > plenty.amount_a);
+}
+
+#[test]
+fn caps_per_swap_day_loss_stock_doubling_and_reset() {
+    let l = Limits::default();
+    let since = NOW - 3 * 86_400;
+    let ok = |v: &Verdict| matches!(v, Verdict::Ok { .. });
+    let why = |v: Verdict| match v {
+        Verdict::No(s) | Verdict::Pause(s) => s,
+        Verdict::Ok { .. } => String::new(),
+    };
+    assert!(ok(&allowed(2 * SATS, &[], 100 * SATS, since, &[], NOW, &l)));
+    assert!(why(allowed(3 * SATS, &[], 100 * SATS, since, &[], NOW, &l)).contains("cap per swap"));
+    let busy: Vec<Trade> = (0..6).map(|i| Trade { time: NOW - 1000 * i, xbt: 2 * SATS, pnl_xbt: 1000 }).collect();
+    assert!(why(allowed(SATS, &busy, 100 * SATS, since, &[], NOW, &l)).contains("day's"));
+    let losing = [Trade { time: NOW - 10, xbt: SATS, pnl_xbt: -(SATS as i64) / 2 }];
+    assert!(matches!(allowed(SATS, &losing, 100 * SATS, since, &[], NOW, &l), Verdict::Pause(_)));
+    assert!(why(allowed(2 * SATS, &[], 5 * SATS, since, &[], NOW, &l)).contains("stock"));
+    let open = Limits { ceiling: 64 * SATS, ..Limits::default() };
+    assert_eq!(swap_cap(NOW - 29 * 86_400, &[], NOW, &open), 8 * SATS);
+    assert_eq!(swap_cap(NOW - 29 * 86_400, &[NOW - 86_400], NOW, &open), 2 * SATS);
+    assert_eq!(swap_cap(NOW - 100 * 86_400, &[], NOW, &l), l.ceiling, "held at the ceiling");
+}
+
+// ---- Absorbed swaps (Mike, 2026-12-03: "we should offer both directions"; margin 4%)
+
+fn thin_bids() -> Book {
+    read_book(&raw(&[(0.00299, 0.01)], &[(0.00301, 4.0), (0.00302, 4.0)], 5), &market(), NOW, &cfg()).unwrap()
+}
+fn thin_asks() -> Book {
+    read_book(&raw(&[(0.00299, 4.0), (0.00298, 4.0)], &[(0.00301, 0.01)], 5), &market(), NOW, &cfg()).unwrap()
+}
+/// Even wallets: 3 XBT and 3 XBT of BTC, seen from the side that gives.
+fn even(side: Side, mid: f64) -> Stock {
+    match side {
+        Side::SellXbt => Stock { have: 3 * SATS, target: 3 * SATS, committed: 0 },
+        Side::BuyXbt => Stock { have: (3.0 * SATS as f64 * mid) as u64, target: (3.0 * SATS as f64 * mid) as u64, committed: 0 },
+    }
+}
+
+#[test]
+fn a_thin_book_still_lists_both_directions_when_the_wallets_absorb_the_swap() {
+    for (side, b) in [(Side::BuyXbt, thin_bids()), (Side::SellXbt, thin_asks())] {
+        assert!(quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), &cfg()).is_err(), "{side:?}: the book alone cannot refill");
+        let q = listing_quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), even(side, b.mid), &cfg()).unwrap();
+        assert_eq!(q.book_xbt, 0, "{side:?}: absorbed, nothing drawn from the book");
+        let vs_mid = q.price / b.mid - 1.0;
+        match side {
+            // 4% plus the swap's own mining fees, and no more than a few tenths of a percent of it.
+            Side::SellXbt => assert!((0.04..0.05).contains(&vs_mid), "{side:?}: {vs_mid}"),
+            Side::BuyXbt => assert!((-0.05..-0.04).contains(&vs_mid), "{side:?}: {vs_mid}"),
+        }
+    }
+}
+
+#[test]
+fn a_swap_that_would_need_a_refill_is_not_absorbed() {
+    let b = thin_bids();
+    // The BTC side at 40% of the total: giving 0.5 XBT of BTC would leave it under 35%.
+    let total = (6.0 * SATS as f64 * b.mid) as u64;
+    let low = Stock { have: total * 40 / 100, target: total / 2, committed: 0 };
+    assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, low, &cfg()).is_none());
+    assert!(listing_quote(Side::BuyXbt, SATS / 2, &b, &assets(), FEES, low, low, &cfg()).is_err(), "the book rule stays");
+    // Listings before it on the same side count. Even wallets of 3 and 3: the 35% floor leaves
+    // 0.9 XBT of room, so one 0.5 XBT listing is absorbed and a second is not.
+    let s = even(Side::BuyXbt, b.mid);
+    let first = absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, s, &cfg()).unwrap();
+    assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, Stock { committed: first.amount_b, ..s }, &cfg()).is_none());
+    assert!(absorbed(Side::BuyXbt, SATS / 3, b.mid, FEES, Stock { committed: first.amount_b, ..s }, &cfg()).is_some(), "0.33 more still fits");
+    // The buyer's own check passes no target: never absorbed.
+    assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, Stock { have: 1, target: 0, committed: 0 }, &cfg()).is_none());
+}
+
+#[test]
+fn the_better_price_for_the_counterparty_is_listed() {
+    // A deep book refills for about 1.5% plus fees: cheaper than the 4% absorbed price.
+    let b = deep();
+    for side in [Side::SellXbt, Side::BuyXbt] {
+        let by_book = quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), &cfg()).unwrap();
+        let by_wallet = absorbed(side, SATS / 2, b.mid, FEES, even(side, b.mid), &cfg()).unwrap();
+        let listed = listing_quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), even(side, b.mid), &cfg()).unwrap();
+        match side {
+            Side::SellXbt => assert_eq!(listed.amount_a, by_book.amount_a.min(by_wallet.amount_a)),
+            Side::BuyXbt => assert_eq!(listed.amount_b, by_book.amount_b.max(by_wallet.amount_b)),
+        }
+    }
+}
+
+// ---- Every round trip gains (Mike's goal, 2026-12-04): undoing a deal at the worst price
+// `rebalance::undo` allows still leaves the bot with at least the value it started with.
+
+#[test]
+fn the_refill_keep_covers_every_cost_of_the_refill_in_both_directions() {
+    let mid = 0.0028;
+    let a = assets(); // live NonKYC fees: 0.0054 XBT and 0.00005 BTC per withdrawal
+    let c = rebalance_cfg();
+    for buying in [true, false] {
+        let keep = refill_keep(buying, mid, c.min_batch, c.trade_fee, &a, FEES, 0.0025).unwrap();
+        // A deal of the smallest batch, at the mid with the absorbed 4% (the worst case is the
+        // smallest margin the bot ever lists at, so use none at all: the deal at the mid itself).
+        let x = c.min_batch as f64;
+        let deal_btc = x * mid;
+        // The refill at the cap undo allows, all its costs paid.
+        let cap = mid * if buying { 1.0 - keep } else { 1.0 + keep };
+        let (xbt_w, btc_w) = (540_000.0, 5_000.0);
+        let (dep_btc, dep_xbt) = ((FEES.btc * VB_DEPOSIT / 1000) as f64, (FEES.xbt * VB_DEPOSIT / 1000) as f64);
+        if buying {
+            // Sold x XBT for deal_btc; buy x back at cap, pay the trade fee, deposit and withdrawal.
+            let spent = x * cap * (1.0 + c.trade_fee) + dep_btc + xbt_w * mid;
+            assert!(spent <= deal_btc, "buying back: {spent} > {deal_btc} (keep {keep})");
+        } else {
+            // Bought x XBT for deal_btc; sell x at cap, pay the trade fee, deposit and withdrawal.
+            let got = x * cap * (1.0 - c.trade_fee) - btc_w - dep_xbt * mid;
+            assert!(got >= deal_btc, "selling back: {got} < {deal_btc} (keep {keep})");
+        }
+    }
+    // Selling XBT back for BTC carries the 0.00005 BTC withdrawal: about 2.3% on a 1 XBT batch,
+    // more than the old fixed 1%.
+    let sell = refill_keep(false, mid, c.min_batch, c.trade_fee, &a, FEES, 0.0025).unwrap();
+    assert!(sell > 0.02, "{sell}");
+}
+
+fn rebalance_cfg() -> lazswap_bot::rebalance::Cfg {
+    lazswap_bot::rebalance::Cfg::default()
+}

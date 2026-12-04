@@ -224,3 +224,58 @@ export async function payOut(chain, ladder, { firstSent, now, refundTime, after 
   }
   return { txid: ladder[step].txid, confirmations: 0, step, sent };
 }
+
+// ---- Raw transactions (shared by the page and the server)
+
+// What a raw transaction pays, in sats, summed over its outputs.
+export function paidBy(hex) {
+  let i = 8;
+  if (hex.slice(i, i + 4) === "0001") i += 4;
+  const varint = () => {
+    const b = parseInt(hex.slice(i, i + 2), 16); i += 2;
+    if (b < 0xfd) return b;
+    const n = { 0xfd: 2, 0xfe: 4, 0xff: 8 }[b];
+    let v = 0;
+    for (let k = n - 1; k >= 0; k--) v = v * 256 + parseInt(hex.slice(i + 2 * k, i + 2 * k + 2), 16);
+    i += 2 * n;
+    return v;
+  };
+  // (The length is read first: `i += 2 * varint()` would add to the `i` from before the read.)
+  for (let k = 0, n = varint(); k < n; k++) { i += 72; const len = varint(); i += 2 * len + 8; }
+  let sum = 0;
+  for (let k = 0, n = varint(); k < n; k++) {
+    let v = 0;
+    for (let j = 7; j >= 0; j--) v = v * 256 + parseInt(hex.slice(i + 2 * j, i + 2 * j + 2), 16);
+    sum += v;
+    i += 16;
+    const len = varint();
+    i += 2 * len;
+  }
+  return sum;
+}
+
+// The outpoints a raw transaction spends, as [txid, vout] (txid in the usual display order).
+export function inputsOf(hex) {
+  let i = 8; // version
+  const byte = () => parseInt(hex.slice(i, i + 2), 16);
+  if (hex.slice(i, i + 4) === "0001") i += 4; // segwit marker and flag
+  const varint = () => {
+    const b = byte(); i += 2;
+    if (b < 0xfd) return b;
+    const n = { 0xfd: 2, 0xfe: 4, 0xff: 8 }[b];
+    let v = 0;
+    for (let k = n - 1; k >= 0; k--) v = v * 256 + parseInt(hex.slice(i + 2 * k, i + 2 * k + 2), 16);
+    i += 2 * n;
+    return v;
+  };
+  const count = varint(), out = [];
+  for (let k = 0; k < count; k++) {
+    const txid = hex.slice(i, i + 64).match(/../g).reverse().join("");
+    const vout = parseInt(hex.slice(i + 64, i + 72).match(/../g).reverse().join(""), 16);
+    i += 72;
+    const len = varint(); // read first: `i += 2 * varint()` would use `i` from before the read
+    i += 2 * len + 8; // script, sequence
+    out.push([txid, vout]);
+  }
+  return out;
+}

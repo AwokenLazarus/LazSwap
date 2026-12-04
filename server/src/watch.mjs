@@ -11,7 +11,7 @@
 // ignored. When the chain cannot be read it tries again next minute; a refund that is due is
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
-import { keepRefund, takerMail, UNFUNDED_TTL } from "./api.mjs";
+import { keepRefund, takerMail, UNFUNDED_TTL, TAKE_GRACE } from "./api.mjs";
 import { lockSpends, payOut } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
@@ -120,7 +120,8 @@ export async function watch(env) {
   // a crowd of listings nobody funds cannot keep the funded ones from being looked at.
   for (const was of ["open", "unfunded"]) {
     for (const l of await env.store.oldest("listing", [was], PER_RUN)) {
-      if (l.expires <= now) { await put(l, "expired", was); continue; }
+      // A listing with a holder stays takeable by that holder for TAKE_GRACE past its end.
+      if (l.expires + (l.reserved_by ? TAKE_GRACE : 0) <= now) { await put(l, "expired", was); continue; }
       const funded = await guard(`funds ${l.id}`, async () => {
         const coins = await env.chains[l.terms.chain_b].utxos(address(env, l.deposit_script));
         return coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0) >= l.deposit_sats;

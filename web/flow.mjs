@@ -13,12 +13,15 @@
 //   store   { get(key), set(key, value), keys() } kept on the user's device
 //   clock   () -> Unix seconds
 
-import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE } from "./chain.mjs";
+import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE, inputsOf, paidBy } from "./chain.mjs";
+export { inputsOf, paidBy };
 
-export const CONFIRMATIONS = { btc: 2, xbt: 3 };
+// XBT: 6 (Mike, 2026-12-04; was 3): a reorg on the smaller chain is the risk.
+export const CONFIRMATIONS = { btc: 2, xbt: 6 };
 // A payout or a collection counts as final after this many confirmations.
 const SETTLED = 2;
 const OTHER = { btc: "xbt", xbt: "btc" };
+
 const MIN_FEE_RATE = 2000, MAX_FEE_RATE = 300_000;
 // The swap's own transactions are about this large; their fee may not eat more than a tenth
 // of the coin they move.
@@ -421,13 +424,36 @@ export class Flow {
       }
       // The take is signed for a confirmed payment only: an unconfirmed one can still be replaced.
       const seen = chosen.confirmed ? await a.tx(chosen.txid) : null;
-      if (!seen?.confirmations) return this.save(this.note(rec, null, "Payment seen. Waiting for its first confirmation. Keep this page open."));
+      // Shown with a link as soon as it is in a mempool (Mike, first live swap).
+      rec.pay_seen_txid = chosen.txid;
+      if (!seen?.confirmations) return this.save(this.note(rec, null, "Payment seen on chain. Waiting for its first confirmation. Keep this page open."));
       Object.assign(rec, { lock_a_txid: chosen.txid, lock_a_vout: chosen.vout, lock_a_hex: seen.hex });
       // The refund is made and kept first.
       rec.refund_tx = this.swap({ op: "taker_refund", state: rec.state, lock_a_tx: seen.hex }).refund_a_tx.hex;
       // Coins from before the chains split exist on both: this payment can then be copied to
-      // the other chain by anyone.
-      rec.twin = !!(await this.chains[OTHER[terms.chain_a]].tx(chosen.txid).catch(() => null));
+      // the other chain by anyone. Copied already, or paid from coins the other chain also has
+      // (Mike, 2026-12-04: replay protection).
+      // A failed read is not an answer: the check waits for one (review 18b).
+      const there = this.chains[OTHER[terms.chain_a]];
+      let twin = false;
+      try {
+        for (const txid of [chosen.txid, ...inputsOf(seen.hex).map(([t]) => t)]) if ((twin = !!(await there.tx(txid)))) break;
+      } catch (e) {
+        return this.save(this.note(rec, null, `Payment confirmed. Checking that it cannot be copied to the ${OTHER[terms.chain_a].toUpperCase()} chain (${e.message}); trying again.`));
+      }
+      rec.twin = twin;
+      if (twin) {
+        // Its copy's refund is signed now, from the payment itself, and kept: the copy may be put
+        // on the other chain at any time, even long after the swap (review 19, R19-3).
+        const made = this.swap({ op: "taker_refund_twin", state: rec.state, lock_a_tx: seen.hex }).refund_a_tx;
+        (rec.twin_refunds ||= {})[`${chosen.txid}:${chosen.vout}`] = { txid: made.txid, hex: made.hex, value: chosen.value, copy: true, done: false };
+        // A Bitcoin payment's collection by the seller is valid on XBT too: the seller could take
+        // the copy as well. Such a swap stops here, and both copies come back at the refund time.
+        if (terms.chain_a === "btc") {
+          await this.save(rec);
+          return this.lost(rec, "Your payment was made from coins that also exist on the XBT chain, so it can be copied there, and so could the seller's collection. To keep both copies yours, this swap stops here and is not passed to the seller.");
+        }
+      }
       rec.take = this.swap({ op: "taker_take", state: rec.state, lock_a_tx: seen.hex }).take;
       await this.save(this.note(rec, "paid", "Payment confirmed. Telling the seller."));
     }
@@ -486,8 +512,9 @@ export class Flow {
       rec.lost_votes = 0;
       const seen = await b.tx(lockB.txid);
       const need = this.confirmations[terms.chain_b];
-      if (!seen) return this.save(this.note(rec, null, "The seller says they have locked. Their transaction is not on chain yet."));
-      if (seen.confirmations < need) return this.save(this.note(rec, null, `The seller has locked. ${seen.confirmations} of ${need} confirmations.`));
+      rec.lock_b_txid = lockB.txid;
+      if (!seen) return this.save(this.note(rec, null, "The seller has sent their lock. It is not on chain yet."));
+      if (seen.confirmations < need) return this.save(this.note(rec, null, `The seller's lock is confirming: ${seen.confirmations} of ${need}. This page collects your coins by itself once it is confirmed; there is nothing to press. Keep it open.`));
       // Collecting shows the secret, so it is done only on a lock that checks out, in good time.
       let made;
       try { made = this.swap({ op: "taker_claim", state: rec.state, locked: sw.locked, now: await this.now() }); } catch (e) {
@@ -497,13 +524,20 @@ export class Flow {
       const spk = this.swap({ op: "p2wsh", script: made.lock_b_witness_script }).script;
       Object.assign(rec, { claim_tx: made.claim_b_tx, claim_txs: made.claim_b_txs, refund_b_time: sw.locked.refund_b_time, claim_sent: false,
         lock_b: { chain: terms.chain_b, txid: lockB.txid, vout: this.swap({ op: "find_output", tx: lockB.hex, script: spk }).vout, address: this.address(spk), hex: lockB.hex, script: made.lock_b_witness_script, kt: rec.kt, ks: rec.ks, owner: rec.ks } });
-      await this.save(this.note(rec, "claiming", "Collecting your coins."));
+      await this.save(this.note(rec, "claiming", "The seller's lock is confirmed. Collecting your coins now."));
     }
     if (rec.phase === "claiming") {
       // The claim exists at several fees (the agreed one first). Any of them confirmed is the claim.
       const ladder = rec.claim_txs?.length ? rec.claim_txs : [rec.claim_tx];
       const known = (await Promise.all(ladder.map((c) => b.tx(c.txid).catch(() => null)))).filter(Boolean);
       const seen = known.sort((x, y) => y.confirmations - x.confirmations)[0] || null;
+      // The version that is on chain, and what it pays: shown on the card, so that a wallet
+      // that briefly lists two versions of a sped-up collection is not taken for two payments
+      // (Mike, first live swap: River showed both).
+      if (seen) {
+        const live = ladder.find((c) => c.txid === seen.txid);
+        Object.assign(rec, { claim_live_txid: seen.txid, claim_live_sats: live ? paidBy(live.hex) : rec.claim_live_sats, claim_live_step: ladder.indexOf(live) });
+      }
       if (seen?.confirmations >= SETTLED) return this.save(this.note(rec, "done", "Done. Your coins have arrived."));
       const spent = await lockSpends(b, this.swap, rec.lock_b);
       // The seller's own refund, buried: the coins are gone back. Nothing else ends this phase.
@@ -535,6 +569,90 @@ export class Flow {
   }
 
   async step(rec) {
-    return rec.role === "seller" ? this.sellerStep(rec) : this.takerStep(rec);
+    const out = rec.role === "seller" ? this.sellerStep(rec) : this.takerStep(rec);
+    const now = await out;
+    return (now && (await this.twinStep(now))) || now;
+  }
+
+  // Any coin at the swap's payment address on the OTHER chain comes back to the refund script:
+  // a copy of the payment (replay), or a payment made with the wrong wallet (the addresses look
+  // the same, and a QR code can be scanned by either). Each gets a refund signed that chain's
+  // way, sent there from the refund time until buried. Runs in every phase, done included, and
+  // keeps looking for a week after the refund time (Mike, 2026-12-04; review 18b).
+  // `force`: look now whatever the window (the "Look for coins sent here by mistake" button).
+  async twinStep(rec, { force = false } = {}) {
+    if (rec.role === "seller") return this.depositTwinStep(rec, { force });
+    if (rec.role !== "taker" || !rec.lock_a_address || !rec.refund_time || !rec.state) return null;
+    const open = Object.values(rec.twin_refunds || {}).some((r) => !r.done);
+    // After the window only the refunds already made are sent (a copy can appear at any time:
+    // its refund was signed when the payment was seen); scanning for new coins needs `force`.
+    const scan = force || this.clock() <= rec.refund_time + 7 * 86400;
+    if (!scan && !open) return null;
+    const there = this.chains[OTHER[rec.terms.chain_a]];
+    let changed = false;
+    let listed = null;
+    if (scan) listed = force ? await there.utxos(rec.lock_a_address) : await there.utxos(rec.lock_a_address).catch(() => null);
+    for (const u of listed || []) {
+      const key = `${u.txid}:${u.vout}`;
+      if (rec.twin_refunds?.[key]) continue;
+      const tx = await there.tx(u.txid).catch(() => null);
+      if (!tx) continue;
+      let made;
+      try { made = this.swap({ op: "taker_refund_twin", state: rec.state, lock_a_tx: tx.hex }).refund_a_tx; } catch { continue; }
+      (rec.twin_refunds ||= {})[key] = { txid: made.txid, hex: made.hex, value: u.value, copy: u.txid === rec.lock_a_txid, done: false };
+      changed = true;
+    }
+    const due = ((await there.tip().catch(() => null))?.mediantime || 0) > rec.refund_time;
+    for (const r of Object.values(rec.twin_refunds || {})) {
+      if (r.done) continue;
+      const seen = await there.tx(r.txid).catch(() => null);
+      if (seen?.confirmations >= SETTLED) { r.done = true; changed = true; continue; }
+      if (due) await there.broadcast(r.hex).catch(() => null);
+    }
+    return changed ? this.save(rec) : null;
+  }
+
+  // A seller's deposit address on the OTHER chain: coins sent there with the wrong wallet (the
+  // addresses look the same) are swept back to the seller's refund script, signed that chain's
+  // way, at once — a deposit has no time lock (review 19, R19-2). While the listing lives and a
+  // week after, or on demand.
+  async depositTwinStep(rec, { force = false } = {}) {
+    if (!rec.deposit_address || !rec.state) return null;
+    const open = Object.values(rec.deposit_twins || {}).some((r) => !r.done);
+    const scan = force || !FINAL.includes(rec.phase) || this.clock() <= (rec.updated || 0) + 7 * 86400;
+    if (!scan && !open) return null;
+    const oc = OTHER[rec.terms.chain_b], there = this.chains[oc];
+    let changed = false;
+    let fresh = [];
+    // An explorer failure is retried by the timer; the button (`force`) reports it.
+    const read = (chain) => (force ? chain.utxos(rec.deposit_address) : chain.utxos(rec.deposit_address).catch(() => null));
+    if (scan) {
+      const found = (await read(there)) || [];
+      fresh = found.filter((u) => u.confirmed && !rec.deposit_twins?.[`${u.txid}:${u.vout}`]);
+      if (fresh.length) {
+        // A coin still unspent at the deposit on the listing's OWN chain is a shared outpoint
+        // (from before the split): a sweep signed the other chain's way is valid on XBT too, and
+        // would spend the real deposit. It is left alone until it has moved here (review 20b).
+        const own = await read(this.chains[rec.terms.chain_b]);
+        if (!own) return changed ? this.save(rec) : null; // cannot tell yet: nothing swept
+        const here = new Set(own.map((u) => `${u.txid}:${u.vout}`));
+        // At most 20 coins a sweep (review 20): the rest the next time.
+        fresh = fresh.filter((u) => !here.has(`${u.txid}:${u.vout}`)).slice(0, 20);
+      }
+    }
+    if (fresh.length) {
+      try {
+        const made = this.swap({ op: "seller_withdraw_twin", state: rec.state, utxos: fresh.map((u) => ({ txid: u.txid, vout: u.vout, value: u.value })), fee_rate: await this.feeRate(oc) });
+        for (const u of fresh) (rec.deposit_twins ||= {})[`${u.txid}:${u.vout}`] = { txid: made.txid, hex: made.hex, value: u.value, done: false };
+        changed = true;
+      } catch { /* too small to sweep, or unreadable: tried again next time */ }
+    }
+    for (const r of Object.values(rec.deposit_twins || {})) {
+      if (r.done) continue;
+      const seen = await there.tx(r.txid).catch(() => null);
+      if (seen?.confirmations >= SETTLED) { r.done = true; changed = true; continue; }
+      await there.broadcast(r.hex).catch(() => null);
+    }
+    return changed ? this.save(rec) : null;
   }
 }

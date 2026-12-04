@@ -193,3 +193,28 @@ fn a_damaged_finisher_fails_without_stopping_the_program() {
     assert!(damage(&|v| v["claim_a_sig_s"] = serde_json::json!("3006020101020101")).is_err());
     assert!(damage(&|v| v["lock_a_value"] = serde_json::json!(1)).is_err());
 }
+
+/// Replay (Mike, 2026-12-04): a payment from coins that exist on both chains can be copied to
+/// the other chain. The twin refund returns that copy to the same refund script, signed the other
+/// chain's way; the ordinary refund is signed this chain's way.
+#[test]
+fn a_replayed_payment_has_a_refund_signed_for_the_other_chain() {
+    let listing = Seller::new(terms(), [1; 32], script(2), script(3)).unwrap().listing().unwrap();
+    let taker = Taker::new(terms(), [4; 32], [5; 32], listing, script(6), script(7), NOW).unwrap();
+    let paid = paying(taker.lock_a_script().unwrap().to_p2wsh(), 300_000);
+    let lock = taker.lock_a_script().unwrap();
+    let key = sign::pubkey(&[4; 32]).unwrap();
+    let here = taker.refund(&paid).unwrap();
+    let twin = taker.refund_twin(&paid).unwrap();
+    assert_eq!(twin.output[0].script_pubkey, script(7), "the same refund address");
+    assert_eq!(twin.input[0].previous_output, here.input[0].previous_output, "the same outpoint: the copy has the same txid");
+    // The twin verifies on XBT and not on BTC; the ordinary refund the other way round.
+    let on = |c: Chain, tx: &Transaction| {
+        let hash = c.sighash_p2wsh(tx, &lock, 300_000).unwrap();
+        c.verify(&key, &hash, tx.input[0].witness.nth(0).unwrap()).is_ok()
+    };
+    assert!(on(Chain::Btc, &here));
+    assert!(on(Chain::Xbt, &twin));
+    assert!(!on(Chain::Btc, &twin));
+    assert!(!on(Chain::Xbt, &here) || here.input[0].witness.nth(0).unwrap().last() != twin.input[0].witness.nth(0).unwrap().last(), "signed differently");
+}

@@ -11,3 +11,6 @@ model/node_modules/
 dist/
 site/app/release.json
 .wrangler/
+site/app/qrcode.mjs
+bot/target/
+taker/target/
