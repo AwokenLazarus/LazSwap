@@ -464,3 +464,21 @@ Mike: instead of "+x% vs NonKYC", show what each side is worth in dollars.
 | Finding | What changed |
 |---|---|
 | **R24-1** the China-IP check answers after the first draw; cards written whole in English stayed English | `useZh()` dispatches `lazswap:lang` when the language actually changes; `ui.mjs` redraws the swap cards on it (a hidden tab draws in Chinese when opened). Regression check `scripts/check-zh-delayed.mjs` (Playwright, a 3 s late `/cdn-cgi/trace` answering `loc=CN`, English browser, a buyer and a seller wrong-chain card saved before the page starts): passes with the fix; **fails** on `a302247`'s `ui.mjs` (2 cards left with English sentences). Not part of `node --test` (needs Chrome). |
+
+## Live finding (2026-12-04 ~09:30 UTC): a batch never stepped its price
+
+The 3 XBT XBT-to-BTC batch was credited and placed a passive sell at stage 0 (just under the ask). After 10 minutes the bot cancelled it, as designed, to step the price. NonKYC reports a cancelled, unfilled order with `remainQuantity` **0** (raw `/getorders`: `executedQuantity` 0.00, status Cancelled). The step rule was `if x.remaining == 0 { stage } else { stage + 1 }`, so every cancel looked filled and the batch stayed at stage 0, reposting above the bids three times. (The earlier 2 XBT batch did step: its orders partly filled.)
+
+| Change | Detail |
+|---|---|
+| `rebalance.rs` | The stage steps on when the order filled less than it asked (`x.executed < o.xbt`), whatever `remaining` says. |
+| Test | `tests/rebalance.rs`: the fake exchange gains `cancel_shows_nothing_left` (NonKYC's report) and `sell_fills_at_most` (buyers at the bid). The batch reaches stage 2 and sells. With the old rule the test fails. |
+| Live impact until deployed | None lost: the stuck batch ends at its 4-hour trading limit and brings the 3 XBT home (one withdrawal fee). |
+
+## Bot listings labelled (Mike, 2026-12-05): "indicate which trades are from our bot … don't erase any current non-bot listings"
+
+| Change | Detail |
+|---|---|
+| Server | `GET /api/listings` and `GET /api/listings/<id>` add `bot: true` when the listing's deposit script is one of `OPERATOR_WALLETS` (the deposit proof already shows the lister holds that key). A response field only: no stored listing is read differently or written. Test: a bot listing is `bot: true`, another is `false`, and the other listing's stored record is unchanged. The public-fields test now expects `bot`. |
+| Page | A pill per listing: "🤖 Lazarus bot" (title: answers within minutes, any hour) or "Trader" (title: answers when they come back; otherwise the refund at the refund time). Chinese: "🤖 Lazarus 机器人" / "个人卖家". |
+| Deploy order | Server first (until it sends `bot`, the page shows every listing as "Trader"), then the site. |

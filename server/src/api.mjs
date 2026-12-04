@@ -82,6 +82,9 @@ async function authed(token, hash) {
 }
 
 // What anyone may see of a listing.
+// The Lazarus bot's own listing: its deposit is one of the two pinned bot wallets.
+const isBot = (env, l) => (env.operatorDeposits || []).includes(l.deposit_script);
+
 function publicListing(l) {
   const { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price } = l;
   return { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price };
@@ -529,11 +532,13 @@ export async function handle(env, method, path, body, ip = "local", token = null
     const now = env.now();
     // An open listing too near its end to be held is left off: a buyer could not take it.
     const shown = (await env.store.list("listing", ["open", "reserved"])).filter((l) => l.expires > now && (l.status === "reserved" || l.expires - now >= RESERVE_SECS));
-    return { listings: shown.map((l) => ({ ...publicListing(l), status: l.status === "reserved" && l.reserved_until > now ? "reserved" : "open" })) };
+    // `bot`: the deposit is one of the Lazarus bot's own wallets (OPERATOR_WALLETS), whose key the
+    // listing proof already checked. Only a label for the board; nothing stored changes (Mike).
+    return { listings: shown.map((l) => ({ ...publicListing(l), status: l.status === "reserved" && l.reserved_until > now ? "reserved" : "open", bot: isBot(env, l) })) };
   }
   if (parts.length === 1 && method === "POST") { await gate(env, operator); return createListing(env, body, ip, operator); }
   const id = parts[1];
-  if (parts.length === 2 && method === "GET") return publicListing(await getListing(env, id));
+  if (parts.length === 2 && method === "GET") { const l = await getListing(env, id); return { ...publicListing(l), bot: isBot(env, l) }; }
   if (parts.length === 3 && method === "GET" && parts[2] === "swap") return swapView(env, id, token);
   if (parts.length === 3 && method === "POST") {
     if (parts[2] === "cancel") return cancel(env, id, token);

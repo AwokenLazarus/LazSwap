@@ -34,6 +34,10 @@ struct World {
     writes: Cell<u32>,
     fault: Cell<Option<(u32, Fault)>>,
     no_fill: Cell<bool>,
+    /// Sells fill only at this price or lower (buyers sit at the bid); None: any price fills.
+    sell_fills_at_most: Cell<Option<f64>>,
+    /// NonKYC: a cancelled order is reported with `remainQuantity` 0, as if nothing remained.
+    cancel_shows_nothing_left: Cell<bool>,
     no_withdraw: Cell<bool>,
     no_credit: Cell<bool>,
     bad_pin: Cell<bool>,
@@ -61,6 +65,9 @@ impl World {
         if !self.no_fill.get() {
             let mut b = self.bal.borrow_mut();
             for o in self.orders.borrow_mut().iter_mut().filter(|o| !o.closed) {
+                if o.side == Side::Sell && self.sell_fills_at_most.get().is_some_and(|most| o.price > most) {
+                    continue;
+                }
                 let btc = (o.xbt as f64 * o.price) as u64;
                 match o.side {
                     Side::Sell => { b.xbt.held -= o.xbt; b.btc.available += btc - btc / 400; }
@@ -96,7 +103,8 @@ impl Exchange for World {
         })
     }
     fn find(&self, cid: &str) -> Result<Option<Order>, ExErr> {
-        Ok(self.orders.borrow().iter().find(|o| o.cid == cid).map(|o| Order { id: o.cid.clone(), executed: o.filled, remaining: o.xbt - o.filled, closed: o.closed }))
+        let nothing_left = self.cancel_shows_nothing_left.get();
+        Ok(self.orders.borrow().iter().find(|o| o.cid == cid).map(|o| Order { id: o.cid.clone(), executed: o.filled, remaining: if o.closed && nothing_left { 0 } else { o.xbt - o.filled }, closed: o.closed }))
     }
     fn cancel(&self, id: &str) -> Result<(), ExErr> {
         self.wrap(|| {
@@ -537,3 +545,16 @@ fn listings_of_one_side_draw_on_the_same_book_in_turn() {
     assert!(after(&asks, 10 * X).is_empty());
 }
 
+
+#[test]
+fn a_cancelled_unfilled_order_steps_the_price_even_when_the_exchange_says_nothing_remains() {
+    // Live, 2026-12-04: NonKYC reported three cancelled, unfilled 3 XBT sells with
+    // remainQuantity 0; the batch stayed at stage 0, above the asks, and never sold.
+    let w = World::default();
+    w.cancel_shows_nothing_left.set(true);
+    w.sell_fills_at_most.set(Some(MID * 0.997)); // buyers only at the bid
+    let (done, _) = run(&w, Dir::XbtToBtc);
+    let stages: Vec<String> = w.log.borrow().iter().filter(|l| l.contains("(stage ")).cloned().collect();
+    assert!(stages.iter().any(|l| l.contains("(stage 2")), "reaches the bid: {stages:?}");
+    assert!(done.iter().any(|d| d.got_btc > 0), "and sells: {:?}", w.log.borrow());
+}

@@ -1047,7 +1047,7 @@ test("misshapen requests are refused as bad requests, whatever their shape", asy
   // The listing's price is what is wanted per unit sold, and the public view carries no secrets.
   const view = await get(env, `/api/listings/${exact.id}`);
   assert.equal(view.price, terms.amount_a / terms.amount_b);
-  assert.deepEqual(Object.keys(view).sort(), ["created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "status", "terms", "updated"]);
+  assert.deepEqual(Object.keys(view).sort(), ["bot", "created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "status", "terms", "updated"]);
   assert.equal(view.expires - view.created, 30 * 24 * 3600);
 
   // Takes, lock reports and refunds of the wrong shape.
@@ -1598,4 +1598,19 @@ test("the price carries dollar values when the USD price can be had, and none wh
   assert.equal(q.mid, 0.0028, "the market price still comes");
   env.usd = async () => 3; // nonsense is not shown
   assert.equal((await get(env, "/api/price")).btc_usd, null);
+});
+
+test("the board labels the Lazarus bot's own listings and leaves every other listing as it was", async () => {
+  const env = world();
+  const { id: other } = await list(env, null, 21);
+  const before = await env.store.get("listing", other);
+  // The bot's wallet is the deposit of a listing made from seed 31.
+  const bot = swap({ op: "seller_new", terms, seed: key(31), recv_a: addr(1).script, refund_b: addr(2).script });
+  env.operatorDeposits = [swap({ op: "address", address: bot.deposit_address, network: "main" }).script];
+  const { id: mine } = await list(env, null, 31);
+  const board = (await get(env, "/api/listings")).listings;
+  assert.equal(board.find((l) => l.id === mine).bot, true);
+  assert.equal(board.find((l) => l.id === other).bot, false);
+  assert.equal((await get(env, `/api/listings/${mine}`)).bot, true);
+  assert.deepEqual(await env.store.get("listing", other), before, "nothing stored changes");
 });

@@ -33,7 +33,9 @@ const EXACT = {
   "by itself, ~20–75 min, then done": "自动完成，约 20–75 分钟",
   "Seller never answers? Your payment comes back to you automatically after": "卖方一直不回应？你的付款会在", "24 or 48 h": "24 或 48 小时", ", whichever you choose.": "后自动退回给你（时长由你选择）。",
   "Loading the listings…": "正在加载挂单…", "No listings right now. Be the first: open the Sell tab.": "目前没有挂单。来做第一个吧：打开“出售”页面。",
-  "You get": "你得到", "You pay": "你支付", "Price": "价格", "funded": "已注资", "being taken": "交易中", "not funded yet": "尚未注资", "Take": "接单", "Yours": "你的",
+  "You get": "你得到", "You pay": "你支付", "Price": "价格", "funded": "已注资", "🤖 Lazarus bot": "🤖 Lazarus 机器人", "Trader": "个人卖家", "being taken": "交易中", "not funded yet": "尚未注资", "Take": "接单", "Yours": "你的",
+  "Listed by the Lazarus bot from its own wallets. It answers within minutes, any hour.": "由 Lazarus 机器人用它自己的钱包挂出。任何时间都会在几分钟内回应。",
+  "Listed by another trader. They answer when they come back to their page; if they never do, your payment comes back at your refund time.": "由其他交易者挂出。对方回到页面时才会回应；如果一直不回应，你的付款会在退款时间退回。",
   // take form
   "Take this listing": "接受这个挂单", "If the seller never answers, refund me after": "如果卖方一直不回应，在以下时间后退款给我",
   "48 hours": "48 小时", "24 hours": "24 小时", "Recommended. Gives the seller time to answer.": "推荐。给卖方足够的回应时间。",

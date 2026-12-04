@@ -88,10 +88,13 @@ async function loadBoard() {
   const rows = listings.sort((a, b) => Number(b.funded) - Number(a.funded) || a.price - b.price).map((l) => {
     const t = l.terms;
     const state = l.status === "reserved" ? el("span", { className: "pill warn", textContent: "being taken" }) : l.funded ? el("span", { className: "pill good", textContent: "funded" }) : el("span", { className: "pill", textContent: "not funded yet" });
+    // Who is behind it: the Lazarus bot (answers within minutes, any hour), or another trader.
+    const who = l.bot ? el("span", { className: "pill bot", title: "Listed by the Lazarus bot from its own wallets. It answers within minutes, any hour.", textContent: "🤖 Lazarus bot" })
+      : el("span", { className: "pill trader", title: "Listed by another trader. They answer when they come back to their page; if they never do, your payment comes back at your refund time.", textContent: "Trader" });
     const btn = el("button", { textContent: mine.has(l.id) ? "Yours" : "Take", disabled: mine.has(l.id) || l.status === "reserved" || !l.funded });
     btn.addEventListener("click", () => takeForm(l));
     return el("tr", {}, el("td", {}, chip(t.chain_b), ` ${coins(t.amount_b)}`, usdOf(t.chain_b, t.amount_b)), el("td", {}, chip(t.chain_a), ` ${coins(t.amount_a)}`, usdOf(t.chain_a, t.amount_a)),
-      el("td", { textContent: `${perXbt(t).toFixed(8)} BTC per XBT` }), el("td", {}, state), el("td", {}, btn));
+      el("td", { textContent: `${perXbt(t).toFixed(8)} BTC per XBT` }), el("td", {}, who, " ", state), el("td", {}, btn));
   });
   box.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["You get", "You pay", "Price", "", ""].map((h) => el("th", { textContent: h })))), el("tbody", {}, ...rows)));
 }

@@ -528,7 +528,11 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                     Ok(None) => (keep(Some(o)), None),
                     Ok(Some(x)) if x.closed => {
                         host.log(format!("rebalance {:?}: order at {:.8} closed, {} sats of XBT filled", b.dir, o.price, x.executed));
-                        let stage = if x.remaining == 0 { stage } else { (stage + 1).min(3) };
+                        // Unfilled (in part or whole) steps the price on. NonKYC reports a
+                        // cancelled order's `remainQuantity` as 0, so what was filled against what
+                        // was asked is the test, not `remaining` (live 2026-12-04: three cancelled
+                        // 3 XBT orders left the batch at stage 0, never nearer the bids).
+                        let stage = if x.executed >= o.xbt { stage } else { (stage + 1).min(3) };
                         (State::Trading { b: b.clone(), at, stage, seq, order: None, ending }, None)
                     }
                     Ok(Some(x)) => {
