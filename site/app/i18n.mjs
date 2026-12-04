@@ -36,6 +36,15 @@ const EXACT = {
   "You get": "你得到", "You pay": "你支付", "Price": "价格", "funded": "已注资", "🤖 Lazarus bot": "🤖 Lazarus 机器人", "Trader": "个人卖家", "being taken": "交易中", "not funded yet": "尚未注资", "Take": "接单", "Yours": "你的",
   "Listed by the Lazarus bot from its own wallets. It answers within minutes, any hour.": "由 Lazarus 机器人用它自己的钱包挂出。任何时间都会在几分钟内回应。",
   "Listed by another trader. They answer when they come back to their page; if they never do, your payment comes back at your refund time.": "由其他交易者挂出。对方回到页面时才会回应；如果一直不回应，你的付款会在退款时间退回。",
+  // market (Mike, 2026-12-05)
+  "Market activity": "市场行情", "Could not load the market data.": "无法加载行情数据。", "NonKYC price": "NonKYC 价格", "Best price here to buy XBT": "这里买入 XBT 的最好价格", "Best price here to sell XBT": "这里卖出 XBT 的最好价格",
+  "no listing": "暂无挂单", "the same as NonKYC": "与 NonKYC 相同", "Time range": "时间范围", "24h": "24小时", "7d": "7天", "30d": "30天",
+  "Swaps finished": "已完成兑换", "since LazSwap opened": "自 LazSwap 开放以来", "Swapped, last 24 h": "最近 24 小时成交", "Swapped, last 7 days": "最近 7 天成交", "Swapped, last 30 days": "最近 30 天成交",
+  "XBT price in BTC": "XBT 的 BTC 价格", "Swap on LazSwap": "LazSwap 上的兑换", "No price history from NonKYC right now.": "暂时没有来自 NonKYC 的价格历史。",
+  "Price: NonKYC, every 15 minutes. Times in UTC.": "价格：NonKYC，每 15 分钟。时间为 UTC。", "Price: NonKYC, hourly. Times in UTC.": "价格：NonKYC，每小时。时间为 UTC。",
+  "XBT swapped per hour": "每小时 XBT 成交量", "XBT swapped per day": "每日 XBT 成交量", "When": "时间", "Taker": "接单方", "Amount": "数量", "Bought XBT": "买入 XBT", "Sold XBT": "卖出 XBT",
+  "No swaps in this range.": "这个时间范围内没有兑换。",
+  "Charts of the exchange price and the swaps finished here. They are for information only; no swap depends on them.": "交易所价格和本站已完成兑换的图表。仅供参考，任何兑换都不依赖它们。",
   // take form
   "Take this listing": "接受这个挂单", "If the seller never answers, refund me after": "如果卖方一直不回应，在以下时间后退款给我",
   "48 hours": "48 小时", "24 hours": "24 小时", "Recommended. Gives the seller time to answer.": "推荐。给卖方足够的回应时间。",
@@ -130,6 +139,14 @@ const EXACT = {
 // ---- patterns, for text with numbers, names or times in it ($1… are the captures)
 const C = (c) => c; // coin tickers stay as they are
 const PATTERNS = [
+  [/^(\$[\d,.]+) per XBT (above|below) NonKYC$/, (m) => `每个 XBT 比 NonKYC ${m[2] === "above" ? "高" : "低"} ${m[1]}`],
+  [/^≈ (\$[\d,.]+) per XBT$/, (m) => `每个 XBT ≈ ${m[1]}`],
+  [/^Early test swaps far from the market price \((\d+)\) are counted in the volume but not drawn here\.$/, (m) => `早期测试兑换中价格远离市场的（${m[1]} 笔）计入成交量，但不在此图中显示。`],
+  [/^Swaps: (\d+)$/, (m) => `兑换：${m[1]} 笔`],
+  [/^Swaps in this range as a table \((\d+)\)$/, (m) => `以表格查看此范围内的兑换（${m[1]} 笔）`],
+  [/^Taker (bought|sold) ([\d.,]+) XBT for ([\d.]+) BTC$/, (m) => `接单方以 ${m[3]} BTC ${m[1] === "bought" ? "买入" : "卖出"} ${m[2]} XBT`],
+  [/^NonKYC: ([\d.]+) BTC per XBT(.*)$/, (m) => `NonKYC：${m[1]} BTC / XBT${m[2]}`],
+  [/^([\d.]+) BTC per XBT · NonKYC then ([\d.]+)$/, (m) => `${m[1]} BTC / XBT · 当时 NonKYC ${m[2]}`],
   [/^(\d+(?:\.\d+)?) BTC per XBT$/, (m) => `${m[1]} BTC / XBT`],
   [/^Ready\. A seller's lock is collected after (\d+) confirmations on XBT or (\d+) on BTC; a seller locks after the buyer's payment has as many\.$/, (m) => `已就绪。卖方锁定在 XBT 上达到 ${m[1]} 个确认、在 BTC 上达到 ${m[2]} 个确认后被领取；买方付款达到相同确认数后卖方才锁定。`],
   [/^LazSwap is still being tested and is not open yet\. You can look around; listing and taking are switched off\.$/, () => "LazSwap 仍在测试中，尚未开放。你可以随便看看，挂单和接单功能暂时关闭。"],

@@ -486,3 +486,35 @@ The 3 XBT XBT-to-BTC batch was credited and placed a passive sell at stage 0 (ju
 ## Top-right tag (Mike, 2026-12-05)
 
 The header tag reads "Beta" (Chinese "测试版") instead of "Beta · test amounts only". The beta per-listing limits are unchanged and still stated in "How it works" and enforced by the server and the Sell form. The "Preview · not open yet" tag shown while LazSwap is closed is unchanged.
+
+## Take margin 3% → 2% (Mike, 2026-12-05: "I want more volume to attract more users")
+
+`buyer::TAKE_MARGIN` 0.02. Everything else in `worth()` is unchanged: every fee on both coins, the exchange's trade fee and withdrawal, the worst mid of the last 15 minutes, the book's own guards. Measured cutoffs vs mid, 2% (3% before): 0.5 XBT +4.1%/−5.1% (+5.2%/−6.0%); 1 XBT +3.8%/−4.6% (+4.9%/−5.5%); 3 XBT +2.9%/−3.1% (+3.9%/−4.0%). Test: `a_two_percent_bargain_after_every_cost_is_taken`. Accepted risk, unchanged in kind: a taken seller holds a free option for up to 24 h; at 2% the cushion against that is one point thinner.
+
+## Rebalancing by taking listings (Mike, 2026-12-05: "Bot can also take listings to re-up after someone takes the bot's listing, to rebalance wallets, so long as trade is good")
+
+| Change | Detail |
+|---|---|
+| Rule | `buyer::rebalances`: the listing is at least `REBALANCE_MARGIN` (1%) better than the worst mid of the 15-minute window, after the bot's lock fee and the payout fee at the guard rung. No exchange cost is counted: the take replaces a batch on the exchange. |
+| When | `take_one`: the listing gives the coin the bot is short of (`need`: how far each wallet is under half the total value, confirmed coins plus coins on their way back from the exchange, as the rebalancer counts them), and `amount_b` is under twice the shortfall, so the wallets end nearer even than they started. If the position cannot be read, `need` is (0, 0): no rebalance takes. |
+| Unchanged | Every other guard: the paying wallet keeps 35% (`room`), open/daily take caps, `limits::allowed`, the daily XBT cap, shy sellers, 25 min left on the listing, the four-coin and 1% fee limits on the payment. The round-trip rule (`worth`, 2%) still takes any listing that clears it. |
+| Log | "took listing <id> to rebalance" when only the rebalance rule passed. |
+| Tests | `a_rebalance_is_taken_one_percent_better_than_the_market_after_its_own_fees` (3 XBT: +2.6% taken, +1.0% not; worst mid decides; no full window, no take; the same listing fails `worth`). |
+
+## Market section (Mike, 2026-12-05: "charts to show trade volume, price changes, etc... tools to help inform users")
+
+| Change | Detail |
+|---|---|
+| Server | `GET /api/market` (Cloudflare cache 300 s, read rate limit as the board): NonKYC's public candles (30 days hourly, 24 h at 15 min; `env.candles`, no key) and the finished swaps (`done` listings, newest 2000) as `{at, xbt, btc, sold}` only: no ids, no addresses, no scripts. Bad candle points dropped. No price history: `prices: null`, swaps still shown. Test: fields, filtering, the outage case. |
+| Page | `site/app/market.mjs`: above the board, three tiles (NonKYC's price; the board's best price to buy and to sell XBT, funded open listings only, with the dollar difference per XBT); below it, "Market activity": 24h/7d/30d, totals tiles, the price line with each swap as a dot (swaps more than 20% off the exchange price at the time, the first small tests, are counted in volume but not drawn, and the chart says so), XBT per hour/day bars, hover tooltips, and the swaps as a table. SVG drawn in the page from text nodes and attributes; no third-party code, no innerHTML. Fetched at most every five minutes. |
+| Colours | Price line oklch(66% 0.11 235), swaps and bars oklch(66% 0.115 84): the dataviz validator passes lightness, chroma, colour-blind separation (ΔE ≥ 19.8), normal vision and contrast on the dark surface. |
+| Chinese | All strings in `EXACT`/`PATTERNS`; dates in zh-CN. Existing keys untouched (checked for duplicate keys: none). |
+
+### Review 30 conditions (both GREEN WITH CONDITIONS)
+
+| Condition | Fix |
+|---|---|
+| `id="market"` already the Sell form's price line (A) | The section is `#activity` / `.activity`; the Sell line's `#market` / `.market` are as before (its CSS rule untouched). Checked: the Sell price line and the charts both render. |
+| Empty board: Market stays "Loading…", stale tiles (A, B) | `loadBoard` draws the snapshot and loads Market before the empty-board return. Checked with an empty board: charts load, tiles read "no listing". |
+| Two strings untranslated (A) | The load error is one fixed string, translated. The translator never enters SVG, so `market.mjs` picks the charts' `aria-label` in the page's language (`L(en, cn)`). |
+| Malformed `/api/market` throws (A) | `clean()` keeps only well-formed points and swaps (finite numbers, price between 0 and 1); a response without `at` is "Could not load the market data."; drawing is wrapped too. Checked `{}` and a mix of bad and good swaps: no page error, the good swap shown. |

@@ -516,6 +516,25 @@ export async function handle(env, method, path, body, ip = "local", token = null
     return { pair: "XBT/BTC", bid: p.bid, ask: p.ask, mid, last: ok(p.last) ? p.last : null, source: p.source, at: env.now(),
       btc_usd: usdOk ? usd : null, xbt_usd: usdOk ? usd * mid : null, usd_source: usdOk ? "mempool.space" : null };
   }
+  // The Market charts (Mike, 2026-12-05): the exchange's price history and the swaps finished here,
+  // as amounts and times only (no ids, no addresses). Shown only; no swap depends on it. Cached.
+  if (parts.length === 1 && parts[0] === "market" && method === "GET") {
+    await limit(env, `read/${ip}`, 600, 3600);
+    const ok = (p) => Array.isArray(p) && Number.isFinite(p[0]) && p[0] > 0 && Number.isFinite(p[1]) && p[1] > 0 && p[1] < 1;
+    let prices = null;
+    try {
+      const c = env.candles ? await env.candles() : null;
+      if (c) prices = { hours: c.hours.filter(ok), quarters: c.quarters.filter(ok), source: c.source };
+    } catch { prices = null; }
+    const swaps = (await env.store.list("listing", ["done"], 2000)).map((l) => {
+      const t = l.terms;
+      const xbt = t.chain_b === "xbt" ? t.amount_b : t.amount_a;
+      const btc = t.chain_b === "xbt" ? t.amount_a : t.amount_b;
+      // `sold`: the listing sold XBT (its taker bought XBT with BTC).
+      return { at: l.updated, xbt, btc, sold: t.chain_b === "xbt" };
+    }).filter((s) => s.xbt > 0 && s.btc > 0).reverse();
+    return { at: env.now(), prices, swaps };
+  }
   // The bot asks for a person: mailed to LazSwap's own address, a few a day.
   if (parts.length === 2 && parts[0] === "operator" && parts[1] === "alert" && method === "POST") {
     if (!(await isOperator(env, operator))) throw new HttpError(404, "not found");

@@ -1048,7 +1048,17 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 (held(&firm, c).saturating_sub(owed_of(c)).saturating_sub(out) as f64 - whole * floor).max(0.0) as u64
             };
             let room = (room(Coin::Xbt, absorb_drawn.get(&true).copied().unwrap_or(0)), room(Coin::Btc, absorb_drawn.get(&false).copied().unwrap_or(0)));
-            if let Err(e) = take_one(ctx, &takes, b, assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, saved.started, t) {
+            // How far each wallet is under half the total value, coins on their way back from the
+            // exchange counted as home (as the rebalancer counts them). Unknown: no rebalance takes.
+            let need = match position(ctx) {
+                Ok((_, _, back)) => {
+                    let (x, btc) = (held(&firm, Coin::Xbt) + back.0, held(&firm, Coin::Btc) + back.1);
+                    let half = (x as f64 + btc as f64 / b.mid) / 2.0;
+                    ((half - x as f64).max(0.0) as u64, ((half * b.mid) - btc as f64).max(0.0) as u64)
+                }
+                Err(_) => (0, 0),
+            };
+            if let Err(e) = take_one(ctx, &takes, b, assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, need, saved.started, t) {
                 log(format!("taking: {e}"));
             }
         }
@@ -1111,7 +1121,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
 
 /// Takes the best listing on the board, if one is well worth taking and the limits allow it.
 #[allow(clippy::too_many_arguments)]
-fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), started: u64, t: u64) -> Result<(), Error> {
+fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), need: (u64, u64), started: u64, t: u64) -> Result<(), Error> {
     let open = takes.iter().filter(|p| !p.phase.is_final()).count();
     let today = takes.iter().filter(|p| p.created + 86_400 > t).count();
     if open >= buyer::OPEN_TAKES || today >= buyer::TAKES_A_DAY {
@@ -1141,7 +1151,12 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
         if !matches!(limits::allowed(xbt, trades, stock_xbt, started, &[], t, &limits::Limits::default()), limits::Verdict::Ok { .. }) || day + xbt > PER_DAY_XBT {
             continue;
         }
-        if buyer::worth(&terms, b, assets, f, mids, t).is_err() {
+        // Worth it as a trade (beats the exchange round trip), or as a rebalance: it brings in the
+        // coin the bot is short of, ends nearer even than it started (less than twice the shortfall),
+        // and is still clearly better than the market (Mike, 2026-12-05).
+        let short = if terms.chain_b == Coin::Xbt { need.0 } else { need.1 };
+        let rebalance = terms.amount_b < short.saturating_mul(2) && buyer::rebalances(&terms, f, mids, t).is_ok();
+        if !rebalance && buyer::worth(&terms, b, assets, f, mids, t).is_err() {
             continue;
         }
         // Best first: the most below (buying XBT) or above (selling XBT) the mid.
@@ -1173,7 +1188,7 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
     if let Some(v) = spare.get_mut(name(ca)) {
         v.retain(|u| !p.pay_tx.input.iter().any(|i| i.previous_output.txid == u.txid && i.previous_output.vout == u.vout));
     }
-    log(format!("took listing {}: {} {} for {} {} (mid {:.8})", p.id, coins(terms.amount_b), name(cb), coins(terms.amount_a), name(ca), b.mid));
+    log(format!("took listing {}{}: {} {} for {} {} (mid {:.8})", p.id, if buyer::worth(&terms, b, assets, f, mids, t).is_err() { " to rebalance" } else { "" }, coins(terms.amount_b), name(cb), coins(terms.amount_a), name(ca), b.mid));
     Ok(())
 }
 

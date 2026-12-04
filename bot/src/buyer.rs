@@ -18,7 +18,11 @@ use serde_json::{json, Value};
 /// which is why a listing must be well worth taking.
 pub const LOCK_SECS: u32 = 24 * 3600;
 /// What a listing must be better than the exchange by, over every cost.
-pub const TAKE_MARGIN: f64 = 0.03;
+pub const TAKE_MARGIN: f64 = 0.02;
+/// A listing that moves the bot's wallets toward even (Mike, 2026-12-05: "take listings to re-up
+/// … to rebalance wallets, so long as trade is good") must beat the market by this much after the
+/// swap's own mining fees: it replaces a batch on the exchange, so no exchange cost is counted.
+pub const REBALANCE_MARGIN: f64 = 0.01;
 /// Prices must have been watched this long (a price propped up for a moment decides nothing).
 pub const WATCH_SECS: u64 = 15 * 60;
 
@@ -208,16 +212,38 @@ impl Purchase {
 pub const OPEN_TAKES: usize = 1;
 pub const TAKES_A_DAY: usize = 3;
 
-/// Whether a listing beats the exchange by `TAKE_MARGIN` after every cost of undoing the trade there,
-/// at today's book and at the worst mid of the last quarter hour. `mids`: (time, mid), watched since.
-pub fn worth(t: &Terms, book: &Book, assets: &Assets, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
+/// The mids seen over the watch window, lowest and highest; an error when the watch has a gap.
+fn watched_range(mids: &[(u64, f64)], now: u64) -> Result<(f64, f64), String> {
     let mut seen: Vec<&(u64, f64)> = mids.iter().filter(|(at, _)| at + WATCH_SECS + 300 >= now && *at <= now).collect();
     seen.sort_by_key(|x| x.0);
     let gap = seen.windows(2).any(|w| w[1].0.abs_diff(w[0].0) > 300) || seen.last().is_none_or(|x| now.saturating_sub(x.0) > 300);
     if gap || seen.first().is_none_or(|x| now.saturating_sub(x.0) < WATCH_SECS) {
         return Err("prices have not been watched long enough".into());
     }
-    let (low, high) = seen.iter().fold((f64::MAX, 0f64), |(l, h), (_, m)| (l.min(*m), h.max(*m)));
+    Ok(seen.iter().fold((f64::MAX, 0f64), |(l, h), (_, m)| (l.min(*m), h.max(*m))))
+}
+
+/// Whether a listing is good enough to take as a rebalance: after the bot's lock fee and the payout's
+/// fee at the guard rung, it is at least `REBALANCE_MARGIN` better than the worst mid of the watch
+/// window. (Whether it moves the wallets toward even is the caller's to check.)
+pub fn rebalances(t: &Terms, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
+    let (low, high) = watched_range(mids, now)?;
+    let rate = |c: Coin| if c == Coin::Xbt { fees.xbt } else { fees.btc };
+    let paid = t.amount_a + at(rate(t.chain_a), crate::price::VB_LOCK);
+    let got = t.amount_b.saturating_sub(at(rate(t.chain_b) * GUARD, crate::price::VB_PAYOUT));
+    let ok = match t.chain_b {
+        // Gets XBT for BTC: what it pays is under the XBT's worth at the lowest mid, less the margin.
+        Coin::Xbt => (paid as f64) <= got as f64 * low * (1.0 - REBALANCE_MARGIN),
+        // Gets BTC for XBT: what it gets is over the XBT's worth at the highest mid, plus the margin.
+        Coin::Btc => got as f64 >= paid as f64 * high * (1.0 + REBALANCE_MARGIN),
+    };
+    ok.then_some(()).ok_or_else(|| format!("{got} for {paid} is not {:.0}% better than the market", REBALANCE_MARGIN * 100.0))
+}
+
+/// Whether a listing beats the exchange by `TAKE_MARGIN` after every cost of undoing the trade there,
+/// at today's book and at the worst mid of the last quarter hour. `mids`: (time, mid), watched since.
+pub fn worth(t: &Terms, book: &Book, assets: &Assets, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
+    let (low, high) = watched_range(mids, now)?;
     let cfg = Config { spread: TAKE_MARGIN, ..Config::default() };
     let even = Stock { have: 1, target: 0, committed: 0 };
     let no = |e: price::NoQuote| e.to_string();

@@ -35,6 +35,17 @@ async function environment(env) {
       const t = await r.json();
       return { bid: Number(t.bestBid), ask: Number(t.bestAsk), last: Number(t.lastPrice), source: "NonKYC" };
     },
+    // NonKYC's public XBT/BTC price history (no key), for the Market charts: 30 days of hourly
+    // closes and the last day in quarter hours, each as [unix seconds, BTC per XBT].
+    candles: async () => {
+      const get = async (resolution, count) => {
+        const r = await fetch(`https://api.nonkyc.io/api/v2/market/candles?symbol=XBT_BTC&resolution=${resolution}&countBack=${count}&firstDataRequest=1`, { signal: AbortSignal.timeout(8000), cf: { cacheTtl: 300 } });
+        if (!r.ok) throw new Error(`candles HTTP ${r.status}`);
+        return ((await r.json()).bars || []).map((b) => [Math.floor(Number(b.time) / 1000), Number(b.close)]);
+      };
+      const [hours, quarters] = await Promise.all([get(60, 720), get(15, 96)]);
+      return { hours, quarters, source: "NonKYC" };
+    },
     // Bitcoin in US dollars, for showing listings' dollar value (mempool.space, public, no key).
     usd: async () => {
       const r = await fetch("https://mempool.space/api/v1/prices", { signal: AbortSignal.timeout(5000), cf: { cacheTtl: 120 } });
@@ -54,7 +65,7 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 });
 
 // Public reads served from Cloudflare's cache, and for how long.
-const CACHED = { "/api/health": 10, "/api/listings": 10, "/api/price": 60 };
+const CACHED = { "/api/health": 10, "/api/listings": 10, "/api/price": 60, "/api/market": 300 };
 
 export default {
   async fetch(request, env, ctx) {

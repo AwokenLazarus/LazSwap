@@ -297,3 +297,43 @@ button.copy { padding: 0.1rem 0.55rem; font-size: 0.75rem; vertical-align: middl
 html.lang-zh body { word-break: normal; line-break: strict; }
 .pill.bot { color: var(--brass); }
 .pill.trader { color: var(--muted); }
+
+/* Market (Mike, 2026-12-05). Chart colours validated for colour-blind separation and contrast on
+   the dark surface (dataviz validate_palette.js): price #439ccc, swaps #b38b32. */
+:root { --chart-price: oklch(66% 0.11 235); --chart-swap: oklch(66% 0.115 84); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.6rem; margin: 0 0 1rem; }
+.tile { display: flex; flex-direction: column; gap: 0.15rem; padding: 0.7rem 0.85rem; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--r-sm); min-width: 0; }
+.tile-l { color: var(--muted); font-size: 0.8rem; }
+.tile-v { font-family: var(--mono); font-size: 1rem; color: var(--ink); overflow-wrap: anywhere; }
+.tile-n { color: var(--faint); font-size: 0.8rem; }
+.tile-n.good { color: var(--good); }
+.snapshot { margin-top: 0.5rem; }
+.activity { margin-top: 2rem; }
+.activity .range { display: inline-flex; gap: 0.3rem; margin: 0.25rem 0 0.9rem; }
+.activity .range button { padding: 0.3rem 0.75rem; font-size: 0.85rem; background: transparent; color: var(--muted); border: 1px solid var(--line-strong); border-radius: 999px; }
+.activity .range button.on { background: var(--brass); color: var(--brass-ink); border-color: var(--brass); }
+.chart { position: relative; margin: 0 0 1.2rem; padding: 0.8rem 0.6rem 0.5rem; background: var(--bg-card); border: 1px solid var(--line); border-radius: var(--r); }
+.chart figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.4rem 1rem; padding: 0 0.3rem 0.4rem; }
+.chart-h { color: var(--ink); font-size: 0.95rem; }
+.legend { display: inline-flex; align-items: center; gap: 0.4rem; color: var(--muted); font-size: 0.8rem; }
+.legend .lg-line, .legend .lg-dot { display: inline-block; flex: none; }
+.legend .lg-line { width: 16px; height: 2px; background: var(--chart-price); border-radius: 1px; }
+.legend .lg-dot { width: 10px; height: 10px; background: var(--chart-swap); border-radius: 50%; margin-left: 0.7rem; }
+.chart .plot { overflow: hidden; }
+.chart svg { display: block; width: 100%; height: auto; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .base { stroke: var(--line-strong); stroke-width: 1; }
+.chart .axis { fill: var(--faint); font-family: var(--mono); font-size: 11px; }
+.chart .price-line { fill: none; stroke: var(--chart-price); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .swap-dot { fill: var(--chart-swap); stroke: var(--bg-card); stroke-width: 2; }
+.chart .swap-dot.on { r: 7; }
+.chart .vol-bar { fill: var(--chart-swap); }
+.chart .cross { stroke: var(--line-strong); stroke-width: 1; }
+.chart .knob { fill: var(--chart-price); stroke: var(--bg-card); stroke-width: 2; }
+.chart .hit { fill: transparent; cursor: crosshair; }
+.chart .hit:focus { outline: none; }
+.chart-tip { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 0.1rem; max-width: 18rem; padding: 0.45rem 0.6rem; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: var(--r-sm); color: var(--muted); font-size: 0.8rem; pointer-events: none; box-shadow: var(--shadow-card); }
+.chart-tip b { color: var(--ink); font-weight: 600; }
+.chart-note { margin: 0.4rem 0.3rem 0; }
+.swaps-table summary { cursor: pointer; color: var(--muted); }
+.swaps-table table { margin-top: 0.6rem; }

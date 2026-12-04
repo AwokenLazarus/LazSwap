@@ -1614,3 +1614,21 @@ test("the board labels the Lazarus bot's own listings and leaves every other lis
   assert.equal((await get(env, `/api/listings/${mine}`)).bot, true);
   assert.deepEqual(await env.store.get("listing", other), before, "nothing stored changes");
 });
+
+test("the market view shows price history and finished swaps as amounts and times only", async () => {
+  const env = world();
+  env.candles = async () => ({ hours: [[1000, 0.0027], [4600, 0.0028], [8200, "x"], [9000, 2]], quarters: [[1000, 0.0027]], source: "NonKYC" });
+  const { id } = await list(env, null, 21);
+  const l = await env.store.get("listing", id);
+  await env.store.put("listing", id, "done", { ...l, status: "done", updated: 5000 }, [l.status]);
+  const m = await get(env, "/api/market");
+  assert.deepEqual(m.prices.hours, [[1000, 0.0027], [4600, 0.0028]], "bad points are left out");
+  assert.equal(m.swaps.length, 1);
+  assert.deepEqual(Object.keys(m.swaps[0]).sort(), ["at", "btc", "sold", "xbt"], "no ids, no addresses");
+  assert.equal(m.swaps[0].at, 5000);
+  // No price history: the swaps are still shown.
+  env.candles = async () => { throw new Error("down"); };
+  const n = await get(env, "/api/market");
+  assert.equal(n.prices, null);
+  assert.equal(n.swaps.length, 1);
+});

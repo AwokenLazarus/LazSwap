@@ -1,5 +1,5 @@
 //! When a listing is worth taking.
-use lazswap_bot::buyer::worth;
+use lazswap_bot::buyer::{rebalances, worth};
 use lazswap_bot::price::*;
 use lazswap_taker::protocol2::Terms;
 use lazswap_taker::sign::Chain as Coin;
@@ -54,4 +54,37 @@ fn nothing_is_taken_before_prices_have_been_watched_without_a_gap() {
     gap.remove(6);
     assert!(worth(&t, &book(MID), &assets(), F, &gap, NOW).is_err());
     assert!(worth(&t, &book(MID), &assets(), F, &[], NOW).is_err());
+}
+
+#[test]
+fn a_two_percent_bargain_after_every_cost_is_taken() {
+    // Mike, 2026-12-05: TAKE_MARGIN 2% for more volume. On 3 XBT the fees and the exchange's
+    // withdrawal add about 1 point, so a listing ~3% better than the market is taken, ~2.5% is not.
+    let w = |t: &Terms| worth(t, &book(MID), &assets(), F, &watched(MID), NOW);
+    assert!(w(&buys_xbt(3 * SATS, MID * 1.031)).is_ok());
+    assert!(w(&buys_xbt(3 * SATS, MID * 1.025)).is_err());
+    assert!(w(&sells_xbt(3 * SATS, MID * 0.968)).is_ok());
+    assert!(w(&sells_xbt(3 * SATS, MID * 0.975)).is_err());
+}
+
+#[test]
+fn a_rebalance_is_taken_one_percent_better_than_the_market_after_its_own_fees() {
+    // Mike, 2026-12-05: listings that bring in the coin the bot is short of are taken "so long as
+    // the trade is good": 1% better than the worst mid of the window, after the lock and payout fees.
+    let r = |t: &Terms| rebalances(t, F, &watched(MID), NOW);
+    // Someone buys 3 XBT with BTC (the bot gets BTC): +2.6% is taken, +1.0% is not (fees bring it under 1%).
+    assert!(r(&buys_xbt(3 * SATS, MID * 1.026)).is_ok());
+    assert!(r(&buys_xbt(3 * SATS, MID * 1.010)).is_err());
+    assert!(r(&buys_xbt(3 * SATS, MID * 0.990)).is_err());
+    // Someone sells 3 XBT for BTC (the bot gets XBT): −2% is taken, −0.5% is not.
+    assert!(r(&sells_xbt(3 * SATS, MID * 0.980)).is_ok());
+    assert!(r(&sells_xbt(3 * SATS, MID * 0.995)).is_err());
+    // Judged by the worst mid of the window, as a trade is.
+    let mut mids = watched(MID);
+    mids.push((NOW, MID * 1.03));
+    assert!(rebalances(&buys_xbt(3 * SATS, MID * 1.026), F, &mids, NOW).is_err(), "the highest mid seen decides");
+    // And not at all without a full window.
+    assert!(rebalances(&buys_xbt(3 * SATS, MID * 1.10), F, &watched(MID)[6..], NOW).is_err());
+    // The same listing is not worth it as a round-trip trade: only a rebalance takes it.
+    assert!(worth(&buys_xbt(3 * SATS, MID * 1.026), &book(MID), &assets(), F, &watched(MID), NOW).is_err());
 }

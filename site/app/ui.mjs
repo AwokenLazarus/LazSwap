@@ -5,6 +5,7 @@ import { Chain, EXPLORERS } from "./chain.mjs";
 import { Flow, CONFIRMATIONS, FINAL, verifier } from "./flow.mjs";
 import qrcode from "./qrcode.mjs";
 import { startI18n, i18n } from "./i18n.mjs";
+import { drawSnapshot, loadMarket } from "./market.mjs";
 
 // Chinese for visitors who want it (browser, cookie, or a China IP), before anything is drawn.
 startI18n();
@@ -80,11 +81,16 @@ async function loadBoard() {
   const box = $("board");
   let listings;
   try { ({ listings } = await api("GET", "/api/listings")); } catch (e) { box.replaceChildren(el("p", { className: "out bad", textContent: `Could not load the listings: ${e.message}` })); return; }
-  if (!listings.length) { box.replaceChildren(el("p", { className: "lead", textContent: "No listings right now. Be the first: open the Sell tab." })); return; }
-  const mine = new Set((await flow.records()).map((r) => r.id));
   // What each side is worth in US dollars now (Mike, 2026-12-04): Bitcoin from mempool.space,
   // XBT through NonKYC's mid. Left out if the server has no price.
-  usdRate = await api("GET", "/api/price").then((p) => (p.btc_usd ? { btc: p.btc_usd, xbt: p.xbt_usd } : null), () => null);
+  const price = await api("GET", "/api/price").catch(() => null);
+  usdRate = price?.btc_usd ? { btc: price.btc_usd, xbt: price.xbt_usd } : null;
+  // The board's best price each way next to the exchange's, and the Market charts (Mike, 2026-12-05):
+  // drawn whether or not there are listings now (review 30).
+  drawSnapshot($("snapshot"), listings, price);
+  loadMarket($("activity"), api);
+  if (!listings.length) { box.replaceChildren(el("p", { className: "lead", textContent: "No listings right now. Be the first: open the Sell tab." })); return; }
+  const mine = new Set((await flow.records()).map((r) => r.id));
   const rows = listings.sort((a, b) => Number(b.funded) - Number(a.funded) || a.price - b.price).map((l) => {
     const t = l.terms;
     const state = l.status === "reserved" ? el("span", { className: "pill warn", textContent: "being taken" }) : l.funded ? el("span", { className: "pill good", textContent: "funded" }) : el("span", { className: "pill", textContent: "not funded yet" });
