@@ -35,6 +35,12 @@ async function environment(env) {
       const t = await r.json();
       return { bid: Number(t.bestBid), ask: Number(t.bestAsk), last: Number(t.lastPrice), source: "NonKYC" };
     },
+    // Bitcoin in US dollars, for showing listings' dollar value (mempool.space, public, no key).
+    usd: async () => {
+      const r = await fetch("https://mempool.space/api/v1/prices", { signal: AbortSignal.timeout(5000), cf: { cacheTtl: 120 } });
+      if (!r.ok) throw new Error(`usd HTTP ${r.status}`);
+      return Number((await r.json()).USD);
+    },
     mail: async (to, subject, text) => {
       if (!env.SMTP_TOKEN) throw new Error("mail is not set up");
       await sendMail({ host: env.SMTP_HOST, port: env.SMTP_PORT, user: env.SMTP_USER, token: env.SMTP_TOKEN, to, subject, text });

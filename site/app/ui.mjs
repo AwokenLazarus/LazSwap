@@ -78,25 +78,26 @@ async function loadBoard() {
   try { ({ listings } = await api("GET", "/api/listings")); } catch (e) { box.replaceChildren(el("p", { className: "out bad", textContent: `Could not load the listings: ${e.message}` })); return; }
   if (!listings.length) { box.replaceChildren(el("p", { className: "lead", textContent: "No listings right now. Be the first: open the Sell tab." })); return; }
   const mine = new Set((await flow.records()).map((r) => r.id));
-  // NonKYC's mid, for each listing's distance from the market (Mike, 2026-12-04).
-  const mid = await api("GET", "/api/price").then((p) => p.mid, () => null);
-  // Coloured for whoever takes it: paying more than the market for XBT, or getting less than
-  // the market for it, is the dear side.
-  const vsMarket = (t) => {
-    if (!mid) return "";
-    const d = (perXbt(t) / mid - 1) * 100;
-    const dear = t.chain_b === "xbt" ? d > 0 : d < 0;
-    return el("span", { className: `vs ${Math.abs(d) < 0.05 ? "" : dear ? "dear" : "cheap"}`, title: `NonKYC midpoint now: ${mid.toFixed(8)} BTC per XBT`, textContent: Math.abs(d) < 0.05 ? "at market" : `${d > 0 ? "+" : "−"}${Math.abs(d).toFixed(1)}% vs NonKYC` });
-  };
+  // What each side is worth in US dollars now (Mike, 2026-12-04): Bitcoin from mempool.space,
+  // XBT through NonKYC's mid. Left out if the server has no price.
+  usdRate = await api("GET", "/api/price").then((p) => (p.btc_usd ? { btc: p.btc_usd, xbt: p.xbt_usd } : null), () => null);
   const rows = listings.sort((a, b) => Number(b.funded) - Number(a.funded) || a.price - b.price).map((l) => {
     const t = l.terms;
     const state = l.status === "reserved" ? el("span", { className: "pill warn", textContent: "being taken" }) : l.funded ? el("span", { className: "pill good", textContent: "funded" }) : el("span", { className: "pill", textContent: "not funded yet" });
     const btn = el("button", { textContent: mine.has(l.id) ? "Yours" : "Take", disabled: mine.has(l.id) || l.status === "reserved" || !l.funded });
     btn.addEventListener("click", () => takeForm(l));
-    return el("tr", {}, el("td", {}, chip(t.chain_b), ` ${coins(t.amount_b)}`), el("td", {}, chip(t.chain_a), ` ${coins(t.amount_a)}`),
-      el("td", {}, `${perXbt(t).toFixed(8)} BTC per XBT `, el("br"), vsMarket(t)), el("td", {}, state), el("td", {}, btn));
+    return el("tr", {}, el("td", {}, chip(t.chain_b), ` ${coins(t.amount_b)}`, usdOf(t.chain_b, t.amount_b)), el("td", {}, chip(t.chain_a), ` ${coins(t.amount_a)}`, usdOf(t.chain_a, t.amount_a)),
+      el("td", { textContent: `${perXbt(t).toFixed(8)} BTC per XBT` }), el("td", {}, state), el("td", {}, btn));
   });
   box.replaceChildren(el("table", {}, el("thead", {}, el("tr", {}, ...["You get", "You pay", "Price", "", ""].map((h) => el("th", { textContent: h })))), el("tbody", {}, ...rows)));
+}
+
+// Dollar value of an amount, as a small line under it ("≈ $1,234"), when a price is known.
+let usdRate = null;
+const usdFmt = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: v < 100 ? 2 : 0 }).format(v);
+function usdOf(chain, sats) {
+  if (!usdRate?.[chain]) return "";
+  return el("span", { className: "usd", title: `At ${usdFmt(usdRate.btc)} per BTC (mempool.space)${chain === "xbt" ? " and NonKYC's XBT/BTC midpoint" : ""}`, textContent: `≈ ${usdFmt((sats / 1e8) * usdRate[chain])}` });
 }
 
 // A listing's price in BTC per XBT, whichever way it goes.
@@ -117,9 +118,9 @@ function takeForm(l) {
   const form = el("form", { autocomplete: "off" },
     el("h3", { textContent: "Take this listing" }),
     el("div", { className: "trade" },
-      el("div", { className: "side" }, el("p", { className: "side-h", textContent: "You pay" }), el("p", { className: "big" }, chip(pay), ` ${coins(t.amount_a)}`)),
+      el("div", { className: "side" }, el("p", { className: "side-h", textContent: "You pay" }), el("p", { className: "big" }, chip(pay), ` ${coins(t.amount_a)}`), usdOf(pay, t.amount_a)),
       el("div", { className: "arrow", "aria-hidden": "true", textContent: "→" }),
-      el("div", { className: "side" }, el("p", { className: "side-h", textContent: "You get" }), el("p", { className: "big" }, chip(get), ` ${coins(t.amount_b)}`))),
+      el("div", { className: "side" }, el("p", { className: "side-h", textContent: "You get" }), el("p", { className: "big" }, chip(get), ` ${coins(t.amount_b)}`), usdOf(get, t.amount_b))),
     el("div", { className: "addr-grid" },
       addrField("refund", pay, `Your ${NAME[pay]} address`, `Your ${NAME[pay]} comes back here if the swap stops.`),
       addrField("receive", get, `Your ${NAME[get]} address`, `Your ${NAME[get]} arrives here.`)),

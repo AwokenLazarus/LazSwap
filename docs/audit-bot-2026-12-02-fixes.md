@@ -433,3 +433,12 @@ Not done: the coinjoin service (later work, research first).
 | (A, hardening) unbounded sweep | At most 20 coins a sweep; the rest the next time. |
 | (A, hardening) the scan button said it looked when the chain was unreadable | With the button (`force`), an unreadable chain is reported; the timer retries quietly. Test. |
 | (A, noted) no fee bump for a deposit twin sweep; nonstandard multi-output payments to a lock | Left as stated: the sweep is rebroadcast as signed; a payment with two outputs to the same lock is not refunded automatically. |
+
+## Dollar values on the board (Mike, 2026-12-04), after both GREEN on `d371506` (deployed)
+
+Mike: instead of "+x% vs NonKYC", show what each side is worth in dollars.
+
+| Change | Detail |
+|---|---|
+| Server | `GET /api/price` adds `btc_usd` (mempool.space `/api/v1/prices`, Worker fetch cached 120 s, 5 s timeout), `xbt_usd` (= `btc_usd` × NonKYC mid) and `usd_source`. A failed or absurd USD price (outside 1,000–10,000,000) leaves them `null`; the market price still comes. Display only: no swap, quote or bot decision uses it. Test. |
+| Page | Each listing shows "≈ $" under "You get" and "You pay"; the take form shows it under both big amounts. The "% vs NonKYC" tag is gone. Without a USD price nothing is shown. |

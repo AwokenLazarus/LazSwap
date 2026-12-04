@@ -1583,3 +1583,19 @@ test("a Bitcoin payment spending a coin the XBT chain also has is refused, and a
   env2.chains.xbt.tx = async () => { throw new Error("down"); };
   await assert.rejects(post(env2, `/api/listings/${two.id}/take`, t2.request), (e) => e.status === 503);
 });
+
+test("the price carries dollar values when the USD price can be had, and none when it cannot", async () => {
+  const env = world();
+  env.price = async () => ({ bid: 0.0027, ask: 0.0029, last: 0.0028, source: "NonKYC" });
+  env.usd = async () => 50_000;
+  const p = await get(env, "/api/price");
+  assert.equal(p.btc_usd, 50_000);
+  assert.ok(Math.abs(p.xbt_usd - 50_000 * 0.0028) < 1e-9);
+  env.usd = async () => { throw new Error("down"); };
+  const q = await get(env, "/api/price");
+  assert.equal(q.btc_usd, null);
+  assert.equal(q.xbt_usd, null);
+  assert.equal(q.mid, 0.0028, "the market price still comes");
+  env.usd = async () => 3; // nonsense is not shown
+  assert.equal((await get(env, "/api/price")).btc_usd, null);
+});

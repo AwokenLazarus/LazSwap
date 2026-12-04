@@ -504,7 +504,14 @@ export async function handle(env, method, path, body, ip = "local", token = null
     try { p = env.price ? await env.price() : null; } catch { p = null; }
     const ok = (v) => Number.isFinite(v) && v > 0 && v < 1;
     if (!p || !ok(p.bid) || !ok(p.ask) || p.ask < p.bid) throw new HttpError(503, "no market price right now");
-    return { pair: "XBT/BTC", bid: p.bid, ask: p.ask, mid: (p.bid + p.ask) / 2, last: ok(p.last) ? p.last : null, source: p.source, at: env.now() };
+    const mid = (p.bid + p.ask) / 2;
+    // Dollar values for the board (Mike, 2026-12-04): Bitcoin in USD from mempool.space, XBT
+    // through NonKYC's mid. Shown only; no swap depends on it. Left out if it cannot be had.
+    let usd = null;
+    try { usd = env.usd ? await env.usd() : null; } catch { usd = null; }
+    const usdOk = Number.isFinite(usd) && usd > 1000 && usd < 10_000_000;
+    return { pair: "XBT/BTC", bid: p.bid, ask: p.ask, mid, last: ok(p.last) ? p.last : null, source: p.source, at: env.now(),
+      btc_usd: usdOk ? usd : null, xbt_usd: usdOk ? usd * mid : null, usd_source: usdOk ? "mempool.space" : null };
   }
   // The bot asks for a person: mailed to LazSwap's own address, a few a day.
   if (parts.length === 2 && parts[0] === "operator" && parts[1] === "alert" && method === "POST") {
