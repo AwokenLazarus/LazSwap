@@ -122,6 +122,31 @@ async function gate(env, operator) {
   if (!env.operatorHash || !(await authed(operator, env.operatorHash))) throw new HttpError(403, "LazSwap is not open yet");
 }
 
+// The key limits count an address by: an IPv4 address as it is; an IPv6 address by its first 56
+// bits, written out in full first (deep review, 2026-12-05: cut from the compressed text, "::"
+// let host bits into the key, and one /64 had thousands of separate allowances).
+export function ipKey(raw) {
+  if (!raw.includes(":")) return raw;
+  const [head, tail = ""] = raw.split("%")[0].split("::");
+  const h = head ? head.split(":") : [], t = tail ? tail.split(":") : [];
+  const groups = raw.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+  if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return raw;
+  const full = groups.map((g) => g.toLowerCase().padStart(4, "0"));
+  return `${full[0]}:${full[1]}:${full[2]}:${full[3].slice(0, 2)}`;
+}
+
+// Every mail to a visitor's address goes through here (deep review, 2026-12-05): a listing or a
+// take names any address its maker likes, so each address gets a few mails a day whatever asks,
+// and all of them together stay within what the sending account can carry. The address is counted
+// without its "+tag" and in lower case; the bot's alerts to LazSwap's own address are separate.
+export const MAIL_PER_ADDRESS = 8, MAIL_PER_DAY = 400;
+async function mailTo(env, to, subject, text) {
+  const [name, domain] = String(to).toLowerCase().split("@");
+  await limit(env, `mail-to/${name.split("+")[0]}@${domain}`, MAIL_PER_ADDRESS, 86400);
+  await limit(env, "mail-all", MAIL_PER_DAY, 86400);
+  return env.mail(to, subject, text);
+}
+
 async function limit(env, key, max, windowSecs) {
   if ((await env.store.bump(key, windowSecs, env.now())) > max) throw new HttpError(429, "too many requests, try later");
 }
@@ -162,7 +187,9 @@ async function createListing(env, body, ip, operator = null) {
   if (!Number.isSafeInteger(body.deposit_sats) || body.deposit_sats < terms.amount_b) throw bad("deposit_sats");
   const email = emailOf(body);
   const now = env.now();
-  if ((await env.store.list("listing", ["unfunded"], MAX_UNFUNDED)).length >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
+  // The bot's pinned wallets are not held to this count: their listings open at once, and a crowd
+  // of empty listings must not keep the bot's off the board (deep review, 2026-12-05).
+  if (!botWallet && (await env.store.list("listing", ["unfunded"], MAX_UNFUNDED)).length >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   const ttl = body.ttl == null ? LISTING_TTL : body.ttl;
   if (!Number.isSafeInteger(ttl) || ttl < MIN_TTL || ttl > LISTING_TTL) throw bad("ttl");
   // The bot names its listing itself and saves that before asking, so that a lost answer or a
@@ -221,7 +248,7 @@ async function createListing(env, body, ip, operator = null) {
   // takes both over once the grace has passed (above, and `takePlace`). Undoing them here took
   // separate reads and deletes, which could race a listing of the same id being made by another
   // request and remove what it had just written (reviews 54e and 54g).
-  const made = await env.store.claim("listing", id, "unfunded", doc, { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED });
+  const made = await env.store.claim("listing", id, "unfunded", doc, botWallet ? null : { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED });
   if (!made) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   if (email) await env.store.put("email", id, "kept", { updated: now, email });
   // A deposit already confirmed (the bot's wallet, a seller's coins already there) puts the listing
@@ -249,7 +276,12 @@ async function getListing(env, id) {
 async function save(env, l, status, from = null, cap = null) {
   l.status = status;
   l.updated = env.now();
-  const ok = await env.store.put("listing", l.id, status, l, from ? from.split(",") : null, cap);
+  // A conditional write also needs the listing to be the very copy that was read (its `rev`): two
+  // holds at once, or a take that spent seconds reading the chain, must not both succeed on one
+  // status and the later write bury the earlier (deep review, 2026-12-05).
+  const rev = from ? l.rev || 0 : null;
+  if (from) l.rev = rev + 1;
+  const ok = await env.store.put("listing", l.id, status, l, from ? from.split(",") : null, cap, rev);
   if (ok === false) {
     // Refused either because the listing changed or because the cap was full: say which.
     if (cap && (await env.store.list(cap.kind, cap.statuses, cap.max)).length >= cap.max) throw new HttpError(503, BUSY);
@@ -398,7 +430,7 @@ async function mailBackup(env, body, ip) {
   await limit(env, `backup-to/${email.toLowerCase()}`, 6, 86400);
   const lines = blob.match(/.{1,76}/g).join("\n");
   const text = `Your LazSwap backup, encrypted in your browser with the passphrase you chose. LazSwap cannot read it and does not keep a copy.\n\nTo restore: open https://swap.lazarus-xbt.xyz/ , go to My swaps, choose "Restore from emailed backup", paste everything between the two lines below, and enter your passphrase.\n\n-----BEGIN LAZSWAP BACKUP-----\n${lines}\n-----END LAZSWAP BACKUP-----\n\nKeep this email until your swaps are finished. LazSwap never asks for keys, seed words or payments by email.`;
-  await env.mail(email, "Your encrypted LazSwap backup", text);
+  await mailTo(env, email, "Your encrypted LazSwap backup", text);
   return {};
 }
 
@@ -412,7 +444,7 @@ async function notifySeller(env, l) {
   const hours = Math.max(0, Math.floor((l.swap.refund_a_time - 20 * 3600 - env.now()) / 3600));
   const refundIn = Math.max(0, Math.round((l.swap.refund_a_time - env.now()) / 3600));
   const text = `Someone has taken your LazSwap listing and paid for it.\n\nOpen LazSwap in the browser you made the listing with, within the next ${hours} hours, to complete it:\nhttps://swap.lazarus-xbt.xyz/\n\nThe buyer's payment: ${txUrl(l.terms.chain_a, l.swap.lock_a_txid)}\n\nListing ${l.id}. If you do nothing, the buyer is refunded after ${refundIn} hours and your deposit stays yours.\n\nLazSwap never asks for keys, seed words or payments by email.`;
-  try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+  try { await mailTo(env, e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // The deposit arrived and confirmed but is short, and the seller is not on the page to finish it:
@@ -423,7 +455,7 @@ export async function notifyShort(env, l) {
   await env.store.put("email", l.id, "kept", { ...e, short_sent: env.now(), updated: env.now() });
   const ends = new Date(unfundedEnds(l) * 1000).toISOString().slice(0, 16).replace("T", " ");
   const text = `Your LazSwap deposit has arrived and confirmed, but it is a little short of what the listing needs. This usually means your wallet took its network fee out of the amount you sent.\n\nOpen LazSwap in the browser you made the listing with, and go to "My swaps":\nhttps://swap.lazarus-xbt.xyz/\n\nIf the deposit is only slightly short, the page makes the listing again at the size the deposit covers, at the same price, by itself. Otherwise it shows exactly how much more to send to the same address.\n\nIf nothing more happens, the listing ends at ${ends} UTC. Your coins stay at the deposit address, and only you can take them back.\n\nListing ${l.id}.`;
-  try { await env.mail(e.email, "Your LazSwap listing needs one more step", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+  try { await mailTo(env, e.email, "Your LazSwap listing needs one more step", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // The buyer's turn: the seller has locked, and the buyer's page has a few hours to collect.
@@ -433,7 +465,7 @@ async function notifyTaker(env, l) {
   await env.store.delete("email", takerMail(l.id));
   const c = l.terms.chain_b, need = CONFIRMATIONS[c];
   const text = `The seller has sent their lock for your LazSwap swap. It is confirming now: your page collects your coins by itself once it has ${need} confirmations (about ${need * BLOCK_MIN[c]} minutes). There is no button to press.\n\nOpen LazSwap in the browser you took the listing with, and keep it open, within the next 5 hours:\nhttps://swap.lazarus-xbt.xyz/\n\nThe seller's lock: ${txUrl(c, l.swap.lock_b_txid)}\n\nListing ${l.id}. If your page does not collect in time, the seller's coins return to the seller and your payment returns to you after its waiting time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
-  try { await env.mail(e.email, "The seller has locked: your LazSwap swap", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+  try { await mailTo(env, e.email, "The seller has locked: your LazSwap swap", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // Either party reads the swap's messages with its token.
@@ -490,6 +522,10 @@ async function leaveRefund(env, body, ip) {
     if (env.swap({ op: "spend_kind", chain, lock_tx: seen.hex, script: lock.script, kt: lock.kt, ks: lock.ks, owner: lock.owner, seen: tx }).kind !== "refund") throw new Error("not a refund");
     info = env.swap({ op: "tx_info", tx });
   } catch (e) { throw bad(`refund: ${e.message}`); }
+  // A refund's time is a clock time no further off than any swap's could be (deep review,
+  // 2026-12-05): one dated years ahead would hold one of the places for good.
+  if (!(info.lock_time > 500_000_000 && info.lock_time <= env.now() + 52 * 3600)) throw bad("refund: its time is not one a swap could have");
+  if (info.inputs.length !== 1) throw bad("refund: one input");
   lock.vout = info.inputs[0].vout;
   const spk = env.swap({ op: "p2wsh", script: lock.script }).script;
   const key = `x-${info.txid.slice(0, 24)}`;
@@ -536,7 +572,7 @@ async function notifyDeclined(env, l) {
   if (!e) return;
   await env.store.delete("email", takerMail(l.id));
   const text = `The seller of LazSwap listing ${l.id} could not take your payment and has signed it straight back to you.\n\nYour payment: ${txUrl(l.terms.chain_a, l.declines?.at(-1)?.lock_a_txid)}\n\nOpen LazSwap in the browser you took the listing with, and your page sends your coins back to your refund address at once:\nhttps://swap.lazarus-xbt.xyz/\n\nIf you do nothing, your payment still comes back by itself at its refund time.\n\nLazSwap never asks for keys, seed words or payments by email.`;
-  try { await env.mail(e.email, "Your LazSwap payment is coming back", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+  try { await mailTo(env, e.email, "Your LazSwap payment is coming back", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
 // The seller's page found the take wanting. The listing opens again.

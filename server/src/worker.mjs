@@ -3,8 +3,13 @@ import { boardHtml } from "./board.mjs";
 import wasm from "../../web/lazswap.wasm";
 import { loadSwap } from "../../web/lazswap.mjs";
 import { Chain, EXPLORERS, TIP_TTL_MS } from "../../web/chain.mjs";
+
+// An explorer that accepts a connection and then says nothing is given up on after this long. The
+// page waits 15 s; the watchtower asks many questions in one run, and with one slow explorer of
+// three every one of them waited the whole time though two had answered (deep review, 2026-12-05).
+const EXPLORER_TIMEOUT_MS = 5000;
 import { D1Store } from "./store.mjs";
-import { handle, HttpError, MAX_BODY, BETA_CAP } from "./api.mjs";
+import { handle, HttpError, MAX_BODY, BETA_CAP, ipKey } from "./api.mjs";
 import { watch } from "./watch.mjs";
 import { sendMail } from "./smtp.mjs";
 import { readLimited } from "./body.mjs";
@@ -18,7 +23,7 @@ async function environment(env) {
   return {
     store: new D1Store(env.DB),
     swap,
-    chains: { btc: new Chain(EXPLORERS.btc, { verifySpend, tipTtlMs: TIP_TTL_MS }), xbt: new Chain(EXPLORERS.xbt, { verifySpend, tipTtlMs: TIP_TTL_MS }) },
+    chains: { btc: new Chain(EXPLORERS.btc, { verifySpend, tipTtlMs: TIP_TTL_MS, timeoutMs: EXPLORER_TIMEOUT_MS }), xbt: new Chain(EXPLORERS.xbt, { verifySpend, tipTtlMs: TIP_TTL_MS, timeoutMs: EXPLORER_TIMEOUT_MS }) },
     now: () => Math.floor(Date.now() / 1000),
     network: "main",
     open: env.OPEN === "1",
@@ -97,8 +102,8 @@ export default {
     }
     try {
       const raw = request.headers.get("cf-connecting-ip") || "unknown";
-      // One IPv6 customer has a whole /64: limits count by that, not by the single address.
-      const ip = raw.includes(":") ? raw.split(":").slice(0, 4).join(":") : raw;
+      // One IPv6 customer has a whole /56 or more: limits count by that, not by the single address.
+      const ip = ipKey(raw);
       if (env.API_LIMIT && !(await env.API_LIMIT.limit({ key: ip })).success) throw new HttpError(429, "too many requests, try later");
       if (!["GET", "POST"].includes(request.method)) throw new HttpError(405, "method not allowed");
       let body = null;

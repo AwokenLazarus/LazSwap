@@ -487,7 +487,7 @@ function card(r) {
   // seller on two devices, or restoring an older backup, could otherwise lock for a payment it
   // had signed back (audit 2026-12-02, C3). flow.decline stays for when that is guarded.
   // A listing made again at its deposit's size offers nothing: its coins back the new one.
-  if (r.role === "seller" && !["taken", "locking", "locked", "relisted"].includes(r.phase) && !r.relist) {
+  if (r.role === "seller" && !["taken", "locking", "locked", "relisted"].includes(r.phase) && (!r.relist || !r.relist.posted)) {
     const b = el("button", { textContent: r.phase === "listed" ? "Cancel and take my deposit back" : "Take back what is at the deposit address" });
     b.addEventListener("click", async () => {
       b.disabled = true;
@@ -588,7 +588,12 @@ async function restore(data) {
       await exclusive(r.id, async () => {
         const have = await store.get(`swap/${r.id}`);
         if (have && have.role !== r.role) throw new Error(`this browser already has the other side of swap ${r.id}`);
-        if (!have || (have.updated || 0) < (r.updated || 0)) await store.set(`swap/${r.id}`, r);
+        // A record this browser has taken further than the backup's is never written over (deep
+        // review, 2026-12-05): "updated" moves with every look, so a copy still waiting could be
+        // newer than the one that has already locked or claimed, and restoring it would lose the
+        // lock, the refund and the keys' state.
+        const further = have && ["lock_b_tx", "refund_tx", "finisher", "claim_txs", "claim_sent", "lock_a_txid", "relist"].some((k) => have[k] && !r[k]);
+        if (!have || (!further && (have.updated || 0) < (r.updated || 0))) await store.set(`swap/${r.id}`, r);
       });
     }
     status(`Restored ${data.records.length} swaps.`);

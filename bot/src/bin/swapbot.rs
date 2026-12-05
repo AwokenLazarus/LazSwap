@@ -970,7 +970,13 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                         None => why_not = Some("warming up: not enough recent prices yet".into()),
                     }
                 }
-                Err(e) => why_not = Some(format!("no quote: {e}")),
+                Err(e) => {
+                    // No quote for want of coins or of book: the price is still watched (deep review).
+                    if let Some(s) = price::watch_sample(side, size, b.mid, fees, &cfg) {
+                        price::keep_watching(saved.history.entry(slot_name.clone()).or_default(), t, s, WINDOW);
+                    }
+                    why_not = Some(format!("no quote: {e}"))
+                }
             }
         }
         // Limits: the loss pause, the per-swap cap and stock share (limits.rs), and the day's

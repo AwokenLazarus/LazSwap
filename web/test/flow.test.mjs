@@ -2107,3 +2107,56 @@ test("a top-up still confirming that will leave the deposit only a little short 
   assert.notEqual(next.id, s.id);
   assert.match(next.note, /^Made again from your deposit/);
 });
+
+test("a smaller listing the server refuses for good does not trap the deposit: withdraw drops the plan and sweeps", async () => {
+  // Deep review, 2026-12-05.
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  w.pay("btc", s.deposit_address, s.deposit_sats - 575);
+  w.ledgers.btc.mine();
+  // The server refuses every new listing (not open, a full queue, ...).
+  const real = seller.api.bind(seller);
+  seller.api = async (method, path, body, token) => {
+    if (method === "POST" && path === "/api/listings") throw Object.assign(new Error("not open yet"), { status: 403 });
+    return real(method, path, body, token);
+  };
+  await assert.rejects(seller.sellerStep(s), /not open yet/);
+  s = await seller.store.get(`swap/${s.id}`);
+  assert.ok(s.relist && !s.relist.posted, "the plan is saved, the new listing was never made");
+  // The server unreachable settles nothing: the plan stays.
+  seller.api = async (method, path, body, token) => {
+    if (method === "POST" && path === "/api/listings") throw new Error("connection lost");
+    return real(method, path, body, token);
+  };
+  await assert.rejects(seller.withdraw(s), /not settled yet/);
+  assert.ok((await seller.store.get(`swap/${s.id}`)).relist);
+  // Nor does a server fault (the listing may have been stored before it), nor the answers that
+  // mean another post of this proof is still being written (review 56).
+  for (const [status, text] of [[500, "internal error"], [409, "this listing is being made by another request, try again"], [409, "this listing's key was used before: make a new listing"]]) {
+    seller.api = async (method, path, body, token) => {
+      if (method === "POST" && path === "/api/listings") throw Object.assign(new Error(text), { status });
+      return real(method, path, body, token);
+    };
+    await assert.rejects(seller.withdraw(await seller.store.get(`swap/${s.id}`)), /not settled yet/, text);
+    const kept = await seller.store.get(`swap/${s.id}`);
+    assert.ok(kept.relist && kept.phase === "listed" && !kept.withdraw_txid, text);
+  }
+  // A failure of the old listing's cancel is not a refusal of the new one either.
+  seller.api = async (method, path, body, token) => {
+    if (method === "POST" && path.endsWith("/cancel")) throw Object.assign(new Error("forbidden"), { status: 403 });
+    return real(method, path, body, token);
+  };
+  await assert.rejects(seller.withdraw(await seller.store.get(`swap/${s.id}`)), /not settled yet/);
+  assert.ok((await seller.store.get(`swap/${s.id}`)).relist);
+  // Refused for good: the plan goes and the deposit comes back.
+  seller.api = async (method, path, body, token) => {
+    if (method === "POST" && path === "/api/listings") throw Object.assign(new Error("not open yet"), { status: 403 });
+    return real(method, path, body, token);
+  };
+  s = await seller.withdraw(await seller.store.get(`swap/${s.id}`));
+  assert.equal(s.relist, undefined);
+  assert.ok(s.withdraw_txid, "swept");
+  w.ledgers.btc.mine(2);
+  assert.ok(w.ledgers.btc.received(addr(2).address) > 800_000);
+});

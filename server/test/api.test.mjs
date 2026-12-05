@@ -1629,7 +1629,8 @@ test("the board labels the Lazarus bot's own listings and leaves every other lis
   assert.equal(board.find((l) => l.id === mine).bot, true);
   assert.equal(board.find((l) => l.id === other).bot, false);
   assert.equal((await get(env, `/api/listings/${mine}`)).bot, true);
-  assert.deepEqual(await env.store.get("listing", other), before, "nothing stored changes");
+  const bare = ({ rev, updated, ...rest }) => rest; // the watchtower's own look counts a revision
+  assert.deepEqual(bare(await env.store.get("listing", other)), bare(before), "nothing stored changes");
 });
 
 test("the market view shows price history and finished swaps as amounts and times only", async () => {
@@ -1908,4 +1909,42 @@ test("two posts of one named bot listing at once: the one that loses leaves the 
   assert.ok(places.includes(id), "the listing keeps a place");
   // And the proof cannot open a second listing under another name.
   await assert.rejects(handle(env, "POST", "/api/listings", { ...body, id: "0123456789abcdef03" }, "a", null, "p".repeat(40)), (e) => e.status === 409 && e.message.includes(id));
+});
+
+test("two holds at once: one buyer gets the listing, the other is told to try again", async () => {
+  // Deep review, 2026-12-05: both were answered with a hold, and both would have paid.
+  const env = world();
+  const { id } = await list(env, null, 21);
+  const hold = async (who) => post(env, `/api/listings/${id}/reserve`, { auth_hash: await sha(who) });
+  const both = await Promise.allSettled([hold("one"), hold("two")]);
+  assert.equal(both.filter((r) => r.status === "fulfilled").length, 1, both.map((r) => r.reason?.message).join("; "));
+  assert.ok(both.some((r) => r.status === "rejected" && r.reason.status === 409));
+  // A write made from an older copy does not land over a newer one of the same status.
+  const stale = await env.store.get("listing", id);
+  assert.equal(await env.store.put("listing", id, "reserved", { ...stale, reserved_by: "x" }, ["reserved"], null, (stale.rev || 0) - 1), false);
+  assert.equal(await env.store.put("listing", id, "reserved", stale, ["reserved"], null, stale.rev || 0), true);
+});
+
+test("mail to one address is capped a day, whatever asks for it", async () => {
+  // Deep review, 2026-12-05.
+  const { MAIL_PER_ADDRESS } = await import("../src/api.mjs");
+  const env = world();
+  const sent = [];
+  env.mail = async (to) => { sent.push(to); };
+  const blob = "LAZSWAP-BACKUP-1:QUJD:QUJD:QUJD";
+  let refused = 0;
+  for (let i = 0; i < MAIL_PER_ADDRESS + 3; i++) {
+    env.clock += 1;
+    await handle(env, "POST", "/api/backup", { email: `Victim+${i}@example.org`, backup: blob }, `ip${i}`).catch((e) => { if (e.status === 429) refused++; else throw e; });
+  }
+  assert.ok(sent.length <= MAIL_PER_ADDRESS, `${sent.length} sent`);
+  assert.ok(refused >= 3);
+});
+
+test("limits count an IPv6 address by its /56, written out in full", async () => {
+  const { ipKey } = await import("../src/api.mjs");
+  assert.equal(ipKey("203.0.113.9"), "203.0.113.9");
+  assert.equal(ipKey("2001:db8::1:2:3:4"), ipKey("2001:db8:0:0:9:9:9:9"), "host bits are not in the key");
+  assert.equal(ipKey("2001:db8:aa:bb12:1::1"), ipKey("2001:db8:aa:bbff::7"), "one /56");
+  assert.notEqual(ipKey("2001:db8:aa:bb12::1"), ipKey("2001:db8:aa:cc12::1"));
 });

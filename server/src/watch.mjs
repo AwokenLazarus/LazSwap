@@ -86,7 +86,8 @@ export async function watch(env) {
   const report = { locked: 0, done: 0, refunds: 0, funded: 0, errors: [] };
   const guard = async (what, fn) => { try { return await fn(); } catch (e) { report.errors.push(`${what}: ${String(e.message).slice(0, 120)}`); } };
   // Written only if the listing is still in the status it was read in.
-  const put = (l, status, from) => { l.updated = now; l.status = status; return env.store.put("listing", l.id, status, l, [from]); };
+  // ... and still the copy that was read (its `rev`): a hold, a take or a reject made meanwhile wins.
+  const put = (l, status, from) => { const rev = l.rev || 0; l.rev = rev + 1; l.updated = now; l.status = status; return env.store.put("listing", l.id, status, l, [from], null, rev); };
 
   for (const l of await env.store.oldest("listing", ["locked", "abandoned"], PER_RUN)) {
     report.locked++;

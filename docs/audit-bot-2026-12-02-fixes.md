@@ -721,3 +721,21 @@ The `ks` rule's recovery: a key whose listing exists, in any status, is answered
 | Page: a listing id from the server was trusted | `newId`: right shape, and not one this browser already has a record for (`list` and `shrink`) |
 | Page: payments to a buyer's lock address beyond the swap's own were signed for only in phase `pay` and sent back only with the swap's own refund | `strayStep`, run with the twin scan in every phase, finished ones included: signs a refund for each, sends them from the refund time on, marks them done when spent; a note on the card |
 | An address's coins could not be read while explorers disagreed about unconfirmed ones | `utxos` agrees on the confirmed coins only |
+
+### Review 55 and 55c (both GREEN at `2857b52`; deployed as v0.2.13-beta)
+
+The buyer's fee check uses `top_claim_rate`, what the dearest claim actually built pays. `utxos` returns every unconfirmed coin any explorer reports.
+
+## Deep review, round 56
+
+| Finding | Fix |
+|---|---|
+| Server: conditional writes compared the status only. Two holds at once both succeeded; a take that spent seconds on the chain, or the watchtower, could bury a newer write of the same status | Every conditional listing write also carries the `rev` it read (`store.put(…, rev)`: `COALESCE(json_extract(body,'$.rev'),0) = ?`); `save` and the watchtower's `put` pass it and add one |
+| Server: mail to any address, with no cap, through a listing's or a take's address | `mailTo`: 8 a day per address (lower case, without `+tag`), 400 a day in all; the bot's alerts are apart |
+| Server: `/api/refunds` took a refund dated years ahead, which then held a place for good | Its time must be a clock time within 52 hours; one input |
+| Server: IPv6 limits were cut from the compressed text | `ipKey`: written out in full, keyed by /56 |
+| Server: one explorer that connects and says nothing made every question of a watchtower run wait 15 s | The server's explorer timeout is 5 s (the page keeps 15 s) |
+| Server: a full queue of unfunded listings kept the bot's listings off the board | The pinned wallets are outside the unfunded count |
+| Bot: a slot with no quote for a round (coins unconfirmed, a thin book) lost its price record and then waited a whole new window | `price::watch_sample` and `keep_watching`: in such a round the slot records what it would ask or give at the full skew; a real gap in prices still starts the window again |
+| Page: a smaller listing that the server refuses left the deposit with no way out | `withdraw` tries the post once more; refused with an answer, the plan is dropped and the deposit swept; unreachable, nothing changes. The button shows while the plan is unposted |
+| Page: restoring a backup could put an older copy over a record that had gone further | A record holding a lock, refund, finisher, claims or a relist the backup's copy lacks is kept |

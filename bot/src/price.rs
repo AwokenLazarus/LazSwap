@@ -431,6 +431,45 @@ pub fn quote(side: Side, size: u64, book: &Book, assets: &Assets, fees: Fees, st
     }
 }
 
+/// What the wallets would ask (selling XBT) or give (buying) for `size` at this mid if they could
+/// absorb it, at the full stock skew: the amount `worst_over` watches. Recorded for a slot in a
+/// round where it has no quote for want of coins or of book, so that its price record goes on (deep
+/// review, 2026-12-05: every such round emptied the record, and the slot then waited out a whole
+/// new window after the coins were back, though prices had been read all along). The full skew is
+/// the worst a real quote could have been for whoever takes it, so the sample can only make the
+/// next listing dearer for them, never cheaper.
+pub fn watch_sample(side: Side, size: u64, mid: f64, fees: Fees, cfg: &Config) -> Option<u64> {
+    if size == 0 || !(mid.is_finite() && mid > 0.0) {
+        return None;
+    }
+    let margin = 1.0 + cfg.absorb_margin + cfg.skew;
+    let top = cfg.guard_bump.max(1);
+    match side {
+        Side::SellXbt => {
+            let cost = (size + vb(fees.xbt, VB_LOCK)) as f64 * mid;
+            Some((((cost + vb(fees.btc, VB_PAYOUT) as f64) * margin).ceil() as u64).max(cost.ceil() as u64 + vb(fees.btc * top, VB_PAYOUT)))
+        }
+        Side::BuyXbt => {
+            let net = |bump: u64| (size.saturating_sub(vb(fees.xbt * bump, VB_PAYOUT))) as f64 * mid - vb(fees.btc, VB_LOCK) as f64;
+            let give = (net(1) / margin).floor().min(net(top).floor());
+            (give >= 1.0).then_some(give as u64)
+        }
+    }
+}
+
+/// Adds a sample to a slot's record without asking for a quote (see [`watch_sample`]); the window
+/// and gap rules are `worst_over`'s.
+pub fn keep_watching(history: &mut Vec<(u64, u64)>, now: u64, sample: u64, window: u64) {
+    history.push((now, sample));
+    if let Some(edge) = history.iter().rposition(|(at, _)| at + window < now) {
+        history.drain(..edge);
+    }
+    let gap = (window / 3).max(1);
+    if let Some(cut) = history.windows(2).rposition(|w| w[1].0.saturating_sub(w[0].0) > gap) {
+        history.drain(..=cut);
+    }
+}
+
 /// Recent quotes for one standing offer, and the one worst for the bot among them: the most BTC
 /// asked when it sells XBT, the least BTC given when it buys. A price someone props up on the
 /// exchange with orders they can cancel must then stay there, open to be filled, for the whole

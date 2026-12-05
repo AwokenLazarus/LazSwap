@@ -10,9 +10,13 @@ export class MemoryStore {
   // documents of that kind have those statuses: checked in the same step as the write, so that
   // requests arriving together cannot all see room (audit 2026-12-02 re-check, H6 and M1).
   #full(cap) { return cap && [...this.docs.values()].filter((d) => d.kind === cap.kind && cap.statuses.includes(d.status)).length >= cap.max; }
-  async put(kind, id, status, doc, from = null, cap = null) {
+  // `rev`, when given, is the stored document's `rev` as the caller read it (0 if it had none):
+  // the write happens only if it is still that, so a write based on an older copy never lands
+  // over a newer one, even when the status is the same (deep review, 2026-12-05).
+  async put(kind, id, status, doc, from = null, cap = null, rev = null) {
     const have = this.docs.get(`${kind}/${id}`);
     if (from && !(have && from.includes(have.status))) return false;
+    if (rev != null && !(have && (have.rev || 0) === rev)) return false;
     if (this.#full(cap)) return false;
     this.docs.set(`${kind}/${id}`, structuredClone({ ...doc, id, kind, status, updated: doc.updated }));
     return true;
@@ -54,15 +58,17 @@ export class D1Store {
     const row = await this.db.prepare("SELECT body FROM docs WHERE kind = ? AND id = ?").bind(kind, id).first();
     return row ? JSON.parse(row.body) : null;
   }
-  async put(kind, id, status, doc, from = null, cap = null) {
+  async put(kind, id, status, doc, from = null, cap = null, rev = null) {
     const body = JSON.stringify({ ...doc, id, kind, status });
+    if (rev != null && !from) throw new Error("a write by revision needs `from`");
     // The count and the write are one statement: D1 runs one write at a time, so two requests
     // cannot both find the last place free.
     const room = cap ? ` AND (SELECT COUNT(*) FROM docs WHERE kind = ? AND status IN (${cap.statuses.map(() => "?").join(",")})) < ?` : "";
     const roomArgs = cap ? [cap.kind, ...cap.statuses, cap.max] : [];
     if (from) {
       const marks = from.map(() => "?").join(",");
-      const r = await this.db.prepare(`UPDATE docs SET status = ?, updated = ?, body = ? WHERE kind = ? AND id = ? AND status IN (${marks})${room}`).bind(status, doc.updated, body, kind, id, ...from, ...roomArgs).run();
+      const same = rev != null ? " AND COALESCE(json_extract(body, '$.rev'), 0) = ?" : "";
+      const r = await this.db.prepare(`UPDATE docs SET status = ?, updated = ?, body = ? WHERE kind = ? AND id = ? AND status IN (${marks})${same}${room}`).bind(status, doc.updated, body, kind, id, ...from, ...(rev != null ? [rev] : []), ...roomArgs).run();
       return (r.meta?.changes ?? 0) > 0;
     }
     if (cap) throw new Error("a capped write needs `from` or claim()");

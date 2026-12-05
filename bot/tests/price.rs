@@ -250,3 +250,34 @@ fn the_loss_pause_counts_only_what_is_held_beyond_half_in_each_coin() {
     assert_eq!(beyond_target(9 * SATS, true, None, mid), 9 * SATS);
     assert_eq!(beyond_target(9 * SATS, true, held, 0.0), 9 * SATS);
 }
+
+#[test]
+fn a_slot_without_a_quote_keeps_its_price_record_and_lists_at_once_when_the_coins_are_back() {
+    // Deep review, 2026-12-05.
+    use lazswap_bot::price::{keep_watching, watch_sample, worst_over};
+    let cfg = Config::default();
+    let fees = Fees { btc: 2000, xbt: 2000 };
+    let (mid, size, window) = (0.003, SATS, 900u64);
+    let mut h: Vec<(u64, u64)> = Vec::new();
+    // Twenty minutes with no quote (coins unconfirmed, a thin book), prices read every 90 s.
+    let mut t = 1_000_000;
+    while t < 1_000_000 + 1200 {
+        keep_watching(&mut h, t, watch_sample(Side::SellXbt, size, mid, fees, &cfg).unwrap(), window);
+        t += 90;
+    }
+    // The coins are back: an absorbed quote, and no new wait.
+    let stock = Stock { have: 10 * SATS, target: 10 * SATS, committed: 0 };
+    let q = absorbed(Side::SellXbt, size, mid, fees, stock, &cfg).unwrap();
+    let listed = worst_over(&mut h, t, &q, window, window).expect("the window was watched throughout");
+    // Never cheaper for the taker than the real quote: the samples carry the full skew.
+    assert!(listed.amount_a >= q.amount_a);
+    assert!((listed.amount_a as f64) <= q.amount_a as f64 * (1.0 + cfg.skew + 0.001));
+    // Buying: the sample is the least the bot would give.
+    let s = watch_sample(Side::BuyXbt, size, mid, fees, &cfg).unwrap();
+    let qb = absorbed(Side::BuyXbt, size, mid, fees, Stock { have: 10_000_000, target: 3_000_000, committed: 0 }, &cfg).unwrap();
+    assert!(s <= qb.amount_b);
+    // A real gap (no price at all for over five minutes) still starts the window again.
+    let mut g = vec![(1_000_000u64, 1u64)];
+    keep_watching(&mut g, 1_000_400, 2, window);
+    assert_eq!(g, vec![(1_000_400, 2)]);
+}

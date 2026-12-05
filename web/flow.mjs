@@ -231,7 +231,9 @@ export class Flow {
       } catch (e) {
         // Posted before, its answer lost: the deposit already backs our new listing (its swap key).
         const other = /already backs listing ([0-9a-f]{18})/.exec(e.message || "")?.[1];
-        if (!other) throw e;
+        // Marked as the post's own answer, for `withdraw` to tell a refusal of the new listing
+        // from a failure anywhere else on the way.
+        if (!other) throw Object.assign(e, { relistPost: true });
         const o = await this.api("GET", `/api/listings/${other}`);
         if (o.listing?.ks !== r.made.listing.ks) throw e;
         id = other;
@@ -400,6 +402,31 @@ export class Flow {
   // whatever became of the listing, except while the coins are promised to a buyer.
   async withdraw(rec) {
     if (["taken", "locking", "locked"].includes(rec.phase)) throw new Error("a buyer has paid for this listing: it cannot be withdrawn now");
+    // A smaller listing was planned and never posted (deep review, 2026-12-05): one more try, and if
+    // the server refuses it for good the plan is dropped and the deposit comes back, rather than
+    // the coins sitting behind a listing that does not exist. A server that cannot be reached
+    // settles nothing: the listing may have been made with its answer lost.
+    if (rec.relist && !rec.relist.posted && rec.phase !== "relisted") {
+      try {
+        await this.shrink(rec);
+      } catch (e) {
+        // The plan is dropped only on proof (review 56, both reviewers): the new listing's post
+        // itself was refused in a way that says nothing was made (bad request, not allowed, too
+        // many), and the old listing is off the board. Anything else settles nothing and is tried
+        // again: no answer, a server fault (the listing may have been stored before it), and the
+        // answers that mean another post of this proof is still being written or its key is held.
+        const refused = e.relistPost === true && [400, 403, 429].includes(e.status);
+        if (!refused) throw new Error("the smaller listing is not settled yet (the server could not say it was not made): try again in a little while");
+        const old = await this.api("GET", `/api/listings/${rec.id}`);
+        if (!["cancelled", "expired"].includes(old.status)) throw new Error(`the listing is ${old.status} right now: try again in a little while`);
+        const kept = (await this.store.get(`swap/${rec.id}`)) || rec;
+        delete kept.relist;
+        if (kept.phase === "listed") kept.phase = "cancelled";
+        await this.save(this.note(kept, null, "The smaller listing could not be made. Taking the deposit back instead."));
+      }
+      rec = (await this.store.get(`swap/${rec.id}`)) || rec;
+      if (["taken", "locking", "locked"].includes(rec.phase)) throw new Error("a buyer has paid for this listing: it cannot be withdrawn now");
+    }
     // Its coins back the listing it was made again as: that one is the one to cancel.
     if (rec.phase === "relisted" || rec.relist) throw new Error("this listing was made again at the size of its deposit: use the new one in My swaps");
     if (rec.phase === "listed") {
