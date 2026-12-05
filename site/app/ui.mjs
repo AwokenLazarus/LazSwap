@@ -411,10 +411,18 @@ function card(r) {
   if (r.role === "taker" && r.phase === "pay") {
     if (r.pay_seen_txid) {
       c.append(el("p", { className: "seen" }, "✓ Payment seen on chain: ", txLink(t.chain_a, r.pay_seen_txid, "view it"), " · waiting for its first confirmation."));
+    } else if (Date.now() / 1000 > r.reserved_until) {
+      // The hold is over and nothing was seen: no address, amount or QR code is shown any more, so
+      // that nobody coming back to this page pays for a listing that may be gone (deep review).
+      c.append(el("div", { className: "notebox warn", textContent: "The hold on this listing has run out. Do not pay now: the listing may have been taken or changed. If you already paid, keep this page open; the payment is found by itself. Otherwise take the listing again from the board." }));
     } else {
       c.append(payBox(`Pay from your ${NAME[t.chain_a]} wallet${t.chain_a === "btc" ? " (it shows the coin as BTC)" : ""}, exactly this amount, to`, r.lock_a_address, r.amount, t.chain_a));
     }
-    c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}, and longer once your payment is seen. Pay in one payment of exactly this amount. If it is slow to confirm you may speed it up (replace-by-fee, or child-pays-for-parent from its change), as long as the faster version still pays exactly this amount to this address: the swap starts from whichever version confirms. Keep this page open until it says the seller has been told.` }));
+    if (r.pay_seen_txid || Date.now() / 1000 <= r.reserved_until) c.append(el("p", { className: "small", textContent: `Held for you until ${new Date(r.reserved_until * 1000).toLocaleTimeString()}, and longer once your payment is seen. Pay in one payment of exactly this amount. If it is slow to confirm you may speed it up (replace-by-fee, or child-pays-for-parent from its change), as long as the faster version still pays exactly this amount to this address: the swap starts from whichever version confirms. Keep this page open until it says the seller has been told.` }));
+  }
+  // A payment to the swap's address that is not the swap's own (deep review, 2026-12-05).
+  if (r.role === "taker" && r.extra_waiting > 0) {
+    c.append(el("div", { className: "notebox warn", textContent: "Another payment to this swap's address was found. It is not part of the swap. This page sends it back to your refund address once the refund time has passed: open this page again then." }));
   }
   // A collection sped up by a higher fee: one payment, though a wallet may list both versions.
   // Only when the version on chain is a later one, or none is seen yet and a later one was sent.

@@ -421,8 +421,16 @@ impl Chain {
         if let Some((step, confirmations)) = best {
             return Ok(Paid { txid: ladder[step].compute_txid(), confirmations, step, sent: None });
         }
-        let step = ladder_step_at(ladder.len(), now.saturating_sub(first_sent), refund_time.saturating_sub(now), after, all_before);
-        let sent = self.broadcast(&ladder[step]);
+        // The rung that is due by the clock. If every explorer refuses it for its fee (a full
+        // mempool takes nothing under its floor), the next one up is tried at once, as the page
+        // and the watchtower do (deep review, 2026-12-05). Explorers that cannot be reached at
+        // all are no reason to pay more.
+        let mut step = ladder_step_at(ladder.len(), now.saturating_sub(first_sent), refund_time.saturating_sub(now), after, all_before);
+        let mut sent = self.broadcast(&ladder[step]);
+        while sent.accepted == 0 && step + 1 < ladder.len() && sent.errors.iter().any(|e| e.to_lowercase().contains("fee")) {
+            step += 1;
+            sent = self.broadcast(&ladder[step]);
+        }
         Ok(Paid { txid: ladder[step].compute_txid(), confirmations: 0, step, sent: Some(sent) })
     }
 }

@@ -138,6 +138,8 @@ const EXACT = {
   "Send your coins to the deposit address to fund the listing.": "把你的币发送到存款地址，为挂单注资。", "That buyer's request is gone. Checking the listing.": "该买方的请求已失效，正在检查挂单。",
   "The buyer did not collect in time. Your refund has been sent and is confirming.": "买方没有及时领取。你的退款已发送，正在确认。", "The buyer did not collect. Your coins are back at your refund address.": "买方没有领取。你的币已退回到你的退款地址。",
   "The buyer was declined and their payment signed back to them. The listing is open again.": "已拒绝该买方，其付款已签名退回。挂单重新开放。",
+  "The hold on this listing has run out. Do not pay now: the listing may have been taken or changed. If you already paid, keep this page open; the payment is found by itself. Otherwise take the listing again from the board.": "这个挂单的保留时间已过。现在请不要付款：挂单可能已被别人接走或已更改。如果你已经付款，请保持本页面打开，系统会自动找到这笔付款。否则请从挂单列表重新接单。",
+  "Another payment to this swap's address was found. It is not part of the swap. This page sends it back to your refund address once the refund time has passed: open this page again then.": "发现了另一笔付到这个交换地址的付款。它不属于这次交换。退款时间过后，本页面会把它退回到你的退款地址：届时请再次打开本页面。",
   "The hold on this listing has run out. If you have not paid, do not pay now.": "这个挂单的保留时间已过。如果你还没付款，现在请不要付款。",
   "The lock was never published and its time has run out. Nothing left your deposit address; you can take it back.": "锁定交易从未广播且已超时。你的存款地址没有任何币转出，你可以取回。",
   "The seller declined and your payment has come back.": "卖方拒绝了，你的付款已退回。", "The seller declined. Sending your payment back now.": "卖方拒绝了，正在把你的付款退回。",

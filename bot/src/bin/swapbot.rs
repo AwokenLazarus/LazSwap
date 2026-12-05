@@ -603,6 +603,11 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 Ok(()) => {}
             }
         }
+        // A swap still open six hours past the buyer's refund time has gone wrong somewhere: a
+        // person looks (deep review, 2026-12-05: a loss was never noticed, in either role).
+        if !rec.phase.is_final() && rec.pay_deadline.is_some_and(|d| t > d as u64 + 6 * 3600) {
+            alert(ctx, &format!("swap {} is still {:?} six hours past the buyer's refund time: check both locks by hand", rec.id, rec.phase));
+        }
         let now_note = (rec.phase, rec.note.clone());
         if st.notes.get(&rec.id) != Some(&now_note) {
             log(format!("{} {:?}: {}", rec.id, rec.phase, rec.note));
@@ -623,6 +628,9 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             Err(e) => log(format!("purchase {} {:?}: {e}", p.id, p.phase)),
             Ok(()) => {}
         }
+        if !p.phase.is_final() && t > p.taker.refund_time() as u64 + 6 * 3600 {
+            alert(ctx, &format!("purchase {} is still {:?} six hours past its refund time: check both locks by hand", p.id, p.phase));
+        }
         let now_note = (Phase::Listed, format!("{:?}: {}", p.phase, p.note));
         if st.notes.get(&format!("take-{}", p.id)) != Some(&now_note) {
             log(format!("purchase {} {:?}: {}", p.id, p.phase, p.note));
@@ -642,9 +650,11 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
     };
     let cfg = Config::default();
     let http = Ureq::new(Duration::from_secs(20));
+    let cross_seen = std::cell::Cell::new(None::<f64>);
     let book = nonkyc::snapshot(&http).map_err(|e| e.to_string()).and_then(|(raw, market, assets)| {
         let b = price::read_book(&raw, &market, t, &cfg).map_err(|e| e.to_string())?;
         let cross = cross_mid(&http)?;
+        cross_seen.set(Some(cross));
         if (b.mid / cross - 1.0).abs() > CROSS_BAND {
             return Err(format!("XBT/BTC mid {:.8} is more than {}% from XBT/USDT over BTC/USDT ({cross:.8})", b.mid, CROSS_BAND * 100.0));
         }
@@ -1126,7 +1136,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 }
                 Err(_) => (0, 0),
             };
-            if let Err(e) = take_one(ctx, &takes, b, assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, need, saved.started, t, &mut board) {
+            if let Err(e) = take_one(ctx, &takes, b, cross_seen.get(), assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, need, saved.started, t, &mut board) {
                 log(format!("taking: {e}"));
             }
         }
@@ -1224,7 +1234,7 @@ struct BoardFirst {
 
 /// Takes the best listing on the board, if one is well worth taking and the limits allow it.
 #[allow(clippy::too_many_arguments)]
-fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), need: (u64, u64), started: u64, t: u64, seen: &mut BoardFirst) -> Result<(), Error> {
+fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, cross: Option<f64>, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), need: (u64, u64), started: u64, t: u64, seen: &mut BoardFirst) -> Result<(), Error> {
     // `seen` is the caller's, filled in as the board is read: a take that fails afterwards does
     // not lose what the board showed (review 42, Kimi).
     // One of our takes, made in the last hour, that brings in the coin the bot is short of, is
@@ -1266,7 +1276,7 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
         // (less than twice the shortfall), and is still clearly better than the market (Mike,
         // 2026-12-05).
         let short_of = if terms.chain_b == Coin::Xbt { need.0 } else { need.1 };
-        let rebalance = terms.amount_b < short_of.saturating_mul(2) && buyer::rebalances(&terms, f, mids, t).is_ok();
+        let rebalance = terms.amount_b < short_of.saturating_mul(2) && cross.is_some() && buyer::rebalances_against(&terms, f, mids, t, cross).is_ok();
         if rebalance {
             seen.candidate = true;
         }
@@ -1444,7 +1454,7 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
         // and its start.
         let newest = last.map(|l| (l.share.or(l.traded.map(|x| if x { 1.0 } else { 0.0 })), if l.ended > 0 { l.ended } else { l.time }));
         if let Some(until) = rebalance::waits_until(newest, t) {
-            log(format!("rebalance: the last batch traded nothing; the next waits until {until}"));
+            log(format!("rebalance: the last batch traded less than half; the next waits until {until}"));
             return Ok(());
         }
     }

@@ -85,6 +85,29 @@ fn a_rebalance_is_taken_one_percent_better_than_the_market_after_its_own_fees() 
     assert!(rebalances(&buys_xbt(3 * SATS, MID * 1.026), F, &mids, NOW).is_err(), "the highest mid seen decides");
     // And not at all without a full window.
     assert!(rebalances(&buys_xbt(3 * SATS, MID * 1.10), F, &watched(MID)[6..], NOW).is_err());
+    // A book mid propped up 4% for the whole window by a small order (deep review, 2026-12-05):
+    // someone sells XBT at 1% under that mid, 3% over the real price. The second price, which
+    // the small order did not move, refuses it; a listing good against both is still taken.
+    use lazswap_bot::buyer::rebalances_against;
+    let propped = watched(MID * 1.04);
+    assert!(rebalances(&sells_xbt(3 * SATS, MID * 1.04 * 0.98), F, &propped, NOW).is_ok(), "the book's mid alone is fooled");
+    assert!(rebalances_against(&sells_xbt(3 * SATS, MID * 1.04 * 0.98), F, &propped, NOW, Some(MID)).is_err());
+    assert!(rebalances_against(&sells_xbt(3 * SATS, MID * 0.98), F, &propped, NOW, Some(MID)).is_ok());
+    assert!(rebalances_against(&buys_xbt(3 * SATS, MID * 1.026), F, &watched(MID * 0.96), NOW, Some(MID)).is_ok());
+    assert!(rebalances_against(&buys_xbt(3 * SATS, MID * 0.96 * 1.026), F, &watched(MID * 0.96), NOW, Some(MID)).is_err());
     // The same listing is not worth it as a round-trip trade: only a rebalance takes it.
     assert!(worth(&buys_xbt(3 * SATS, MID * 1.026), &book(MID), &assets(), F, &watched(MID), NOW).is_err());
+}
+
+#[test]
+fn the_top_claim_rate_is_what_the_dearest_claim_built_really_pays() {
+    // Review 55: a rung left out of the ladder must not be counted on before the secret is shown.
+    use bitcoin::{absolute::LockTime, transaction::Version, Amount, ScriptBuf, Transaction, TxIn, TxOut};
+    use lazswap_bot::buyer::top_claim_rate;
+    let claim = |out: u64| Transaction { version: Version::TWO, lock_time: LockTime::ZERO, input: vec![TxIn::default()], output: vec![TxOut { value: Amount::from_sat(out), script_pubkey: ScriptBuf::new() }] };
+    let (one, three) = (claim(1_000_000 - 400), claim(1_000_000 - 1_200));
+    let vb = one.vsize() as u64;
+    assert_eq!(top_claim_rate(&[one.clone(), three.clone()], 1_000_000), 1_200 * 1000 / vb);
+    assert_eq!(top_claim_rate(&[one], 1_000_000), 400 * 1000 / vb, "only the first rung was built: its rate, not ten times it");
+    assert_eq!(top_claim_rate(&[], 1_000_000), 0);
 }

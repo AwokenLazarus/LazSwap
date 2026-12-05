@@ -727,6 +727,49 @@ test("payments beyond the agreed one each get their own refund", async () => {
   assert.ok(back > t.amount + 700_000 - 4000, `both came back: ${back}`);
 });
 
+test("a payment beyond the swap's own comes back even when the swap completes, or was already given up", async () => {
+  // Deep review, 2026-12-05. A: the swap runs to done; the extra payment's refund was only ever
+  // sent along with a refund of the swap's own payment.
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  w.pay("btc", t.lock_a_address, t.amount);
+  w.ledgers.btc.mine();
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "taken");
+  // A second payment arrives only now, after the page stopped looking at the address.
+  w.pay("btc", t.lock_a_address, 700_000);
+  w.ledgers.btc.mine();
+  t = (await x.taker.twinStep(t)) || t;
+  assert.equal(Object.keys(t.extra_refunds || {}).length, 1, "signed for in any phase");
+  assert.equal(t.extra_waiting, 1);
+  t.phase = "done"; // the swap itself went through
+  w.advance(t.refund_time + 3601);
+  t = (await x.taker.twinStep(t)) || t;
+  w.ledgers.btc.mine(2);
+  assert.ok(w.ledgers.btc.received(x.takerRefund) > 700_000 - 2000, "the extra payment came back");
+  t = (await x.taker.twinStep(t)) || t;
+  assert.equal(t.extra_waiting, 0);
+
+  // B: a wrong amount first (the swap is given up), then the right amount sent to "fix" it.
+  const w2 = world();
+  const y = await start(w2, "xbt");
+  let u = await y.taker.take(y.listing, { receive: y.takerGets, refund: y.takerRefund });
+  w2.pay("btc", u.lock_a_address, u.amount + 1000);
+  w2.ledgers.btc.mine();
+  u = await y.taker.takerStep(u);
+  assert.equal(u.phase, "lost");
+  w2.pay("btc", u.lock_a_address, u.amount);
+  w2.ledgers.btc.mine();
+  u = (await y.taker.step(u)) || u;
+  w2.advance(u.refund_time + 3601);
+  u = (await y.taker.step(u)) || u;
+  w2.ledgers.btc.mine(2);
+  u = (await y.taker.step(u)) || u;
+  const back = w2.ledgers.btc.received(y.takerRefund);
+  assert.ok(back > 2 * u.amount - 3000, `both payments came back: ${back}`);
+});
+
 test("a hold is kept alive while a payment waits for its block", async () => {
   const w = world();
   const x = await start(w, "xbt");

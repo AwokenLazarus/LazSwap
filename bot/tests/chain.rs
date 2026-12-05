@@ -19,6 +19,8 @@ struct Fake {
     get: HashMap<String, Option<String>>,
     posted: Mutex<Vec<String>>,
     refuse: Vec<String>,
+    /// Transactions (as hex) every explorer refuses, and with what words.
+    refuse_tx: Vec<(String, String)>,
 }
 
 impl Fake {
@@ -40,6 +42,9 @@ impl Http for Fake {
     }
     fn post(&self, url: &str, body: &str) -> Result<String, String> {
         self.posted.lock().unwrap().push(url.to_string());
+        if let Some((_, why)) = self.refuse_tx.iter().find(|(hex, _)| hex == body) {
+            return Err(why.clone());
+        }
         if self.refuse.iter().any(|r| url.starts_with(r.as_str())) {
             return Err(if url.starts_with(C) { "Transaction already in block chain".into() } else { "bad-txns".into() });
         }
@@ -177,4 +182,26 @@ fn the_ladder_steps_up_every_two_hours_and_all_the_way_near_the_end() {
     assert_eq!(ladder_step(3, 2 * 3600, 40 * 3600), 1);
     assert_eq!(ladder_step(3, 9 * 3600, 40 * 3600), 2);
     assert_eq!(ladder_step(3, 0, 5 * 3600), 2);
+}
+
+#[test]
+fn a_rung_refused_for_its_fee_is_followed_at_once_by_the_next_and_an_outage_is_not() {
+    // Deep review, 2026-12-05: as the page and the watchtower do.
+    let ladder = [tx(OutPoint::null(), 1000), tx(OutPoint::null(), 900), tx(OutPoint::null(), 700)];
+    let hex = |t: &Transaction| bitcoin::consensus::encode::serialize_hex(t);
+    let f = Fake { refuse_tx: vec![(hex(&ladder[0]), "sendrawtransaction RPC error: min relay fee not met".into()), (hex(&ladder[1]), "mempool min fee not met".into())], ..Default::default() };
+    let paid = chain(f).pay_out(&ladder, 1000, 1000, 1000 + 86_400).unwrap();
+    assert_eq!(paid.step, 2, "the first rung the mempools take");
+    assert_eq!(paid.sent.unwrap().accepted, 3);
+    // Refused for another reason, or nobody answering: the rung that is due, and no higher.
+    let f = Fake { refuse_tx: vec![(hex(&ladder[0]), "connection reset".into())], ..Default::default() };
+    assert_eq!(chain(f).pay_out(&ladder, 1000, 1000, 1000 + 86_400).unwrap().step, 0);
+}
+
+#[test]
+fn with_two_fee_answers_the_higher_counts_up_to_three_times_the_lower() {
+    // Deep review, 2026-12-05: the lower was taken.
+    let two = |a: &str, b: &str| Fake::default().one(A, "/v1/fees/recommended", Some(a)).one(B, "/v1/fees/recommended", Some(b));
+    assert_eq!(chain(two(r#"{"fastestFee":1}"#, r#"{"fastestFee":2}"#)).fee_rate().unwrap(), 2000);
+    assert_eq!(chain(two(r#"{"fastestFee":1}"#, r#"{"fastestFee":11}"#)).fee_rate().unwrap(), 3000);
 }

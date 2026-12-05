@@ -133,6 +133,12 @@ export class Flow {
 
   // `sell` is the coin offered ("xbt" or "btc"), `amount` how much of it, `want` how much of
   // the other coin for it, `receive` the address for that other coin, `refund` an address of the
+  // A listing id from the server: the right shape, and not one this browser already has a record for.
+  async newId(id) {
+    if (typeof id !== "string" || !/^[0-9a-f]{18}$/.test(id)) throw new Error("the server gave no usable listing id: nothing was saved; try again");
+    if (await this.store.get(`swap/${id}`)) throw new Error("the server named a listing this browser already has: nothing was saved; try again");
+  }
+
   // offered coin's chain.
   async list({ sell, amount, want, receive, refund, email }) {
     const chain_b = sell, chain_a = OTHER[sell];
@@ -143,6 +149,9 @@ export class Flow {
     const made = this.swap({ op: "seller_new", terms, seed, recv_a: this.script(receive), refund_b: this.script(refund), network: this.network });
     const { id } = await this.api("POST", "/api/listings", { terms, listing: made.listing, deposit_pubkey: made.deposit_pubkey, deposit_proof: made.deposit_proof, deposit_sats: made.deposit_sats,
       auth_hash: await sha256hex(token), email: email || undefined });
+    // The server names the listing; the name is not trusted to be new (deep review, 2026-12-05):
+    // one this browser already holds would have its keys written over.
+    await this.newId(id);
     const rec = { id, role: "seller", created: this.clock(), token, terms, state: made.state, listing: made.listing, deposit_address: made.deposit_address, deposit_script: made.deposit_script,
       deposit_sats: made.deposit_sats, funded: false, email: email || undefined };
     return this.save(this.note(rec, "listed", "Send your coins to the deposit address to fund the listing."));
@@ -227,6 +236,9 @@ export class Flow {
         if (o.listing?.ks !== r.made.listing.ks) throw e;
         id = other;
       }
+      // Not trusted to be new: this record's own id, or another record's, would hide the deposit
+      // behind a finished state (deep review, 2026-12-05).
+      await this.newId(id);
       r.posted = id;
       await this.save(rec);
     }
@@ -679,6 +691,43 @@ export class Flow {
     return (now && (await this.twinStep(now))) || now;
   }
 
+  // Payments to the buyer's lock address, on its own chain, that are not the swap's payment: a
+  // second payment, one sent after a wrong amount, a replaced version that confirmed as well. Each
+  // gets its own signed refund and is sent back from the refund time on, whatever became of the
+  // swap itself, finished ones included (deep review, 2026-12-05: such coins were signed for only
+  // while waiting for the payment, and sent back only if the swap's own payment was refunded).
+  // Looks for new ones until a week after the refund time, or when asked (`force`).
+  async strayStep(rec, { force = false } = {}) {
+    if (rec.role !== "taker" || !rec.lock_a_address || !rec.refund_time || !rec.state || rec.phase === "pay") return null;
+    const pending = Object.keys(rec.extra_refunds || {}).filter((k) => !rec.extra_done?.[k]);
+    const scan = force || this.clock() <= rec.refund_time + 7 * 86400;
+    if (!scan && !pending.length) return null;
+    const a = this.chains[rec.terms.chain_a];
+    const coins = await a.utxos(rec.lock_a_address);
+    const own = `${rec.lock_a_txid}:${rec.lock_a_vout}`;
+    let changed = false;
+    if (scan) {
+      for (const u of coins.filter((c) => c.confirmed && c.value > 2000)) {
+        const key = `${u.txid}:${u.vout}`;
+        if (key === own || rec.extra_refunds?.[key]) continue;
+        const tx = await a.tx(u.txid).catch(() => null);
+        if (!tx) continue;
+        try { (rec.extra_refunds ||= {})[key] = this.swap({ op: "taker_refund", state: rec.state, lock_a_tx: tx.hex }).refund_a_tx.hex; changed = true; } catch { /* cannot be refunded by this page */ }
+      }
+    }
+    const still = new Set(coins.map((u) => `${u.txid}:${u.vout}`));
+    const due = (await a.tip()).mediantime > rec.refund_time;
+    for (const [key, hex] of Object.entries(rec.extra_refunds || {})) {
+      if (key === own || rec.extra_done?.[key]) continue;
+      // Gone from the address: spent, by this refund. Nothing more to send.
+      if (!still.has(key)) { (rec.extra_done ||= {})[key] = true; changed = true; continue; }
+      if (due) await a.broadcast(hex).catch(() => {});
+    }
+    const waiting = Object.keys(rec.extra_refunds || {}).filter((k) => k !== own && !rec.extra_done?.[k]).length;
+    if ((rec.extra_waiting || 0) !== waiting) { rec.extra_waiting = waiting; changed = true; }
+    return changed ? this.save(rec) : null;
+  }
+
   // Any coin at the swap's payment address on the OTHER chain comes back to the refund script:
   // a copy of the payment (replay), or a payment made with the wrong wallet (the addresses look
   // the same, and a QR code can be scanned by either). Each gets a refund signed that chain's
@@ -688,6 +737,8 @@ export class Flow {
   async twinStep(rec, { force = false } = {}) {
     if (rec.role === "seller") return this.depositTwinStep(rec, { force });
     if (rec.role !== "taker" || !rec.lock_a_address || !rec.refund_time || !rec.state) return null;
+    // Its own chain first: payments to the lock address that are not the swap's.
+    try { await this.strayStep(rec, { force }); } catch { /* looked at again next time */ }
     const open = Object.values(rec.twin_refunds || {}).some((r) => !r.done);
     // After the window only the refunds already made are sent (a copy can appear at any time:
     // its refund was signed when the payment was seen); scanning for new coins needs `force`.

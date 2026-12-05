@@ -227,6 +227,19 @@ fn watched_range(mids: &[(u64, f64)], now: u64) -> Result<(f64, f64), String> {
     Ok(seen.iter().fold((f64::MAX, 0f64), |(l, h), (_, m)| (l.min(*m), h.max(*m))))
 }
 
+/// What the dearest of a purchase's claims pays, in sats per 1000 vbytes: the lock's amount less
+/// what the claim pays out, over its size as signed.
+pub fn top_claim_rate(claims: &[bitcoin::Transaction], amount_b: u64) -> u64 {
+    claims
+        .iter()
+        .map(|t| {
+            let out: u64 = t.output.iter().map(|o| o.value.to_sat()).sum();
+            amount_b.saturating_sub(out).saturating_mul(1000) / (t.vsize() as u64).max(1)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The fee rates a take is costed at: the bot's own, but for the coin it collects never less than
 /// the listing's own rate, which is what its claim is signed at (deep review, 2026-12-05: a
 /// listing with a high rate of its own cost more to collect than was allowed for).
@@ -241,7 +254,19 @@ fn claim_fees(t: &Terms, fees: Fees) -> Fees {
 /// fee at the guard rung, it is at least `REBALANCE_MARGIN` better than the worst mid of the watch
 /// window. (Whether it moves the wallets toward even is the caller's to check.)
 pub fn rebalances(t: &Terms, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
+    rebalances_against(t, fees, mids, now, None)
+}
+
+/// The same, judged against a second price as well (`cross`: XBT/USDT over BTC/USDT): the listing
+/// must be that much better than both. The book's mid is its best bid and ask, with no size behind
+/// them; on a thin book a small order held there for the watch window moves it by up to the band
+/// the two prices may differ by, which is more than this margin (deep review, 2026-12-05).
+pub fn rebalances_against(t: &Terms, fees: Fees, mids: &[(u64, f64)], now: u64, cross: Option<f64>) -> Result<(), String> {
     let (low, high) = watched_range(mids, now)?;
+    let (low, high) = match cross.filter(|c| c.is_finite() && *c > 0.0) {
+        Some(c) => (low.min(c), high.max(c)),
+        None => (low, high),
+    };
     let fees = claim_fees(t, fees);
     let rate = |c: Coin| if c == Coin::Xbt { fees.xbt } else { fees.btc };
     let paid = t.amount_a + at(rate(t.chain_a), crate::price::VB_LOCK);
@@ -478,6 +503,15 @@ impl Bot<'_> {
                 Err(e) if permanent(&e) => return self.take_lost(p, &format!("The seller's lock cannot be collected safely ({e:?})."), 1),
                 Err(e) => return Err(Error::Retry(format!("claim: {e:?}"))),
             };
+            // Collecting shows the secret, so it must be able to confirm (deep review, 2026-12-05):
+            // the claim's fees are the listing's rate times 1, 3 and 10. If even the top is not
+            // twice today's rate, nothing is shown, and the payment comes back at its refund time.
+            // The top is the highest claim actually built (a rung out of the fee range, or costing
+            // over a tenth of the swap, is left out), by the fee it really pays (review 55).
+            let going = b.fee_rate().map_err(|e| Error::Retry(format!("fee rate: {e}")))?;
+            if top_claim_rate(&claims, p.terms.amount_b) < going.saturating_mul(2) {
+                return self.take_lost(p, "Mining fees on the seller's chain have run past what this swap's claim could pay.", 1);
+            }
             let script = p.taker.lock_b_script(locked.refund_b_time).map_err(|e| Error::Stop(format!("{e:?}")))?;
             let spk = script.to_p2wsh();
             let vout = locked.lock_b_tx.output.iter().position(|o| o.script_pubkey == spk).ok_or_else(|| Error::Stop("the seller's lock pays no lock".into()))?;

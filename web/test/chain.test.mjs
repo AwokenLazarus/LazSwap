@@ -515,3 +515,20 @@ test("the claim's ladder runs on its own, shorter clock", async () => {
   assert.equal(out.step, 1);
   assert.deepEqual(c.sent, ["h1"]);
 });
+
+test("coins are agreed on by their confirmed set; every unconfirmed coin any explorer reports is returned", async () => {
+  // Deep review and review 55, 2026-12-05.
+  const ok = { txid: TX, vout: 0, value: 5000, status: { confirmed: true } };
+  const p1 = { txid: "a1".repeat(32), vout: 1, value: 700, status: { confirmed: false } };
+  const p2 = { txid: "b2".repeat(32), vout: 0, value: 900, status: { confirmed: false } };
+  const withUtxo = (l) => ({ ...honest(), "/address/addr/utxo": l });
+  // Each explorer was sent a different unconfirmed payment: still readable, and none is hidden,
+  // whichever explorer's answer carries the agreed confirmed set.
+  const got = await chain({ [A]: withUtxo([ok]), [B]: withUtxo([ok, p1]), [C]: withUtxo([ok, p2]) }).utxos("addr");
+  assert.deepEqual(got.filter((u) => u.confirmed), [{ txid: TX, vout: 0, value: 5000, confirmed: true }]);
+  assert.deepEqual(got.filter((u) => !u.confirmed).map((u) => u.txid).sort(), [p1.txid, p2.txid].sort());
+  // A lone explorer cannot add a confirmed coin, nor change one.
+  const liar = withUtxo([ok, { txid: "cc".repeat(32), vout: 0, value: 9_000_000, status: { confirmed: true } }]);
+  assert.deepEqual((await chain({ [A]: withUtxo([ok]), [B]: withUtxo([ok]), [C]: liar }).utxos("addr")).filter((u) => u.confirmed).length, 1);
+  await assert.rejects(chain({ [A]: withUtxo([ok]), [B]: liar, [C]: withUtxo([]) }).utxos("addr"), NoQuorum);
+});

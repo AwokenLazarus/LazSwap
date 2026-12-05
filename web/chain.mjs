@@ -93,8 +93,34 @@ export class Chain {
 
   // Coins at an address: [{txid, vout, value, confirmed}], as a quorum reports them.
   async utxos(address) {
-    const list = await this.#agreed(`/address/${address}/utxo`, "json", (l) => JSON.stringify((l || []).map((u) => `${u.txid}:${u.vout}:${u.value}:${u.status?.confirmed}`).sort()));
-    return (list || []).map((u) => ({ txid: u.txid, vout: u.vout, value: u.value, confirmed: u.status?.confirmed === true }));
+    // Agreement is on the confirmed coins only (deep review, 2026-12-05): unconfirmed ones differ
+    // between explorers by nature, and anyone could send each explorer a different unconfirmed
+    // payment to an address to keep its coins from being read at all. The unconfirmed coins
+    // returned are every one any explorer reports (review 55): what reads them is on the careful
+    // side (a coin still at the deposit is left alone on the other chain; a top-up on its way
+    // delays a resize), so one explorer leaving a coin out must not hide it.
+    const path = `/address/${address}/utxo`;
+    const answers = await this.#all(path, "json");
+    const id = (u) => `${u.txid}:${u.vout}`;
+    const sure = (l) => (Array.isArray(l) ? l : []).filter((u) => u?.status?.confirmed === true);
+    const counts = new Map();
+    for (const [, l] of answers) {
+      const k = JSON.stringify(sure(l).map((u) => `${id(u)}:${u.value}`).sort());
+      const c = counts.get(k);
+      counts.set(k, c ? { n: c.n + 1, v: c.v } : { n: 1, v: sure(l) });
+    }
+    const best = [...counts.values()].sort((x, y) => y.n - x.n)[0];
+    if (!best || best.n < this.quorum) throw new NoQuorum(`explorers do not agree on ${path} (${answers.length} answered)`);
+    const out = best.v.map((u) => ({ txid: u.txid, vout: u.vout, value: u.value, confirmed: true }));
+    const seen = new Set(out.map(id));
+    for (const [, l] of answers) {
+      for (const u of Array.isArray(l) ? l : []) {
+        if (u?.status?.confirmed === true || typeof u?.txid !== "string" || !Number.isSafeInteger(u.vout) || !Number.isSafeInteger(u.value) || seen.has(id(u))) continue;
+        seen.add(id(u));
+        out.push({ txid: u.txid, vout: u.vout, value: u.value, confirmed: false });
+      }
+    }
+    return out;
   }
 
   // What the explorers show about output `vout` of `txid` being spent:

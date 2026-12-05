@@ -762,6 +762,12 @@ impl<'a> Bot<'a> {
             if rec.terms.fee_rate_a * 2 < a.fee_rate()? {
                 return self.note(rec, None, "Mining fees are far above what this listing was priced for; waiting before locking.");
             }
+            // The same on the bot's own side (deep review, 2026-12-05): the lock and its refund
+            // are signed at the listing's rate too. A lock or a refund that will not confirm
+            // leaves the buyer able to collect after taking its own payment back.
+            if rec.terms.fee_rate_b * 2 < b.fee_rate()? {
+                return self.note(rec, None, "Mining fees on the bot's side are far above what this listing was priced for; waiting before locking.");
+            }
             // Every confirmed coin worth spending goes into the lock, the change to the refund
             // address: nothing is left for a second lock to spend.
             let confirmed: Vec<chain::Utxo> = self.deposit(rec)?.into_iter().filter(|u| u.confirmed).collect();
@@ -903,11 +909,23 @@ impl<'a> Bot<'a> {
             if spent.refund.as_ref().is_some_and(|r| r.confirmations >= SETTLED) {
                 return self.note(rec, Some(Phase::Refunded), "The buyer did not collect; the coins are back at the refund address.");
             }
+            // A lock still unconfirmed when the buyer could no longer collect in time is voided:
+            // its coins are swept back, as for a lock never seen (deep review, 2026-12-05). Left
+            // alone it could confirm after the buyer's own refund time, and be collected then.
+            if unconfirmed && spent.refund.is_none() && self.now()? + CLAIM_MARGIN > rec.refund_time.unwrap_or(0) as u64 {
+                return self.void_lock(rec);
+            }
             if b.tip()?.mediantime > rec.refund_time.unwrap_or(u32::MAX) as u64 {
                 if let Some(refund) = &rec.refund_tx {
                     b.broadcast(refund);
                 }
-                return self.note(rec, None, "The buyer did not collect in time; the refund has been sent.");
+                self.note(rec, None, "The buyer did not collect in time; the refund has been sent.")?;
+                // Two hours on and still not in a block: a person looks (its fee is the listing's,
+                // and until it confirms the buyer can still collect).
+                if spent.refund.is_none() && (self.clock)() > rec.refund_time.unwrap_or(u32::MAX) as u64 + 2 * 3600 {
+                    return Err(Error::Stop(format!("listing {}: the bot's refund has not confirmed two hours after its time; until it does the buyer can still collect. Check its fee", rec.id)));
+                }
+                return Ok(());
             }
             let text = format!("Locked for the buyer{}.", if rec.reported { "" } else { " (the server has not confirmed it knows yet)" });
             return self.note(rec, None, text);

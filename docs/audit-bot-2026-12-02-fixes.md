@@ -703,3 +703,21 @@ Five read-only passes over the bot, the page and the server at `cec79ad`. Their 
 The fixed 0.02 BTC float (`1831a3d`, round 53) is reverted here (tag `float-v1-1831a3d`): both reviewers' findings on it stand, and it needs a decision from Mike on buying back above the sale prices.
 
 Still open from the five reports (next rounds): a loss is never recognised or alerted in either role; lock B / refund B at a stale fee (void, bump, chain-B fee check before locking); claim ladder adequacy before revealing the secret; `pay_out_at` climbing past refused rungs; extra payments to a buyer's lock address; wrong-chain coins returned to the other coin's refund script; a relist the server refuses; server-chosen ids trusted by the page; reference price for rebalance takes and absorbed quotes that a thin top of book cannot move; watchtower stalls on one slow explorer; conditional writes on status only (double hold); unfunded and hold caps per address prefix; mail caps; `/api/refunds` bounds; a v2 listing proof that signs the terms.
+
+### Reviews 54 to 54i (both GREEN at `e83bb02`; deployed as v0.2.12-beta)
+
+The `ks` rule's recovery: a key whose listing exists, in any status, is answered with that listing's id; a key left without a listing (the cap, a fault, a crash between the two writes) is taken over by a retry after `PLACE_GRACE`, by one conditional write; nothing is ever rolled back by delete (two posts of one named bot listing raced it).
+
+## Deep review, round 55
+
+| Finding | Fix |
+|---|---|
+| Lock B and its refund are signed at the listing's `fee_rate_b`; if they do not confirm, the buyer can take lock A back and still collect | Before locking, chain B's going rate must be at most twice `fee_rate_b` (as for chain A). A lock still unconfirmed when the buyer could no longer collect in time (`CLAIM_MARGIN` before `tB`) is voided by the existing sweep. A refund unconfirmed two hours after its time raises an alert |
+| `pay_out_at` sent one rung and waited when every explorer refused it | It climbs at once past a rung refused for its fee (not when explorers are unreachable), as the page and watchtower do |
+| As buyer, the secret was shown without checking the claim could confirm at today's fees | Before the first claim: the top rung (`fee_rate_b` × 10) must be at least twice chain B's going rate; otherwise the purchase is given up and refunds at its time |
+| A loss was never noticed in either role | Alert for any swap or purchase still open six hours past the buyer's refund time |
+| Rebalance takes were judged against the book's mid alone, which a small order held at the top of a thin book moves by up to the 5% cross band | `buyer::rebalances_against`: the listing must be `REBALANCE_MARGIN` better than both the window's worst mid and the cross price (XBT/USDT over BTC/USDT); no rebalance take without a cross price |
+| Page: after a hold ran out the pay box and "Pay now" stayed | No address, amount or QR code once the hold is over and nothing was seen; a warning in its place |
+| Page: a listing id from the server was trusted | `newId`: right shape, and not one this browser already has a record for (`list` and `shrink`) |
+| Page: payments to a buyer's lock address beyond the swap's own were signed for only in phase `pay` and sent back only with the swap's own refund | `strayStep`, run with the twin scan in every phase, finished ones included: signs a refund for each, sends them from the refund time on, marks them done when spent; a note on the card |
+| An address's coins could not be read while explorers disagreed about unconfirmed ones | `utxos` agrees on the confirmed coins only |
