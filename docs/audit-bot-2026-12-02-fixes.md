@@ -762,3 +762,14 @@ The buyer's fee check uses `top_claim_rate`, what the dearest claim actually bui
 |---|---|
 | Page: the mark that the secret had been shown (`claim_sent`) was saved before the first send; a page whose every send failed, opened again after the seller's refund time, still published the claim, showing the secret for a lock already going back | `claim_out`: set once a claim can have reached anyone (an explorer took it, or did not answer; or a version is on chain). While it is false the two guards before the first claim (no refund of lock B in sight, `CLAIM_MARGIN` left) apply again each time. `Chain.broadcast` reports `allRefused` (every explorer answered, and answered no) and `payOut` reports `nowhere` (every version tried was). Records that had sent before the flag count as out |
 | Page: the emailed backup held every swap ever made and outgrew the server's size after about four; `btoa(String.fromCharCode(...bytes))` fails on a large one | The emailed copy holds open swaps and finished ones still inside their week of watching; encoded in pieces; a clear message if still too large. The backup file still holds everything |
+
+### Reviews 58 to 58e (both GREEN at `9f404f1`; deployed as v0.2.16-beta)
+
+Whether a claim is out is asked of the chain (`Chain.anySees`: any explorer showing any version), not read from a failed send's answer. The emailed backup keeps every cancelled or expired seller record and any record with an unfinished refund, whatever its age.
+
+## Deep review, round 59
+
+| Finding | Fix |
+|---|---|
+| Page: a seller's lock that reached the mempools and never confirmed left the record `locked` for good, saying the refund had been sent, with the coins still at the deposit address and no way to them | Past the refund time, with the lock absent by the explorers' agreement and no refund seen, the coins the lock would have spent are swept to the refund address (`seller_withdraw`), which also keeps the lock from confirming late; the record ends `expired` once that sweep is buried (`void_txid`). A refund that could not be published says so |
+| Bot: a paid listing waited for mining fees to come down until the take ran out of time, the buyer's coin locked a day or two | Three hours after the payment was first seen (`FEE_WAIT`), with fees on either chain still over twice the listing's rate, the bot declines: the payment is signed straight back |

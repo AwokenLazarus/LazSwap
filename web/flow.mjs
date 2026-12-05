@@ -389,9 +389,37 @@ export class Flow {
         return this.save(this.note(rec, null, `The buyer has collected. Your payment is on its way (${paid.confirmations} of ${SETTLED} confirmations). Keep this page open, or look in again before ${until}.`));
       }
       if (spent.refund?.confirmations >= SETTLED) return this.save(this.note(rec, "refunded", "The buyer did not collect. Your coins are back at your refund address."));
+      // A lock that never confirmed was voided by sweeping its coins back (below): once that sweep
+      // is buried the lock can never confirm, and the record ends.
+      if (rec.void_txid) {
+        const v = await b.tx(rec.void_txid).catch(() => null);
+        // (The sweep spends the lock's own inputs, so both cannot be in the chain; a lock or a
+        // claim that is seen still comes first.)
+        if (v?.confirmations >= SETTLED && !lock?.confirmations && !spent.claim) return this.save(this.note(rec, "expired", "Your lock never confirmed. Your deposit is back at your refund address."));
+      }
       if ((await b.tip()).mediantime > rec.refund_time) {
-        await b.broadcast(rec.refund_tx);
-        return this.save(this.note(rec, null, "The buyer did not collect in time. Your refund has been sent and is confirming."));
+        // The lock itself is not on chain, by the explorers' agreement (a read that fails is not
+        // that): its refund has nothing to spend (deep review, 2026-12-05: the page went on saying
+        // "your refund has been sent" for good, with the coins still at the deposit address and no
+        // way to them). The coins the lock would have spent are swept to the refund address
+        // instead, which also makes sure the lock can never confirm late.
+        let absent = false;
+        try { absent = !lock && (await b.tx(rec.lock_b_tx.txid)) === null; } catch { absent = false; }
+        if (absent && !spent.refund) {
+          // Exactly the coins the lock spends, all of them still unspent at the deposit (review
+          // 59): a sweep of other coins there would prove nothing about the lock.
+          const spends = inputsOf(rec.lock_b_tx.hex).map(([txid, vout]) => `${txid}:${vout}`);
+          const here = await this.deposit(rec);
+          const coins = here.filter((u) => u.confirmed && spends.includes(`${u.txid}:${u.vout}`));
+          if (spends.length && coins.length === spends.length) {
+            const back = this.swap({ op: "seller_withdraw", state: rec.state, utxos: coins });
+            const out = await b.broadcast(back.hex);
+            if (out.accepted) rec.void_txid = back.txid;
+            return this.save(this.note(rec, null, out.accepted ? "Your lock never confirmed, so the buyer could not collect. Your deposit is on its way back to your refund address." : `Your lock never confirmed. Could not send your deposit back yet: ${out.errors[0] || "no explorer answered"}.`));
+          }
+        }
+        const sent = await b.broadcast(rec.refund_tx);
+        return this.save(this.note(rec, null, sent.accepted || spent.refund ? "The buyer did not collect in time. Your refund has been sent and is confirming." : `The buyer did not collect in time. Your refund is due; could not publish it yet (${sent.errors[0] || "no explorer answered"}).`));
       }
       return this.save(this.note(rec, null, `Your coins are locked for the buyer${rec.reported ? "" : " (the server has not confirmed it knows yet)"}. When they collect, LazSwap's server sends your payment, and so does this page whenever it is open. Look in again before ${until} to be sure you were paid.`));
     }

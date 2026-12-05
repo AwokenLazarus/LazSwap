@@ -25,6 +25,8 @@ pub const MAX_FEE_RATE: u64 = 300_000;
 /// the coin they move.
 const SWAP_TX_VBYTES: u64 = 200;
 const CLAIM_MARGIN: u64 = protocol2::CLAIM_MARGIN_SECS as u64;
+/// How long a paid listing waits for mining fees to come back down before the buyer is declined.
+const FEE_WAIT: u64 = 3 * 3600;
 /// A transaction of the bot's spends at most this many coins, and none below the dust limit.
 pub const MAX_INPUTS: usize = 20;
 /// A void sweep unconfirmed this long, with fees risen, is replaced at a higher rate.
@@ -759,13 +761,22 @@ impl<'a> Bot<'a> {
             }
             // The payout is signed at the listing's fee rate; if fees have run far above it,
             // wait for them to come back down. The buyer's lock has many hours left.
+            // Not for ever (deep review, 2026-12-05): three hours after the payment was first seen
+            // the buyer gets it signed straight back, rather than wait a day or two for its refund.
+            let waited = now.saturating_sub(rec.payments.iter().find(|(t, _)| *t == lock_a_txid).map_or(now, |(_, at)| *at));
             if rec.terms.fee_rate_a * 2 < a.fee_rate()? {
+                if waited > FEE_WAIT {
+                    return self.decline(rec, "mining fees stayed far above what this listing was priced for");
+                }
                 return self.note(rec, None, "Mining fees are far above what this listing was priced for; waiting before locking.");
             }
             // The same on the bot's own side (deep review, 2026-12-05): the lock and its refund
             // are signed at the listing's rate too. A lock or a refund that will not confirm
             // leaves the buyer able to collect after taking its own payment back.
             if rec.terms.fee_rate_b * 2 < b.fee_rate()? {
+                if waited > FEE_WAIT {
+                    return self.decline(rec, "mining fees on the bot's side stayed far above what this listing was priced for");
+                }
                 return self.note(rec, None, "Mining fees on the bot's side are far above what this listing was priced for; waiting before locking.");
             }
             // Every confirmed coin worth spending goes into the lock, the change to the refund

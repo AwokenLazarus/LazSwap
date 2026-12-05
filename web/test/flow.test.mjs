@@ -2194,6 +2194,30 @@ test("a claim that reached nobody is not published after the seller's refund has
   assert.equal(w.ledgers.xbt.sent?.length, sentBefore, "the claim, and the secret in it, was not published");
 });
 
+test("a seller's lock that reached the mempools and never confirmed is voided: the deposit comes back", async () => {
+  // Deep review, 2026-12-05: the record stayed "locked" for good, saying the refund had been sent.
+  const w = world();
+  const x = await start(w, "xbt");
+  await taken(w, x);
+  let s = await x.seller.sellerStep(x.s);
+  for (let i = 0; i < 3 && s.phase !== "locked"; i++) s = await x.seller.sellerStep(s);
+  assert.equal(s.phase, "locked");
+  // The lock is dropped from every mempool before a block takes it (fees rose past it).
+  const id = s.lock_b_tx.txid;
+  w.ledgers.xbt.txs.delete(id);
+  for (const [k, v] of w.ledgers.xbt.spent) if (v === id) w.ledgers.xbt.spent.delete(k);
+  w.advance(s.refund_time + 3601);
+  w.ledgers.xbt.mine();
+  s = await x.seller.sellerStep(s);
+  assert.equal(s.phase, "locked");
+  assert.match(s.note, /never confirmed.*on its way back/);
+  assert.ok(s.void_txid);
+  w.ledgers.xbt.mine(2);
+  s = await x.seller.sellerStep(s);
+  assert.equal(s.phase, "expired");
+  assert.ok(w.ledgers.xbt.received(x.sellerRefund) > x.amount - 3000);
+});
+
 test("a claim whose send failed but which one explorer shows is out: the page keeps pushing it", async () => {
   // Review 58: an error answer can follow a delivery; one sighting on the chain settles it.
   const w = world();
@@ -2218,4 +2242,25 @@ test("a claim whose send failed but which one explorer shows is out: the page ke
   t = await x.taker.takerStep(t);
   assert.equal(t.claim_out, true);
   assert.equal(t.phase, "claiming", "not given up: the secret is out");
+});
+
+test("the void spends only the lock's own coins: with the lock confirmed and wrongly reported absent, another coin at the deposit is not swept", async () => {
+  // Review 59.
+  const w = world();
+  const x = await start(w, "xbt");
+  await taken(w, x);
+  let s = await x.seller.sellerStep(x.s);
+  for (let i = 0; i < 3 && s.phase !== "locked"; i++) s = await x.seller.sellerStep(s);
+  w.ledgers.xbt.mine(); // the lock confirms
+  w.pay("xbt", s.deposit_address, 123_456); // an unrelated payment lands at the deposit
+  w.ledgers.xbt.mine();
+  w.advance(s.refund_time + 3601);
+  w.ledgers.xbt.mine();
+  // The explorers wrongly agree the lock is not there.
+  const b = x.seller.chains.xbt, tx = b.tx.bind(b), id = s.lock_b_tx.txid;
+  b.tx = async (t) => (t === id ? null : tx(t));
+  s = await x.seller.sellerStep(s);
+  assert.equal(s.void_txid, undefined, "the lock's own coins are spent: nothing to void with");
+  assert.equal(s.phase, "locked");
+  assert.match(s.note, /refund/i);
 });
