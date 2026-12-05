@@ -1989,6 +1989,9 @@ test("a deposit a little short (a wallet that took its fee out) is listed again 
   assert.equal(next.terms.amount_b, old.terms.amount_b - 575);
   assert.equal(next.terms.amount_a, Math.floor((old.terms.amount_a * next.terms.amount_b) / old.terms.amount_b));
   assert.match(next.note, /^Made again from your deposit, which was 575 sats short/);
+  // Made to fit the coins there: no pay box asks for the whole amount before the next read.
+  assert.equal(next.deposit_missing, 0);
+  assert.equal(next.deposit_have, old.deposit_sats - 575);
   // The old record is closed and offers no withdrawal; the server has the old listing cancelled
   // and the new one on the board once watched.
   const closed = await seller.store.get(`swap/${old.id}`);

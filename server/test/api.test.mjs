@@ -1817,3 +1817,13 @@ test("a seller whose deposit is confirmed but short is mailed once, after ten mi
   await watch(env2);
   assert.equal(env2.mails.length, 0);
 });
+
+test("an unfunded listing's end is whichever comes first: the deposit rule or the listing's own end (review 46, Kimi)", async () => {
+  const { unfundedEnds, UNFUNDED_TTL, PART_FUNDED_TTL, TAKE_GRACE } = await import("../src/api.mjs");
+  const base = { created: 1000, deposit_sats: 100_000 };
+  assert.equal(unfundedEnds({ ...base, expires: 1000 + 30 * 86_400 }), 1000 + UNFUNDED_TTL);
+  assert.equal(unfundedEnds({ ...base, expires: 1000 + 30 * 86_400, deposit_seen: 50_000 }), 1000 + PART_FUNDED_TTL);
+  // A listing made to last an hour ends at its hour, whatever the deposit rule says.
+  assert.equal(unfundedEnds({ ...base, expires: 1000 + 3600, deposit_seen: 50_000 }), 1000 + 3600);
+  assert.equal(unfundedEnds({ ...base, expires: 1000 + 3600, reserved_by: "x" }), 1000 + 3600 + TAKE_GRACE);
+});

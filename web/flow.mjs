@@ -231,7 +231,10 @@ export class Flow {
       await this.save(rec);
     }
     const next = { id: r.posted, role: "seller", created: this.clock(), token: r.token, terms: r.terms, state: r.made.state, listing: r.made.listing, deposit_address: rec.deposit_address,
-      deposit_script: rec.deposit_script, deposit_sats: r.made.deposit_sats, funded: false, email: rec.email, coins: rec.coins, relisted_from: rec.id };
+      deposit_script: rec.deposit_script, deposit_sats: r.made.deposit_sats, funded: false, email: rec.email, coins: rec.coins, relisted_from: rec.id,
+      // Made to fit the coins already there: nothing is missing, so no pay box asks for the whole
+      // amount before the next read (review 46, Kimi).
+      deposit_have: rec.deposit_have, deposit_missing: 0, deposit_full: true };
     if (!(await this.store.get(`swap/${next.id}`))) await this.save(this.note(next, "listed", `Made again from your deposit, which was ${rec.deposit_sats - r.made.deposit_sats} sats short: it now sells ${r.terms.amount_b} sats for ${r.terms.amount_a}, at the same price.`));
     rec.relisted_to = next.id;
     await this.save(this.note(rec, "relisted", `Your deposit was ${rec.deposit_sats - r.made.deposit_sats} sats short, so this listing was made again at the size it pays for, at the same price: see the new one.`));

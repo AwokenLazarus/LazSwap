@@ -90,8 +90,11 @@ async function authed(token, hash) {
 const isBot = (env, l) => (env.operatorDeposits || []).includes(l.deposit_script);
 
 /** When an unfunded listing ends if no more arrives: two hours from its making (or from its deposit
- *  leaving), a day when at least half is there in confirmed coins. */
-export const unfundedEnds = (l) => (l.unfunded_since ?? l.created) + ((l.deposit_seen ?? 0) * 2 >= l.deposit_sats ? PART_FUNDED_TTL : UNFUNDED_TTL);
+ *  leaving), a day when at least half is there in confirmed coins, and never after the listing's
+ *  own end (with the take grace while held), whichever comes first (review 46, Kimi). */
+export const unfundedEnds = (l) => Math.min(
+  (l.unfunded_since ?? l.created) + ((l.deposit_seen ?? 0) * 2 >= l.deposit_sats ? PART_FUNDED_TTL : UNFUNDED_TTL),
+  l.expires + (l.reserved_by ? TAKE_GRACE : 0));
 
 function publicListing(l) {
   const { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price } = l;

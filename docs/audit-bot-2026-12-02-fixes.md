@@ -631,3 +631,12 @@ Seen live: a seller's wallet took its 575-sat fee out of the deposit (listing `b
 | A seller who closed the page heard nothing | The watchtower mails the seller once (if they gave an address) when the deposit has been confirmed but short for ten minutes ("Your LazSwap listing needs one more step": open LazSwap; it resizes itself if a little short, otherwise says how much; when it ends). `short_sent` is kept apart from the "taken" mail's `sent`. |
 | Technical wording, raw sats | Coin amounts with the ticker: "0.00925625 SPM has arrived; 0.00004111 SPM more is needed (a second payment costs a little extra to spend)…", "Waiting for 0.00928648 SPM at the deposit address." Chinese for all, status names translated. |
 | Tests | Server: `unfunded_ends` on the public view (2 h from making); the mail after exactly 600 s, once, apart from the taken mail, none without an address. Page: the coin-amount notes, `unfunded_ends` known, the top-up-on-its-way note with no pay box, then the resize once it confirms. |
+
+### Review 46 (A: GREEN WITH CONDITIONS, after deploy on B's GREEN; B: GREEN)
+
+v0.2.10-beta was deployed on Grok's GREEN alone while Kimi was out of quota (Mike's one-time exception, recorded in the build log). Kimi's conditions, fixed here:
+
+| Condition | Fix |
+|---|---|
+| `unfunded_ends` and the short-deposit mail must use the real end, including the listing's own TTL and any take grace | `unfundedEnds(l)` is the earlier of the deposit rule and `l.expires` (+ `TAKE_GRACE` while held). Test: a one-hour listing ends at its hour; with a holder, an hour plus the grace. |
+| A freshly relisted record showed the full "fund the listing" pay box until its deposit was read | The new record is written with `deposit_have` (what arrived), `deposit_missing: 0` and `deposit_full: true`: it was made to fit those coins. Test: after the relist, `deposit_missing` 0 and `deposit_have` the coins there. |
