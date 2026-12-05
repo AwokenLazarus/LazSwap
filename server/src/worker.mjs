@@ -1,4 +1,5 @@
 // The Cloudflare Worker around api.mjs and watch.mjs: HTTP in, JSON out, and a timer.
+import { boardHtml } from "./board.mjs";
 import wasm from "../../web/lazswap.wasm";
 import { loadSwap } from "../../web/lazswap.mjs";
 import { Chain, EXPLORERS, TIP_TTL_MS } from "../../web/chain.mjs";
@@ -65,7 +66,14 @@ const json = (status, body) => new Response(JSON.stringify(body), {
 });
 
 // Public reads served from Cloudflare's cache, and for how long.
-const CACHED = { "/api/health": 10, "/api/listings": 10, "/api/price": 60, "/api/market": 300 };
+const CACHED = { "/api/health": 10, "/api/listings": 10, "/api/price": 60, "/api/market": 300, "/api/board.html": 30 };
+// The no-JavaScript listings page: no script, form, frame or inline style may run on it.
+const HTML_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "content-security-policy": "default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
 
 export default {
   async fetch(request, env, ctx) {
@@ -102,6 +110,17 @@ export default {
         const e = await environment(env);
         try { await e.mail(env.SMTP_USER, "LazSwap mail test (from the server)", "This is a test of LazSwap's alert mail, sent by the server. No action needed."); } catch (err) { throw new HttpError(502, String(err.message).slice(0, 200)); }
         return json(200, { sent: true });
+      }
+      // The listings as plain HTML, for visitors with JavaScript off (Mike, 2026-12-05). Read only.
+      if (url.pathname === "/api/board.html") {
+        if (request.method !== "GET") throw new HttpError(405, "method not allowed");
+        const e = await environment(env);
+        const { listings } = await handle(e, "GET", "/api/listings", null, ip);
+        let price = null;
+        try { price = await handle(e, "GET", "/api/price", null, ip); } catch { price = null; }
+        const page = new Response(boardHtml({ listings, price, zh: url.searchParams.get("lang") === "zh" }), { status: 200, headers: { ...HTML_HEADERS, "cache-control": `public, max-age=${CACHED["/api/board.html"]}` } });
+        ctx?.waitUntil(caches.default.put(request, page.clone()));
+        return page;
       }
       const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"), request.headers.get("x-lazswap-operator"));
       if (cacheable) {

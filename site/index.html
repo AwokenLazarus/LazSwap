@@ -8,6 +8,7 @@
 <meta name="robots" content="noindex">
 <meta name="theme-color" content="#1a1611">
 <link rel="stylesheet" href="/app/style.css">
+<noscript><link rel="stylesheet" href="/app/nojs.css"></noscript>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon-48.png" sizes="48x48" type="image/png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -32,6 +33,18 @@
 </header>
 </div>
 <main class="wrap">
+  <noscript>
+    <div class="nojs-box" lang="en">
+      <p><b>JavaScript is off.</b> You can read how LazSwap works below, and <a href="/api/board.html">see the current listings on a page that needs no JavaScript</a>.</p>
+      <p>Taking or posting a listing needs JavaScript. That is what keeps LazSwap non-custodial: your keys are made and used in your own browser, and are never sent to us or anyone else. Without code running in your browser, someone else would have to hold them.</p>
+      <p>To check exactly what runs, each release and its file hashes are <a href="https://github.com/AwokenLazarus/LazSwap/releases" rel="noopener noreferrer">published on GitHub</a>, and you can run the page from your own computer. Then turn JavaScript on for this site only.</p>
+    </div>
+    <div class="nojs-box" lang="zh-CN">
+      <p><b>JavaScript 已关闭。</b>你可以阅读下方的 LazSwap 说明，或<a href="/api/board.html?lang=zh">在无需 JavaScript 的页面查看当前挂单</a>。</p>
+      <p>接单或挂单需要 JavaScript。这正是 LazSwap 非托管的原因：你的密钥在你自己的浏览器中生成和使用，绝不会发送给我们或任何人。如果浏览器里没有代码运行，就只能由别人替你保管密钥。</p>
+      <p>想核实运行的代码：每个版本及其文件哈希都<a href="https://github.com/AwokenLazarus/LazSwap/releases" rel="noopener noreferrer">发布在 GitHub 上</a>，你也可以在自己的电脑上运行本页面。然后只为本站开启 JavaScript。</p>
+    </div>
+  </noscript>
   <p id="status" class="status" role="status">Loading…</p>
 
   <section id="tab-board">

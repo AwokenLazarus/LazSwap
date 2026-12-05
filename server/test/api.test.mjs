@@ -1,5 +1,6 @@
 // The server and its watchtower against the real swap code (web/lazswap.wasm) and chains
 // that exist only in memory.   node --test server/test/
+import { boardHtml } from "../src/board.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -1631,4 +1632,21 @@ test("the market view shows price history and finished swaps as amounts and time
   const n = await get(env, "/api/market");
   assert.equal(n.prices, null);
   assert.equal(n.swaps.length, 1);
+});
+
+test("the no-JavaScript listings page escapes what it shows and labels the bot", () => {
+  const l = (o) => ({ id: "x", status: "open", funded: true, bot: false, terms: { chain_a: "btc", chain_b: "xbt", amount_a: 140_000, amount_b: 50_000_000 }, ...o });
+  const html = boardHtml({ listings: [l({ bot: true }), l({ status: "reserved", terms: { chain_a: "xbt", chain_b: "btc", amount_a: 289_800_000, amount_b: 800_000 } })], price: { mid: 0.0028, btc_usd: 90_000, xbt_usd: 252 } });
+  assert.match(html, /Lazarus bot/);
+  assert.match(html, /Trader/);
+  assert.match(html, /being taken/);
+  assert.match(html, /1 SPM = 357\.1 XBT/);
+  assert.doesNotMatch(html, /<script|\son[a-z]+=/i, "no script, no handlers");
+  // Nothing from a listing reaches the page unescaped.
+  const evil = boardHtml({ listings: [l({ terms: { chain_a: "<b>", chain_b: "xbt", amount_a: "<img src=x onerror=1>", amount_b: 1 } })], price: null });
+  assert.doesNotMatch(evil, /<img|<b>/);
+  assert.match(evil, /No market price right now/);
+  const zh = boardHtml({ listings: [], price: null, zh: true });
+  assert.match(zh, /lang="zh-CN"/);
+  assert.match(zh, /暂时没有挂单/);
 });

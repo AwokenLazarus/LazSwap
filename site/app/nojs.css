@@ -1,0 +1,9 @@
+/* Only with JavaScript off (loaded from <noscript> in index.html; Mike, 2026-12-05). The page
+   reads as a document: the notice, the coin names, the steps and How it works. Everything that
+   needs the page's code (the board, Sell, My swaps, the language switch, the charts) is hidden
+   rather than left stuck on "Loading…". The listings are on /api/board.html. */
+#status, #board, #snapshot, #take, .activity, #tabs button, #lang-switch, #tab-sell, #tab-mine { display: none !important; }
+#tab-how[hidden] { display: block !important; margin-top: 2.5rem; }
+.nojs-box { margin: 1rem 0; padding: 0.9rem 1.1rem; border: 1px solid var(--line-strong); border-radius: var(--r); background: var(--bg-card); }
+.nojs-box p { margin: 0 0 0.6rem; }
+.nojs-box p:last-child { margin-bottom: 0; }

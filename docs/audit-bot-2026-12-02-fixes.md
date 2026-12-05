@@ -535,3 +535,14 @@ Mike: label the chains "Bitcoin XBT" and "SHA-256 SPM", and warn that other exch
 ### Review 32 condition (B: GREEN WITH CONDITIONS)
 
 Every place that names an SPM wallet now says it shows the coin as "BTC": the wrong-wallet cards (both kinds, English and Chinese, through `aWallet`/`zhWallet`) and the two payment headings ("Pay from your SPM wallet (it shows the coin as BTC), …", "Fund the listing: send from your SPM wallet (it shows the coin as BTC) to"; patterns updated, checked in Chinese).
+
+## Without JavaScript (Mike, 2026-12-05: "ensure the page loads without javascript for security")
+
+The swap itself needs the page's code: keys are made and used in the visitor's browser (that is what keeps it non-custodial). Without JavaScript the page now reads as a document instead of hanging on "Loading…".
+
+| Change | Detail |
+|---|---|
+| Notice | `<noscript>` boxes in English and Chinese: why taking/posting needs JavaScript, that keys never leave the browser, where to verify the code (GitHub releases, run locally), and a link to the listings page. |
+| `site/app/nojs.css` | Loaded only from `<noscript>` in `<head>` (CSP `style-src 'self'` allows it; no inline style). Hides what needs code (status line, board, snapshot, take, Market activity, tab buttons, language switch, Sell, My swaps) and shows How it works. |
+| `/api/board.html` | `server/src/board.mjs`: the listings as plain HTML from the same data as `/api/listings` and `/api/price` (bot/trader label, state, amounts, dollar values, 1 SPM = N XBT, coin-name note), English or `?lang=zh`. Every value escaped; no script, form or inline style; `<meta refresh 60>`. Served by the Worker with `content-security-policy: default-src 'none'; style-src 'self'; font-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `nosniff`, `no-referrer`; cached 30 s by URL; the board's read limit applies on a miss. Test: labels, states, price line, escaping of hostile terms, no `<script>`/handlers, Chinese. |
+| Checked | Chrome with JavaScript disabled, 1100 and 390 px: the notice, names note, steps and How it works show; no tab buttons; no horizontal page scroll; the listings page in both languages. |
