@@ -1948,3 +1948,49 @@ test("limits count an IPv6 address by its /56, written out in full", async () =>
   assert.equal(ipKey("2001:db8:aa:bb12:1::1"), ipKey("2001:db8:aa:bbff::7"), "one /56");
   assert.notEqual(ipKey("2001:db8:aa:bb12::1"), ipKey("2001:db8:aa:cc12::1"));
 });
+
+test("one address holds one listing at a time", async () => {
+  // Deep review, 2026-12-05.
+  const env = world();
+  const one = await list(env, null, 21), two = await list(env, null, 22);
+  const hold = async (id, who, ip) => handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: await sha(who) }, ip);
+  await hold(one.id, "a", "1.1.1.1");
+  await assert.rejects(hold(two.id, "b", "1.1.1.1"), (e) => e.status === 429 && /another listing/.test(e.message));
+  await hold(two.id, "c", "2.2.2.2");
+  await hold(one.id, "a", "1.1.1.1"); // its own, again
+  // The hold has run out, but its listing still cannot be cancelled for the grace after it: the
+  // address waits that long too (review 57c).
+  env.clock += 21 * 60;
+  await assert.rejects(hold(two.id, "d", "1.1.1.1"), (e) => e.status === 429);
+  env.clock += 46 * 60;
+  await hold(two.id, "d", "1.1.1.1");
+});
+
+test("two holds of different listings at once from one address: one gets its listing", async () => {
+  // Review 57 (both reviewers).
+  const env = world();
+  const one = await list(env, null, 21), two = await list(env, null, 22);
+  const hold = async (id, who) => handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: await sha(who) }, "9.9.9.9");
+  const both = await Promise.allSettled([hold(one.id, "a"), hold(two.id, "b")]);
+  assert.equal(both.filter((r) => r.status === "fulfilled").length, 1, both.map((r) => r.reason?.message).join("; "));
+  const held = [await env.store.get("listing", one.id), await env.store.get("listing", two.id)].filter((l) => l.status === "reserved");
+  assert.equal(held.length, 1);
+  // A hold that the listing refused gives the address's place back.
+  const env2 = world();
+  const x = await list(env2, null, 21), y = await list(env2, null, 22);
+  await handle(env2, "POST", `/api/listings/${x.id}/reserve`, { auth_hash: await sha("first") }, "1.1.1.1");
+  await assert.rejects(handle(env2, "POST", `/api/listings/${x.id}/reserve`, { auth_hash: await sha("second") }, "2.2.2.2"), (e) => e.status === 409);
+  await handle(env2, "POST", `/api/listings/${y.id}/reserve`, { auth_hash: await sha("second") }, "2.2.2.2");
+});
+
+test("a hold tried again and refused keeps the address's place for the first hold's grace", async () => {
+  // Review 57e.
+  const env = world();
+  const one = await list(env, null, 21), two = await list(env, null, 22);
+  const hold = async (id, who, ip) => handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: await sha(who) }, ip);
+  await hold(one.id, "a", "1.1.1.1");
+  env.clock += 21 * 60; // the hold is over; the listing's grace is not
+  await hold(one.id, "z", "3.3.3.3"); // someone else holds it now
+  await assert.rejects(hold(one.id, "a", "1.1.1.1"), (e) => e.status === 409);
+  await assert.rejects(hold(two.id, "a2", "1.1.1.1"), (e) => e.status === 429, "still within the first hold's grace");
+});

@@ -81,6 +81,11 @@ fn a_take_is_part_of_the_position_from_its_payment_and_coming_back_counts_as_hom
     }
     assert!(deals(&[], &[take(BP::Refunded)]).0.is_empty());
     assert!(deals(&[], &[take(BP::Done)]).0.is_empty(), "paid out but never collected: a ledger loss, not a position");
+    // Ended as lost with nothing received (review 57): a ledger loss too, never a sale for nothing.
+    let mut lost = take(BP::Done);
+    lost.got = Some(0);
+    let (d, back) = deals(&[], std::slice::from_ref(&lost));
+    assert!(d.is_empty() && back == (0, 0), "{d:?} {back:?}");
 }
 
 // ---- Review 14, R14-1: everything owed out of a wallet, while its coins are still there.

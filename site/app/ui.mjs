@@ -331,8 +331,8 @@ const CHECK = {
 };
 // What happens to the other chain's coins sent here by mistake.
 const MISTAKE = {
-  seller: "Sent the other coin by mistake? This page sends it back to your refund address on that coin's chain, while it is open.",
-  taker: "Sent the other coin by mistake? It comes back to your refund address on that coin's chain at your refund time.",
+  seller: "Sent the other coin by mistake? This page sends it back to the address you gave for that coin, while it is open.",
+  taker: "Sent the other coin by mistake? It comes back to the address you gave for that coin at your refund time.",
 };
 function payBox(label, address, amount, chain, role = "taker") {
   const box = el("div", { className: `pay-wrap pay-${chain}` });
@@ -442,18 +442,18 @@ function card(r) {
     const oc = other(t.chain_a), what = w.copy ? `A copy of your payment` : `${coins(w.value)} ${NAME[oc]} sent to this swap's address with ${aWallet(oc)}`;
     if (zh) {
       const who = w.copy ? "你付款的一份副本" : `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${zhWallet(oc)}转到了这个兑换地址，它`;
-      c.append(el("div", { className: "warnbox" }, `${who}出现在 ${NAME[oc]} 链上（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已退回" : "本页面会把它退回"}到你在 ${NAME[oc]} 链上的退款地址${w.done ? "" : `，时间为你的退款时间 ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}：`, txLink(oc, w.txid, "退款交易"), `。该地址属于你填写的退款钱包${w.copy ? "" : `；要使用那里的 ${NAME[oc]}，请把该钱包的私钥导入一个 ${zhWallet(oc)}`}。${w.done ? "" : "在此之前请保留本页面或你的备份。"}`));
+      c.append(el("div", { className: "warnbox" }, `${who}出现在 ${NAME[oc]} 链上（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已退回" : "本页面会把它退回"}到${w.to === "recv" ? `你填写的 ${NAME[oc]} 收款地址` : `你在 ${NAME[oc]} 链上的退款地址`}${w.done ? "" : `，时间为你的退款时间 ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}：`, txLink(oc, w.txid, "退款交易"), `。${w.to === "recv" ? "" : `该地址属于你填写的退款钱包${w.copy ? "" : `；要使用那里的 ${NAME[oc]}，请把该钱包的私钥导入一个 ${zhWallet(oc)}`}。`}${w.done ? "" : "在此之前请保留本页面或你的备份。"}`));
       continue;
     }
-    c.append(el("div", { className: "warnbox" }, `${what} is on the ${NAME[oc]} chain (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has come back" : "This page sends it back"} to your refund address on the ${NAME[oc]} chain${w.done ? "" : ` at your refund time, ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}: `, txLink(oc, w.txid, "the refund"), `. That address belongs to the wallet you gave for refunds; ${w.copy ? "" : `to spend ${NAME[oc]} there, open that wallet's key in ${aWallet(oc)}. `}Keep this page or your backup until then.`));
+    c.append(el("div", { className: "warnbox" }, `${what} is on the ${NAME[oc]} chain (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has come back" : "This page sends it back"} to ${w.to === "recv" ? `the ${NAME[oc]} address you gave to receive at` : `your refund address on the ${NAME[oc]} chain`}${w.done ? "" : ` at your refund time, ${new Date((r.refund_time + 3600) * 1000).toLocaleString()}`}: `, txLink(oc, w.txid, "the refund"), `. ${w.to === "recv" ? "" : `That address belongs to the wallet you gave for refunds; ${w.copy ? "" : `to spend ${NAME[oc]} there, open that wallet's key in ${aWallet(oc)}. `}`}Keep this page or your backup until then.`));
   }
   for (const [key, w] of Object.entries(r.deposit_twins || {})) {
     const oc = other(t.chain_b);
     if (zh) {
-      c.append(el("div", { className: "warnbox" }, `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${zhWallet(oc)}转到了这个挂单的存款地址（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已被归集" : "本页面正在把它归集"}回你在 ${NAME[oc]} 链上的退款地址：`, txLink(oc, w.txid, "归集交易"), `。该地址属于你填写的退款钱包；要使用那里的 ${NAME[oc]}，请把它的私钥导入一个 ${zhWallet(oc)}。`));
+      c.append(el("div", { className: "warnbox" }, `有 ${coins(w.value)} ${NAME[oc]} 被人用 ${zhWallet(oc)}转到了这个挂单的存款地址（`, txLink(oc, key.split(":")[0], "查看"), `）。${w.done ? "它已被归集" : "本页面正在把它归集"}到${w.to === "recv" ? `你填写的 ${NAME[oc]} 收款地址` : `你在 ${NAME[oc]} 链上的退款地址`}：`, txLink(oc, w.txid, "归集交易"), w.to === "recv" ? "。" : `。该地址属于你填写的退款钱包；要使用那里的 ${NAME[oc]}，请把它的私钥导入一个 ${zhWallet(oc)}。`));
       continue;
     }
-    c.append(el("div", { className: "warnbox" }, `${coins(w.value)} ${NAME[oc]} was sent to this listing's deposit address with ${aWallet(oc)} (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has been swept back" : "This page is sweeping it back"} to your refund address on the ${NAME[oc]} chain: `, txLink(oc, w.txid, "the sweep"), `. That address belongs to the wallet you gave for refunds; to spend ${NAME[oc]} there, open its key in ${aWallet(oc)}.`));
+    c.append(el("div", { className: "warnbox" }, `${coins(w.value)} ${NAME[oc]} was sent to this listing's deposit address with ${aWallet(oc)} (`, txLink(oc, key.split(":")[0], "view"), `). ${w.done ? "It has been swept back" : "This page is sweeping it back"} to ${w.to === "recv" ? `the ${NAME[oc]} address you gave to receive at` : `your refund address on the ${NAME[oc]} chain`}: `, txLink(oc, w.txid, "the sweep"), w.to === "recv" ? "." : `. That address belongs to the wallet you gave for refunds; to spend ${NAME[oc]} there, open its key in ${aWallet(oc)}.`));
   }
   const links = el("p", { className: "small" });
   if (r.lock_a_txid) links.append(txLink(t.chain_a, r.lock_a_txid, "buyer's payment"), " · ");

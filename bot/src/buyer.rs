@@ -190,7 +190,9 @@ pub fn deals(records: &[crate::seller::Record], takes: &[Purchase]) -> (Vec<Deal
                 if p.terms.chain_a == Coin::Xbt { back.0 += p.terms.amount_a } else { back.1 += p.terms.amount_a }
             }
             // Paid out and never collected: nothing came; a loss in the ledger, not a position.
-            Phase::Done if p.got.is_none() => {}
+            // The same for a purchase ended as lost with nothing received (review 57): kept as a
+            // deal it was a sale for nothing, the newest one, and the refill priced from it.
+            Phase::Done if p.got.is_none() || p.got == Some(0) => {}
             _ => {
                 // What was paid, with its fee; what came, or will come less the claim's fee at
                 // the guard rung (review 15).
@@ -540,6 +542,16 @@ impl Bot<'_> {
             let spent = b.lock_spends(&Lock { tx: lb.tx.clone(), vout: lb.vout, address: self.address(&lb.script.to_p2wsh())?, script: lb.script.clone(), kt, ks, owner: ks });
             // The seller's own refund, buried: nothing else ends this phase.
             if spent.claim.is_none() && spent.refund.as_ref().is_some_and(|r| r.confirmations >= SETTLED) {
+                // And was paid the bot's payment as well (it had the secret from a claim that never
+                // confirmed): that is a loss, and the end. It is booked (nothing arrived) and a
+                // person is told; before, the record went back and forth between two phases for
+                // ever, was never booked, and stopped every later take (deep review, 2026-12-05).
+                let paid_out = a.lock_spends(&self.lock_a(p)?).claim.filter(|c| c.confirmations >= SETTLED && p.cancel_tx.as_ref().is_none_or(|t| t.compute_txid() != c.txid));
+                if paid_out.is_some() {
+                    p.got = Some(0);
+                    self.keep(p, Some(Phase::Done), "Lost: the seller took its coins back and collected the payment as well.")?;
+                    return Err(Error::Stop(format!("purchase {}: the seller refunded its lock and collected the bot's payment of {} sats of {:?}; nothing arrived. Booked as a loss", p.id, p.terms.amount_a, p.terms.chain_a)));
+                }
                 return self.take_lost(p, "The seller took its coins back first.", 1);
             }
             if p.claim_first.is_none() {

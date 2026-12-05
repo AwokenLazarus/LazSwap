@@ -157,8 +157,10 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                 let utxos: Vec<Utxo> = field(req, "utxos")?;
                 Ok(tx_out(&wallet::sweep(st.chain_b, &st.deposit_key, &utxos, st.refund_b.clone(), st.fee_rate_b).map_err(err)?))
             }
-            // Coins sent to the deposit's address on the OTHER chain (a wrong wallet, or a copy):
-            // the same sweep to the same refund script, signed that chain's way, at its fee rate.
+            // Coins sent to the deposit's address on the OTHER chain (a wrong wallet, or a copy): the
+            // same sweep, signed that chain's way, at its fee rate, to the seller's receive address,
+            // which is the one given for that chain (deep review, 2026-12-05: not the refund script,
+            // an address given for the listing's own chain).
             "seller_withdraw_twin" => {
                 let st: SellerState = state(req)?;
                 let utxos: Vec<Utxo> = field(req, "utxos")?;
@@ -167,7 +169,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
                     sign::Chain::Btc => sign::Chain::Xbt,
                     sign::Chain::Xbt => sign::Chain::Btc,
                 };
-                Ok(tx_out(&wallet::sweep(other, &st.deposit_key, &utxos, st.refund_b.clone(), rate).map_err(err)?))
+                Ok(tx_out(&wallet::sweep(other, &st.deposit_key, &utxos, st.seller.listing().map_err(err)?.recv_a, rate).map_err(err)?))
             }
             "taker_new" => {
                 let terms: protocol2::Terms = field(req, "terms")?;

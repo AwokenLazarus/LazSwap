@@ -206,7 +206,8 @@ fn a_replayed_payment_has_a_refund_signed_for_the_other_chain() {
     let key = sign::pubkey(&[4; 32]).unwrap();
     let here = taker.refund(&paid).unwrap();
     let twin = taker.refund_twin(&paid).unwrap();
-    assert_eq!(twin.output[0].script_pubkey, script(7), "the same refund address");
+    assert_eq!(twin.output[0].script_pubkey, script(6), "the receive address: the one given for that chain (deep review, 2026-12-05)");
+    assert_eq!(here.output[0].script_pubkey, script(7), "the ordinary refund still goes to the refund address");
     assert_eq!(twin.input[0].previous_output, here.input[0].previous_output, "the same outpoint: the copy has the same txid");
     // The twin verifies on XBT and not on BTC; the ordinary refund the other way round.
     let on = |c: Chain, tx: &Transaction| {

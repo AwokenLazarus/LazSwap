@@ -590,7 +590,7 @@ export class Flow {
         // Its copy's refund is signed now, from the payment itself, and kept: the copy may be put
         // on the other chain at any time, even long after the swap (review 19, R19-3).
         const made = this.swap({ op: "taker_refund_twin", state: rec.state, lock_a_tx: seen.hex }).refund_a_tx;
-        (rec.twin_refunds ||= {})[`${chosen.txid}:${chosen.vout}`] = { txid: made.txid, hex: made.hex, value: chosen.value, copy: true, done: false };
+        (rec.twin_refunds ||= {})[`${chosen.txid}:${chosen.vout}`] = { txid: made.txid, hex: made.hex, value: chosen.value, copy: true, done: false, to: "recv" };
         // A Bitcoin payment's collection by the seller is valid on XBT too: the seller could take
         // the copy as well. Such a swap stops here, and both copies come back at the refund time.
         if (terms.chain_a === "btc") {
@@ -782,7 +782,7 @@ export class Flow {
       if (!tx) continue;
       let made;
       try { made = this.swap({ op: "taker_refund_twin", state: rec.state, lock_a_tx: tx.hex }).refund_a_tx; } catch { continue; }
-      (rec.twin_refunds ||= {})[key] = { txid: made.txid, hex: made.hex, value: u.value, copy: u.txid === rec.lock_a_txid, done: false };
+      (rec.twin_refunds ||= {})[key] = { txid: made.txid, hex: made.hex, value: u.value, copy: u.txid === rec.lock_a_txid, done: false, to: "recv" };
       changed = true;
     }
     const due = ((await there.tip().catch(() => null))?.mediantime || 0) > rec.refund_time;
@@ -826,7 +826,7 @@ export class Flow {
     if (fresh.length) {
       try {
         const made = this.swap({ op: "seller_withdraw_twin", state: rec.state, utxos: fresh.map((u) => ({ txid: u.txid, vout: u.vout, value: u.value })), fee_rate: await this.feeRate(oc) });
-        for (const u of fresh) (rec.deposit_twins ||= {})[`${u.txid}:${u.vout}`] = { txid: made.txid, hex: made.hex, value: u.value, done: false };
+        for (const u of fresh) (rec.deposit_twins ||= {})[`${u.txid}:${u.vout}`] = { txid: made.txid, hex: made.hex, value: u.value, done: false, to: "recv" };
         changed = true;
       } catch { /* too small to sweep, or unreadable: tried again next time */ }
     }

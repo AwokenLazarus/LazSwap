@@ -325,6 +325,10 @@ async function reserve(env, id, body, ip) {
   const free = l.status === "open" || (l.status === "reserved" && l.reserved_until <= now) || mine;
   if (!free) throw new HttpError(409, `the listing is ${l.status}`);
   if (l.expires - now < RESERVE_SECS) throw new HttpError(409, "this listing's price ends soon: wait for the seller's next listing");
+  // One address (one /56) holds one listing at a time (deep review, 2026-12-05): a hold costs
+  // nothing and a fresh token passed every per-taker rule, so one address could keep several
+  // listings "being taken" for hours, and their sellers could not reprice them. A buyer takes one
+  // listing at a time; the same listing may be held again (its extensions).
   const h = (l.holds ||= { day: 0, n: 0, takers: {} });
   if (now - h.day > 86400) Object.assign(h, { day: now, n: 0, takers: {} });
   const t = (h.takers[who] ||= { n: 0, last: 0 });
@@ -334,7 +338,31 @@ async function reserve(env, id, body, ip) {
   if (Object.keys(h.takers).length > 40) delete h.takers[Object.keys(h.takers)[0]];
   l.reserved_by = who;
   l.reserved_until = now + RESERVE_SECS;
-  await save(env, l, "reserved", "open,reserved");
+  // The address's one place is taken before the listing is written, in one conditional write
+  // (review 57): two holds of different listings sent at once both passed a read made beforehand.
+  // The place is kept for as long as the hold keeps the seller from cancelling: the hold itself
+  // and the grace after it (review 57c: with the place freed at the hold's end, one address still
+  // had a second listing its seller could not reprice). A take frees it at once (see `take`), so
+  // only a hold left unpaid makes its address wait.
+  const until = now + RESERVE_SECS + TAKE_GRACE;
+  const other = await env.store.get("holder", ip);
+  const busy = () => new HttpError(429, "you are holding another listing, or held one without paying in the last hour: pay for that one, or try later");
+  if (other && other.status !== id && other.until > now) throw busy();
+  const rev = other ? other.rev || 0 : 0;
+  const mine2 = other
+    ? await env.store.put("holder", ip, id, { updated: now, until, rev: rev + 1 }, [other.status], null, rev)
+    : await env.store.claim("holder", ip, id, { updated: now, until, rev: 1 });
+  if (!mine2) throw busy();
+  try {
+    await save(env, l, "reserved", "open,reserved");
+  } catch (e) {
+    // The listing was not held this time: the address's place goes back to what it was, if it is
+    // still this request's. An earlier hold of this same listing by this address keeps its own
+    // end (review 57e: cleared, the address could hold a second listing inside the first's grace).
+    const was = other && other.status === id ? other.until : 0;
+    await env.store.put("holder", ip, id, { updated: now, until: was, rev: rev + 2 }, [id], null, rev + 1).catch(() => {});
+    throw e;
+  }
   return { reserved_until: l.reserved_until };
 }
 
@@ -391,6 +419,9 @@ async function take(env, id, body, ip) {
     lock_a: { chain: l.terms.chain_a, txid: checked.lock_a_txid, vout, hex: seen.hex, script: checked.lock_a_witness_script, kt: checked.kt, ks: checked.ks, owner: checked.kt },
     refund_a_tx: refund, refund_a_time: checked.refund_a_time, locked: null, finisher: null, refund_b_tx: null, log: [] };
   await save(env, l, "taken", "open,reserved", ACTIVE);
+  // The hold became a take: its address is free to hold another listing (best effort).
+  const held = await env.store.get("holder", ip).catch(() => null);
+  if (held?.status === id) await env.store.put("holder", ip, id, { ...held, updated: now, until: 0, rev: (held.rev || 0) + 1 }, [id], null, held.rev || 0).catch(() => {});
   // The taker's refund goes on the watchtower's list at once, whatever happens to the listing.
   await keepRefund(env, l);
   l.swap.refund_kept = true;

@@ -739,3 +739,15 @@ The buyer's fee check uses `top_claim_rate`, what the dearest claim actually bui
 | Bot: a slot with no quote for a round (coins unconfirmed, a thin book) lost its price record and then waited a whole new window | `price::watch_sample` and `keep_watching`: in such a round the slot records what it would ask or give at the full skew; a real gap in prices still starts the window again |
 | Page: a smaller listing that the server refuses left the deposit with no way out | `withdraw` tries the post once more; refused with an answer, the plan is dropped and the deposit swept; unreachable, nothing changes. The button shows while the plan is unposted |
 | Page: restoring a backup could put an older copy over a record that had gone further | A record holding a lock, refund, finisher, claims or a relist the backup's copy lacks is kept |
+
+### Reviews 56 and 56c (both GREEN at `8f9562d`; deployed as v0.2.14-beta)
+
+`withdraw` drops an unposted relist only when the new listing's own post was answered 400, 403 or 429 and a fresh read shows the old listing cancelled or expired; anything else changes nothing.
+
+## Deep review, round 57
+
+| Finding | Fix |
+|---|---|
+| Holds are free; a fresh token passed every per-taker rule, so one address kept several listings held, and their sellers (the bot included, seen live) could not reprice | Server: one address (/56) holds one listing at a time (`holder/<ip>` names the listing and its hold's end); the same listing may be held again |
+| Bot as buyer: after a lost race (the seller refunded lock B and collected lock A with the secret) the purchase went between `Lost` and `Claiming` for ever, was never booked, and stopped every later take | In `Claiming`, the seller's refund of lock B buried and lock A paid out by a claim that is not the bot's cancel: `Done` with `got = 0` (booked as a loss by the ledger) and `Error::Stop` (an alert) |
+| Coins at a swap's address on the OTHER chain (a wrong wallet, or a copy) were returned to the refund script, an address given for the chain paid from; where that was an exchange's deposit address, nobody held its key on the other chain | Engine: `Taker::refund_twin` pays the taker's `recv_b`, and `seller_withdraw_twin` the seller's `recv_a`: each is the address that party gave for that chain. New wasm `3fb4805d…`. Page: new twin records carry `to: "recv"` and are worded so; ones signed before keep their wording; the help text says "the address you gave for that coin" |

@@ -413,11 +413,15 @@ impl Taker {
         Ok(refund)
     }
 
-    /// The same refund for a copy of the payment on the other chain: a payment from coins that
-    /// exist on both chains can be replayed there, and this returns that copy to the same refund
-    /// script, signed the other chain's way (Mike, 2026-12-04: replay protection).
+    /// The same refund for coins at the lock's address on the OTHER chain: a copy of the payment
+    /// (coins that exist on both chains can be replayed there), or a payment made with the wrong
+    /// wallet. Signed the other chain's way (Mike, 2026-12-04: replay protection). They go to the
+    /// taker's receive address, which is the one the taker gave for that chain (deep review,
+    /// 2026-12-05: they went to the refund script, an address given for the chain paid from; where
+    /// that was an exchange's deposit address, nobody held its key on this chain).
     pub fn refund_twin(&self, lock_a_tx: &Transaction) -> Result<Transaction, Error> {
         let mut other = self.clone();
+        other.refund_a = self.recv_b.clone();
         other.terms.chain_a = match self.terms.chain_a {
             sign::Chain::Btc => sign::Chain::Xbt,
             sign::Chain::Xbt => sign::Chain::Btc,

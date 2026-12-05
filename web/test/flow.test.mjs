@@ -1935,7 +1935,7 @@ test("a copy first put on the other chain weeks after the swap still comes back 
   assert.equal(t.twin_refunds[copyKey].done, true);
 });
 
-test("BTC sent to an XBT listing's deposit address is swept back to the seller's refund address on the BTC chain", async () => {
+test("BTC sent to an XBT listing's deposit address is swept to the seller's BTC address", async () => {
   const w = world();
   const seller = w.party();
   let s = await seller.list({ sell: "xbt", amount: 40_000_000, want: 15_000_000, receive: addr(1).address, refund: addr(2).address });
@@ -1947,7 +1947,10 @@ test("BTC sent to an XBT listing's deposit address is swept back to the seller's
   w.ledgers.btc.mine(); w.ledgers.btc.mine();
   s = (await seller.twinStep(s)) || s;
   assert.equal(s.deposit_twins[key].done, true);
-  assert.ok(w.ledgers.btc.received(addr(2).address) > 200_000, "on the seller's refund address, on the BTC chain");
+  // To the seller's receive address, the one given for BTC (deep review, 2026-12-05); the refund
+  // address was given for XBT, and may be one nobody holds a key for on the BTC chain.
+  assert.ok(w.ledgers.btc.received(addr(1).address) > 200_000, "on the seller's BTC address");
+  assert.equal(w.ledgers.btc.received(addr(2).address), 0);
 });
 
 test("a deposit coin from before the split (unspent on both chains) is not swept from the other chain: that would spend the real deposit", async () => {
