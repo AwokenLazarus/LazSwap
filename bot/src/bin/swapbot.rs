@@ -806,10 +806,14 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             None
         }
     };
+    // Every coin of each wallet as read this round: a listing taken off the board gives its
+    // coins back from here, so its replacement can be made in the same round (note 11).
+    let mut read: HashMap<&str, Coins> = HashMap::new();
     for c in [Coin::Xbt, Coin::Btc] {
         match ctx.bot.chain(c).utxos(&ctx.wallet_address(c)) {
             Ok(us) => {
                 let us: Coins = us.into_iter().filter(|u| u.value >= wallet::DUST).collect();
+                let all = us.clone();
                 let confirmed = us.iter().filter(|u| u.confirmed).map(|u| u.value).sum::<u64>();
                 wallets.insert(name(c), (confirmed, us.iter().map(|u| u.value).sum::<u64>()));
                 there.extend(us.iter().map(|u| (u.txid, u.vout)));
@@ -819,6 +823,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                     log(format!("{} BTC coin(s) also unspent on the XBT chain are left alone (replay)", twinned.len()));
                 }
                 spare.insert(name(c), free);
+                read.insert(name(c), all);
             }
             Err(e) => log(format!("the {} wallet is unreadable: {e}", name(c))),
         }
@@ -843,8 +848,9 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
     // A deposit on Hold is the same signed payment, and can be resumed (review 15).
     let deposit = rebal_state.deposit();
     let pending_recs: Vec<Record> = pending.iter().map(|(_, r)| r.clone()).collect();
-    let owed = buyer::owed(&recs, &pending_recs, &takes, deposit, &there);
-    let owed_of = |c: Coin| if c == Coin::Xbt { owed.0 } else { owed.1 };
+    // A listing taken off this round and replaced takes its share out (review 40, R40-3).
+    let mut owed = buyer::owed(&recs, &pending_recs, &takes, deposit, &there);
+    let owed_of = |o: &(u64, u64), c: Coin| if c == Coin::Xbt { o.0 } else { o.1 };
     // Sizes that could not be given a coin although the wallet holds enough in all: the wallet's
     // coins need reshaping (see the end of the round).
     let mut unshaped: HashMap<&str, Vec<u64>> = HashMap::new();
@@ -901,7 +907,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             // Counted: all that is owed out of the wallet (live, pending, takes, a deposit) except
             // this slot's own live listing, and the new listings priced before it this round.
             let own = live.first().map_or(0, |r| buyer::listing_owes(r, &there));
-            let committed = owed_of(cb).saturating_sub(own) + *absorb_drawn.entry(side == Side::SellXbt).or_insert(0u64);
+            let committed = owed_of(&owed, cb).saturating_sub(own) + *absorb_drawn.entry(side == Side::SellXbt).or_insert(0u64);
             let firm_total = held(&firm, Coin::Xbt) as f64 + held(&firm, Coin::Btc) as f64 / b.mid;
             let firm_target = if cb == Coin::Xbt { (firm_total / 2.0) as u64 } else { (firm_total / 2.0 * b.mid) as u64 };
             let fresh = price::listing_quote(side, size, &left, assets, fees, Stock { have: held(&stock, cb), target, committed }, Stock { have: held(&firm, cb), target: firm_target, committed }, &cfg);
@@ -970,25 +976,57 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                     }
                 }
             };
-            if let Some(why) = off {
-                log(format!("slot {slot_name}: taking {} off the board ({why})", rec.id));
-                if !ctx.dry {
-                    let mut r = rec.clone();
-                    match ctx.bot.cancel_listing(&mut r) {
-                        Ok(()) if r.phase != Phase::Listed => {
-                            on_board = on_board.saturating_sub(xbt_value(&rec));
-                            // A buyer got there first: that is paid volume now, counted at once
-                            // so that a later slot this round cannot use it again (re-audit N1).
-                            if r.phase == Phase::Taken {
-                                day_paid += xbt_value(&rec);
-                            }
+            let Some(why) = off else { continue };
+            log(format!("slot {slot_name}: taking {} off the board ({why})", rec.id));
+            if ctx.dry {
+                continue;
+            }
+            let mut r = rec.clone();
+            match ctx.bot.cancel_listing(&mut r) {
+                Ok(()) if r.phase != Phase::Listed => {
+                    on_board = on_board.saturating_sub(xbt_value(&rec));
+                    // A buyer got there first: that is paid volume now, counted at once
+                    // so that a later slot this round cannot use it again (re-audit N1).
+                    if r.phase == Phase::Taken {
+                        day_paid += xbt_value(&rec);
+                        continue;
+                    }
+                }
+                Ok(()) => continue,
+                Err(e) => {
+                    log(format!("slot {slot_name}: {e}"));
+                    continue;
+                }
+            }
+            // Off the board for good (note 11): the new price goes up this round, not the next,
+            // so the slot is empty for seconds, not minutes. Only one listing per slot is ever
+            // live. Its share of the wallet and the book leaves the round's totals, and its own
+            // confirmed coins are free again (BTC ones only if not also unspent on XBT).
+            let released = buyer::listing_owes(&rec, &there);
+            if cb == Coin::Xbt {
+                owed.0 = owed.0.saturating_sub(released);
+            } else {
+                owed.1 = owed.1.saturating_sub(released);
+            }
+            let (sells, n) = buyer::book_reserve(&rec, xbt_withdraw);
+            if let Some(d) = book_drawn.get_mut(&sells) {
+                *d = d.saturating_sub(n);
+            }
+            if let (Some(free), Some(all)) = (spare.get_mut(name(cb)), read.get(name(cb))) {
+                for o in &rec.alloc {
+                    let twin_ok = cb != Coin::Btc || twins.as_ref().is_some_and(|tw| !tw.contains(o));
+                    if let Some(u) = all.iter().find(|u| u.confirmed && (u.txid, u.vout) == *o) {
+                        if twin_ok && !free.iter().any(|f| (f.txid, f.vout) == *o) {
+                            free.push(u.clone());
                         }
-                        Ok(()) => {}
-                        Err(e) => log(format!("slot {slot_name}: {e}")),
                     }
                 }
             }
-            continue;
+            // The replacement's draws, as any new listing's are counted when it is priced.
+            if let (Some(q), Some(f)) = (&quote, fees) {
+                *book_drawn.entry(side == Side::SellXbt).or_insert(0) += q.book_xbt;
+                *absorb_drawn.entry(side == Side::SellXbt).or_insert(0) += q.amount_b + ((if cb == Coin::Xbt { f.xbt } else { f.btc }) * price::VB_LOCK).div_ceil(1000);
+            }
         }
 
         // No listing: fund the deposit if needed, then list.
@@ -1045,7 +1083,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             let floor = price::Config::default().absorb_floor;
             let room = |c: Coin, out: u64| {
                 let whole = if c == Coin::Xbt { total_xbt } else { total_xbt * b.mid };
-                (held(&firm, c).saturating_sub(owed_of(c)).saturating_sub(out) as f64 - whole * floor).max(0.0) as u64
+                (held(&firm, c).saturating_sub(owed_of(&owed, c)).saturating_sub(out) as f64 - whole * floor).max(0.0) as u64
             };
             let room = (room(Coin::Xbt, absorb_drawn.get(&true).copied().unwrap_or(0)), room(Coin::Btc, absorb_drawn.get(&false).copied().unwrap_or(0)));
             // How far each wallet is under half the total value, coins on their way back from the

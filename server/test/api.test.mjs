@@ -1650,3 +1650,31 @@ test("the no-JavaScript listings page escapes what it shows and labels the bot",
   assert.match(zh, /lang="zh-CN"/);
   assert.match(zh, /暂时没有挂单/);
 });
+
+test("a listing whose deposit is already confirmed goes on the board when it is made (note 11)", async () => {
+  const env = world();
+  const make = (seed) => {
+    const seller = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+    return { seller, post: async () => (await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) })).id };
+  };
+  // Funded and confirmed before it is listed: open at once, no watchtower run.
+  const a = make(51);
+  env.chains.xbt.coins.set(a.seller.deposit_address, [{ txid: "d1".repeat(32), vout: 0, value: a.seller.deposit_sats, confirmed: true }]);
+  const ida = await a.post();
+  assert.equal((await env.store.get("listing", ida)).status, "open");
+  assert.ok((await get(env, "/api/listings")).listings.some((l) => l.id === ida));
+  // Only unconfirmed coins, or too few: unfunded until the watchtower sees enough confirmed.
+  const b = make(52);
+  env.chains.xbt.coins.set(b.seller.deposit_address, [{ txid: "d2".repeat(32), vout: 0, value: b.seller.deposit_sats, confirmed: false }]);
+  assert.equal((await env.store.get("listing", await b.post())).status, "unfunded");
+  const c = make(53);
+  env.chains.xbt.coins.set(c.seller.deposit_address, [{ txid: "d3".repeat(32), vout: 0, value: c.seller.deposit_sats - 1, confirmed: true }]);
+  assert.equal((await env.store.get("listing", await c.post())).status, "unfunded");
+  // The chain cannot be read: the listing is still made, unfunded.
+  const d = make(54);
+  const utxos = env.chains.xbt.utxos;
+  env.chains.xbt.utxos = async () => { throw new Error("explorer down"); };
+  const idd = await d.post();
+  env.chains.xbt.utxos = utxos;
+  assert.equal((await env.store.get("listing", idd)).status, "unfunded");
+});

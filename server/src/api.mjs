@@ -185,6 +185,16 @@ async function createListing(env, body, ip, operator = null) {
   // The count of unfunded listings and this one's creation are one statement (re-check, M1).
   if (!(await env.store.claim("listing", id, "unfunded", doc, { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED }))) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   if (email) await env.store.put("email", id, "kept", { updated: now, email });
+  // A deposit already confirmed (the bot's wallet, a seller's coins already there) puts the listing
+  // on the board now, not at the watchtower's next minute: a repriced listing's replacement shows
+  // at once (note 11). The same test as the watchtower's; if the chain cannot be read, it waits.
+  try {
+    const spk = env.swap({ op: "script_address", script: deposit_script, network: env.network }).address;
+    const coins = await env.chains[terms.chain_b].utxos(spk);
+    if (coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0) >= body.deposit_sats) {
+      await env.store.put("listing", id, "open", { ...doc, funded: true, updated: env.now() }, ["unfunded"]);
+    }
+  } catch { /* the watchtower decides at its next run */ }
   return { id };
 }
 

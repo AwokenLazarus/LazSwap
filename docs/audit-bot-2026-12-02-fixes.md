@@ -558,3 +558,16 @@ After 7 mainnet swaps (4 bot sales, 2.5 XBT) and 8 refunds without a loss, and w
 ## Bot per-swap limit 2 → 3 XBT (Mike, 2026-12-05)
 
 So the bot can take the ~3 XBT listings others post (all three outside listings are 2.9–3.0 XBT; two would rebalance it toward even at ~2.5% better than NonKYC, after Mike's 10 XBT deposit leaves it ~70% XBT). `Limits::default()`: `per_swap` and `ceiling` 3 XBT. The confirmation rule the ceiling waited for: Mike reviewed the analysis (round 38: rentable blake2b hashpower can rewrite blocks, and replacement blocks pay their rewards to the attacker, so six confirmations are an accepted risk, not proof of finality) and chose six XBT confirmations with a 3 XBT cap: "6 block re org is very difficult even with rental market being highly available". (An earlier draft of this note argued that a rewrite forfeits about 6 block rewards; review 38 showed that is wrong, since the replacement blocks pay the attacker.) Unchanged: 12 XBT a day, the 0.5 XBT daily loss pause, 30% of the paying coin's stock per swap, one open take, three takes a day, the take rules. Test `caps_per_swap_day_loss_stock_doubling_and_reset` updated (3 XBT allowed, 3 XBT + 1 sat refused; doubling from 3).
+
+## The board stays full when listings are repriced (note 11; Mike, 2026-12-05)
+
+Before: a listing due for refresh, or repriced, was cancelled and `continue`d; the replacement came on the next round (~95 s), and then waited for the server's once-a-minute funding check: 2–3 minutes with nothing in that slot, every slot at once on a price jump.
+
+Round 40 tried make-before-break (the new listing first, the old off once the new was open). Both reviewers: RED. The overlap left two takeable listings counted as one (daily cap, 35% floor, book depth), and a lost replacement could hold a stale listing up. Withdrawn; this replaces it:
+
+| Change | Detail |
+|---|---|
+| Bot: same-round relist | A listing that comes off (refresh, price move, coins gone, no quote) is cancelled first, as before; a stale price never stays up and only one listing per slot is ever live. After a clean cancel (not `Taken`, not an error, not still `Listed`), the new quote is listed in the same round. |
+| Bot: the round's totals (R40-3) | On that clean cancel: the old listing's `listing_owes` leaves `owed` (now mutable; `owed_of(&owed, c)`), its `book_reserve` leaves `book_drawn`, its own confirmed coins return to `spare` (BTC only if not twinned on XBT, never twice), and the replacement's `book_xbt` and `amount_b` + lock fee are added to `book_drawn` / `absorb_drawn`, as for any new listing. Later slots and `take_one` (`room`) in the same round see the new listing, not the old. |
+| Server: open at once | `createListing`: when the deposit already holds enough confirmed coins (the same test as the watchtower's), the listing is stored `open` at once instead of waiting for the next minute's run. A chain read failure leaves it `unfunded` for the watchtower. Test: confirmed enough → open and on the board; unconfirmed, one sat short, or explorer down → unfunded. |
+| Result | The slot is empty only between the cancel and the new listing's POST in the same round: seconds. |
