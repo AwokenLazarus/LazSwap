@@ -1,7 +1,7 @@
 // The LazSwap server: a listings board, a mailbox between the two parties of a swap, and a
 // watchtower (watch.mjs). It never holds a key or a coin. What it stores can at worst be
 // withheld: every transaction it keeps pays an address fixed by the party that signed it.
-import { inputsOf } from "../../web/chain.mjs";
+import { inputsOf, depositCoins } from "../../web/chain.mjs";
 //
 // `env` is { store, swap, chains: {btc, xbt}, now(), mail(to, subject, text), network }.
 //   swap   the wasm function (web/lazswap.mjs)
@@ -14,6 +14,9 @@ const LISTING_TTL = 30 * 24 * 3600;
 // more than this many at once, each gone after UNFUNDED_TTL without a deposit.
 export const MAX_UNFUNDED = 200;
 export const UNFUNDED_TTL = 2 * 3600;
+// A deposit holding at least half its amount in confirmed coins (a wallet that took its fee out,
+// 2026-12-05) waits a day for the rest instead of two hours.
+export const PART_FUNDED_TTL = 24 * 3600;
 // How long a taker has, after reserving a listing, to pay and hand in its take.
 export const RESERVE_SECS = 20 * 60;
 // A seller may give its listing a shorter life than LISTING_TTL: a price good for so long and no
@@ -191,7 +194,7 @@ async function createListing(env, body, ip, operator = null) {
   try {
     const spk = env.swap({ op: "script_address", script: deposit_script, network: env.network }).address;
     const coins = await env.chains[terms.chain_b].utxos(spk);
-    if (coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0) >= body.deposit_sats) {
+    if (depositCoins(coins, body.deposit_sats, terms.fee_rate_b).ok) {
       await env.store.put("listing", id, "open", { ...doc, funded: true, updated: env.now() }, ["unfunded"]);
     }
   } catch { /* the watchtower decides at its next run */ }

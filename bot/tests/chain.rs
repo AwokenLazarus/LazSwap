@@ -153,6 +153,25 @@ fn fee_rate_is_the_median_so_one_explorer_cannot_push_it() {
 }
 
 #[test]
+fn the_bots_own_fee_is_the_highest_estimate_but_at_most_three_times_the_median() {
+    // 2026-12-05: one explorer said 1 sat/vB while the others said 8 and 10 and blocks cleared at 11.
+    let f = Fake::default()
+        .one(A, "/v1/fees/recommended", Some(r#"{"fastestFee":8}"#))
+        .one(B, "/v1/fees/recommended", Some(r#"{"fastestFee":1}"#))
+        .one(C, "/v1/fees/recommended", Some(r#"{"fastestFee":10}"#));
+    assert_eq!(chain(f).fee_rate_own().unwrap(), 10_000);
+    // One lying high is held to three times the median.
+    let f = Fake::default()
+        .one(A, "/v1/fees/recommended", Some(r#"{"fastestFee":4}"#))
+        .one(B, "/v1/fees/recommended", Some(r#"{"fastestFee":5}"#))
+        .one(C, "/v1/fees/recommended", Some(r#"{"fastestFee":900}"#));
+    assert_eq!(chain(f).fee_rate_own().unwrap(), 15_000);
+    // The same quorum as the median.
+    let f = Fake::default().one(A, "/v1/fees/recommended", Some(r#"{"fastestFee":3}"#));
+    assert!(chain(f).fee_rate_own().is_err());
+}
+
+#[test]
 fn the_ladder_steps_up_every_two_hours_and_all_the_way_near_the_end() {
     assert_eq!(ladder_step(3, 0, 40 * 3600), 0);
     assert_eq!(ladder_step(3, 2 * 3600, 40 * 3600), 1);

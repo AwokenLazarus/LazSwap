@@ -571,3 +571,53 @@ Round 40 tried make-before-break (the new listing first, the old off once the ne
 | Bot: the round's totals (R40-3) | On that clean cancel: the old listing's `listing_owes` leaves `owed` (now mutable; `owed_of(&owed, c)`), its `book_reserve` leaves `book_drawn`, its own confirmed coins return to `spare` (BTC only if not twinned on XBT, never twice), and the replacement's `book_xbt` and `amount_b` + lock fee are added to `book_drawn` / `absorb_drawn`, as for any new listing. Later slots and `take_one` (`room`) in the same round see the new listing, not the old. |
 | Server: open at once | `createListing`: when the deposit already holds enough confirmed coins (the same test as the watchtower's), the listing is stored `open` at once instead of waiting for the next minute's run. A chain read failure leaves it `unfunded` for the watchtower. Test: confirmed enough → open and on the board; unconfirmed, one sat short, or explorer down → unfunded. |
 | Result | The slot is empty only between the cancel and the new listing's POST in the same round: seconds. |
+
+## The board before the exchange, and the bot's own fees (Mike, 2026-12-05)
+
+Mike: "why use nonkyc when we can use other listings selling SPM". Seen live: after a 10 XBT deposit, the rebalancer sent a 3 XBT batch to NonKYC the same round the wallets passed 65/35; and the bot's own transactions sat for hours at 8.8 sat/vB because one XBT explorer reported "fastest 1 sat/vB" (the others 8 and 10, blocks clearing at ~11).
+
+| Change | Detail |
+|---|---|
+| Board first | `take_one` returns `BoardFirst { took, candidate }`. `candidate`: an open, funded listing (not ours, not a shy seller's, enough life left) that brings in the coin the bot is short of, under twice the shortfall, and passes `buyer::rebalances`, whatever stops it being taken this round (room, limits, coins). `took`: taken this round, or a take of ours under an hour old (`BOARD_WAIT`) that brings in the short coin is still running. `rebalance_round(…, board_first, …)`: when idle and `board_first`, no new batch this round (a batch already under way carries on). `board_first` = `took`, or `candidate` first seen (store key `board-first`) under `BOARD_WAIT` (1 h) ago; the key is cleared when no candidate remains. After the hour the exchange is the fallback. |
+| Own-transaction fee | `Chain::fee_rate_own()`: the highest explorer estimate, at most 3× the median, same quorum. Used for the bot's own wallet transactions (`split`, `build_at_most`: reshaping, batches to the exchange, sends). `fee_rate()` (median) stays for checking others' listings and for swap terms. Test `the_bots_own_fee_is_the_highest_estimate_but_at_most_three_times_the_median`. |
+
+### Review 42 (A: RED; B: GREEN)
+
+| Kimi's finding | Fix |
+|---|---|
+| A failed take discarded the board-first state (`take_one` returned `Err`, the round kept `BoardFirst::default()`) | `take_one(…, seen: &mut BoardFirst) -> Result<(), Error>`: the caller's record is filled in as the board is read, so an error afterwards keeps `candidate`/`took`. If the board itself cannot be read, `candidate` is what was last known (the `board-first` mark is present), not "none". |
+| At the take limits (`OPEN_TAKES`, `TAKES_A_DAY`) the board was not read, so no candidate was seen | The limits now stop only the take: the board is read and candidates marked, and `capped` returns before a listing is chosen. |
+
+## A deposit short of its amount (2026-12-05)
+
+Seen live: a seller's wallet took its 575-sat fee out of the deposit (listing `b3a1569639…`, 925,625 of 928,648 sats). The page said only "Waiting for 928648 sats", the server kept it `unfunded`, and it would have expired two hours after it was made.
+
+| Change | Detail |
+|---|---|
+| Page (`web/flow.mjs`, `ui.mjs`) | `rec.deposit_have`: everything at the deposit, confirmed or not. Short: "N sats have arrived, M short of the X needed. Send at least M sats more to the same address, with your wallet's fee on top of it." and the pay box asks only for the rest ("Send the rest … to the same address"). All there but unconfirmed: "The full amount has arrived. It goes on the board at 1 confirmation." with no pay box (no double payment). Every pay box adds: send at least this amount with the fee on top; turn off "subtract fee from amount". Chinese for all. |
+| Server (`watch.mjs`) | A deposit holding at least half its amount (confirmed or not) waits `PART_FUNDED_TTL` (24 h) before "never funded", instead of `UNFUNDED_TTL` (2 h). |
+| Tests | Server: short by the fee survives past 2 h and opens when the rest confirms; half (unconfirmed) ends after exactly 24 h; under half ends after 2 h. Page: the shortfall note, the unconfirmed-rest note, then funded. |
+
+### Review 43 (A: RED; B: GREEN WITH CONDITIONS), and what was found while fixing it
+
+| Finding | Fix |
+|---|---|
+| A chain read that fails left `seen` at 0, so a half-funded listing could end on the 2-hour clock (A, B) | The watchtower keeps `l.deposit_seen` from the last read that worked, and ends nothing on a run whose read failed. |
+| The page's fallback to remembered coins could ask again for a top-up already on its way (A, B) | `deposit()` sets `rec.deposit_read`; what is missing is worked out only from a full read, otherwise the last answer stands. |
+| Unconfirmed half-deposits could hold the 200-listing unfunded queue for 24 h (A) | Only confirmed coins count toward `PART_FUNDED_TTL`. |
+| **Found here: a deposit in several coins could read as funded and still fail to lock** | `deposit_sats` (`wallet::deposit_for`) pays the lock from one coin; the lock spends every usable coin and each extra one adds a 68-vbyte input. A top-up of exactly the missing amount left the lock short (≈1,100 sats at 16 sat/vB) and it would have failed when a buyer paid. `web/chain.mjs` `depositNeed`/`depositCoins` (one rule for the page, the server's watchtower and `createListing`, the buyer's check before paying, and the coins the lock spends): every confirmed coin worth more than its own input fee (≥ 1,000 sats), the largest 20, funded when they cover `deposit_sats` plus 68 vB per extra coin. The "missing" amount includes the top-up's own input and is at least the 1,000-sat floor. |
+
+## Shrink to fit (Mike, 2026-12-05: "can we make it so the listing … can decrease slightly if they send slightly less in the case they subtract fee?")
+
+| Part | Detail |
+|---|---|
+| Swap engine | `seller_relist` (20th op): from an earlier listing's state, new terms and a fresh seed, a listing with the **same deposit key and refund address** and a **fresh swap key** (`ks`). Refused: a different coin (`chain_b`), a larger `amount_b`, or a seed that gives the old deposit key. `seller_new` and it share `new_listing`. Tests (`api_relist.rs`): same deposit address and pubkey, different `ks`, `deposit_sats` equals what arrived, `listing_check` passes, a whole take locks from the one coin that arrived (the old state cannot); the refusals. WebAssembly rebuilt (sha256 0794ecd8…), transcript replay identical. |
+| Page | When the listing is `unfunded` on the server, the deposit was fully read, every coin there is confirmed, and they are at most `SHRINK_MAX` (2%) short: the size they pay for (less each extra coin's input fee, less the lock's own fee part), `amount_a` scaled down at the same price. Steps, each resumable: the new listing's state, seed result and token saved in the old record (`rec.relist`) first; the old listing cancelled; the new one posted (a lost answer is recognised by its `ks` on the 409); its record written; the old one closed as `relisted` (final, no withdrawal, `relisted_to`). `withdraw` refuses a relisted record or one being relisted. The seller's email is now kept in the record so a relisting carries it (listings made before this keep their server-side email only). Chinese for the new notes. |
+| Tests | Page: the 575-short deposit is listed again (new id, same deposit, −575, same price), the old record is `relisted` and refuses to withdraw, the old listing is cancelled and the new one opens and is funded; nothing is done while a top-up is on its way. The short-deposit tests now use 5% short (beyond `SHRINK_MAX`). |
+
+### Review 44 (A: RED; B: GREEN)
+
+| Kimi's finding | Fix |
+|---|---|
+| R44-1: a top-up confirming meanwhile could get the old listing taken before the cancel; every later step went to `shrink`, which threw, so the buyer's swap never ran and the deposit could not be withdrawn | Before the new listing is posted, an old listing that is not `cancelled`/`expired` drops the plan (`delete rec.relist`, saved, note "Your listing is …, so it was not made again at a smaller size."), and the next step handles the old listing as before, a take included. Once `r.posted` exists the new listing owns the deposit and the plan is never dropped. Test: plan saved, the page stops before the cancel, the old listing is taken; the next step drops the plan, the one after goes to `taken`. |
+| R44-2: at 20 coins the top-up was priced for a 21st input that cannot be built | At `DEPOSIT_MAX_INPUTS`, `missing` is priced as a replacement of the smallest coin: at least `smallest + 1` (to be chosen at all) and enough that `sum − smallest + new` covers `depositNeed(…, 20)`. Test: 20 coins of 90,000: a coin too small to be chosen changes nothing; one sat short of the ask is chosen but still short; exactly the ask funds it, still 20 coins. |

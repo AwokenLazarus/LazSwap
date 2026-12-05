@@ -279,3 +279,39 @@ export function inputsOf(hex) {
   }
   return out;
 }
+
+// ---- a listing's deposit (2026-12-05)
+//
+// `deposit_sats` (the swap engine's `deposit_for`) pays the seller's lock from ONE coin. Each
+// further coin the lock spends adds an input of 68 virtual bytes (41 bytes and a 108-weight
+// witness) at the listing's `fee_rate_b`. A deposit topped up in a second payment (a wallet that
+// took its fee out of the first) needs that much more, or the lock comes up short and fails.
+export const INPUT_VB = 68;
+export const DEPOSIT_MAX_INPUTS = 20;
+const inputFee = (feeRate) => Math.ceil((INPUT_VB * feeRate) / 1000);
+
+/** What the deposit must hold when the lock spends `n` coins. */
+export function depositNeed(depositSats, feeRate, n) {
+  return depositSats + Math.max(0, n - 1) * inputFee(feeRate);
+}
+
+/** The coins the seller's lock spends: every confirmed coin worth more than its own input fee
+ *  (and at least 1,000 sats), the largest DEPOSIT_MAX_INPUTS of them, as the lock has always spent
+ *  every coin (nothing left for a second lock). Each is worth more than its fee, so one more never
+ *  hurts. `ok`: they cover `depositNeed`; if not, `missing` is what one more coin must bring. */
+export function depositCoins(coins, depositSats, feeRate) {
+  const floor = Math.max(1000, inputFee(feeRate) + 1);
+  const out = coins.filter((u) => u.confirmed && u.value >= floor)
+    .sort((x, y) => y.value - x.value || (x.txid < y.txid ? -1 : x.txid > y.txid ? 1 : x.vout - y.vout))
+    .slice(0, DEPOSIT_MAX_INPUTS)
+    .map((u) => ({ txid: u.txid, vout: u.vout, value: u.value }));
+  const sum = out.reduce((s, u) => s + u.value, 0);
+  const ok = out.length > 0 && sum >= depositNeed(depositSats, feeRate, out.length);
+  if (ok) return { ok, coins: out, sum, missing: 0 };
+  // The top-up is a coin of its own: it must clear the same floor, or it would be left out.
+  if (out.length < DEPOSIT_MAX_INPUTS) return { ok, coins: out, sum, missing: Math.max(floor, depositNeed(depositSats, feeRate, out.length + 1) - sum) };
+  // At the most coins a lock spends, a new coin can only take the smallest one's place, and only
+  // if it is larger (review 44, Kimi: a 21st input can never be built).
+  const smallest = out[out.length - 1].value;
+  return { ok, coins: out, sum, missing: Math.max(floor, smallest + 1, depositNeed(depositSats, feeRate, out.length) - (sum - smallest)) };
+}

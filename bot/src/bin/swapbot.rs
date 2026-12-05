@@ -175,7 +175,7 @@ impl Ctx<'_> {
             Some(coins) => coins.to_vec(),
             None => self.wallet_coins(c)?.into_iter().filter(|u| u.confirmed).collect(),
         };
-        let rate = (self.bot.chain(c).fee_rate()? * 5 / 4).max(1000);
+        let rate = (self.bot.chain(c).fee_rate_own()? * 5 / 4).max(1000);
         let want: u64 = amounts.iter().sum();
         let fee_for = |inputs: usize| (rate * (11 + 68 * inputs as u64 + 31 * (n as u64 + 1))).div_ceil(1000);
         // As many coins as it takes, each counted with its own fee.
@@ -254,7 +254,7 @@ impl Ctx<'_> {
     fn build_at_most(&self, c: Coin, address: &str, amount: Option<u64>, have: &Coins, most: usize) -> Result<(bitcoin::Transaction, u64), Error> {
         let dest = self.bot.script(address).map_err(Error::Stop)?;
         // A little over the going rate: these payments are not urgent, but must not get stuck.
-        let rate = (self.bot.chain(c).fee_rate()? * 5 / 4).max(1000);
+        let rate = (self.bot.chain(c).fee_rate_own()? * 5 / 4).max(1000);
         let key = self.key(c);
         let change = sign::p2wpkh_script(&sign::pubkey(&key).map_err(|e| Error::Stop(format!("{e:?}")))?);
         let tx = match amount {
@@ -1075,6 +1075,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         }
     }
     // Taking other people's listings, when one beats the exchange by a clear margin.
+    let mut board = BoardFirst::default();
     if !ctx.dry && stop_why.is_none() {
         if let (Some((b, assets)), Some(f)) = (&book, fees) {
             // What each wallet can still give and keep 35% of the total value, after everything
@@ -1096,7 +1097,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 }
                 Err(_) => (0, 0),
             };
-            if let Err(e) = take_one(ctx, &takes, b, assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, need, saved.started, t) {
+            if let Err(e) = take_one(ctx, &takes, b, assets, f, &saved.mids, &mut spare, &trades, day_paid + on_board, &stock, room, need, saved.started, t, &mut board) {
                 log(format!("taking: {e}"));
             }
         }
@@ -1134,6 +1135,26 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         }
     }
 
+    // The board before the exchange (Mike, 2026-12-05): no new batch while a take that rebalances
+    // is under way (its first hour) or was made this round, nor for up to an hour while a listing
+    // that would rebalance the bot
+    // waits on the board but cannot be taken yet. After the hour the exchange is the fallback, so
+    // a listing that never becomes takeable cannot hold the rebalance up for ever.
+    let board_first = if board.took {
+        true
+    } else if board.candidate {
+        let since: u64 = ctx.store.get("board-first")?.unwrap_or(t);
+        if since == t {
+            ctx.store.put("board-first", &t)?;
+        }
+        t.saturating_sub(since) < BOARD_WAIT
+    } else {
+        if ctx.store.get::<u64>("board-first")?.is_some() {
+            ctx.store.delete("board-first")?;
+        }
+        false
+    };
+
     // Rebalancing between the two wallets through the exchange (rebalance.rs). It runs when the
     // exchange credentials and the pinned deposit addresses are installed; without them the bot
     // lists as before and says so.
@@ -1142,7 +1163,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         let pins: Option<rebalance::Pins> = std::fs::read(store_dir().join("exchange-pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         match (creds, pins) {
             (Some(creds), Some(pins)) => match NonKyc::new(&creds) {
-                Ok(ex) => rebalance_round(ctx, &ex, &pins, &wallets, &spare, book.as_ref().map(|b| (&b.0, &b.1)), fees, !(paused || stale || fees.is_none()), reshaped, t)?,
+                Ok(ex) => rebalance_round(ctx, &ex, &pins, &wallets, &spare, book.as_ref().map(|b| (&b.0, &b.1)), fees, !(paused || stale || fees.is_none()), reshaped, board_first, t)?,
                 Err(e) => log(format!("rebalancing is off: {e}")),
             },
             _ => {
@@ -1157,18 +1178,45 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
     Ok(())
 }
 
+/// How long the exchange waits for the board: a listing that would rebalance the bot but cannot be
+/// taken yet, or a take of ours that rebalances and is still running (Mike, 2026-12-05).
+const BOARD_WAIT: u64 = 3600;
+
+/// What the board offers the rebalancer this round (Mike, 2026-12-05: "why use nonkyc when we can
+/// use other listings"): a listing taken now, or one that would rebalance the bot (it brings in
+/// the coin the bot is short of and passes `buyer::rebalances`) but could not be taken this round.
+#[derive(Default, Clone, Copy)]
+struct BoardFirst {
+    took: bool,
+    candidate: bool,
+}
+
 /// Takes the best listing on the board, if one is well worth taking and the limits allow it.
 #[allow(clippy::too_many_arguments)]
-fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), need: (u64, u64), started: u64, t: u64) -> Result<(), Error> {
+fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Assets, f: price::Fees, mids: &[(u64, f64)], spare: &mut HashMap<&str, Coins>, trades: &[limits::Trade], day: u64, stock: &HashMap<&str, u64>, room: (u64, u64), need: (u64, u64), started: u64, t: u64, seen: &mut BoardFirst) -> Result<(), Error> {
+    // `seen` is the caller's, filled in as the board is read: a take that fails afterwards does
+    // not lose what the board showed (review 42, Kimi).
+    // One of our takes, made in the last hour, that brings in the coin the bot is short of, is
+    // still running: its coins are on the way, so the exchange waits for it too.
+    let short_of = |c: Coin| if c == Coin::Xbt { need.0 } else { need.1 };
+    seen.took = takes.iter().any(|p| !p.phase.is_final() && p.created + BOARD_WAIT > t && short_of(p.terms.chain_b) > 0);
     let open = takes.iter().filter(|p| !p.phase.is_final()).count();
     let today = takes.iter().filter(|p| p.created + 86_400 > t).count();
-    if open >= buyer::OPEN_TAKES || today >= buyer::TAKES_A_DAY {
-        return Ok(());
-    }
+    // At the take limits nothing is taken, but the board is still read for a listing that would
+    // rebalance (review 42, Kimi): the exchange waits for it all the same.
+    let capped = open >= buyer::OPEN_TAKES || today >= buyer::TAKES_A_DAY;
     // Sellers who left the bot waiting (no lock, a decline) in the last week are not taken again.
     let shy: Vec<&bitcoin::ScriptBuf> = takes.iter().filter(|p| p.created + 7 * 86_400 > t && p.claimed.is_none() && p.phase.is_final()).map(|p| &p.seller).collect();
     let ours = [ctx.bot.script(&ctx.wallet_address(Coin::Xbt)).map_err(Error::Stop)?, ctx.bot.script(&ctx.wallet_address(Coin::Btc)).map_err(Error::Stop)?];
-    let board = ctx.bot.api.call("GET", "/api/listings", None, None)?;
+    // The board unreadable: what was last known about it stands (the `board-first` mark), rather
+    // than reading as "no listing to wait for".
+    let board = match ctx.bot.api.call("GET", "/api/listings", None, None) {
+        Ok(v) => v,
+        Err(e) => {
+            seen.candidate = ctx.store.get::<u64>("board-first").ok().flatten().is_some();
+            return Err(e.into());
+        }
+    };
     let mut fit: Vec<(f64, serde_json::Value)> = Vec::new();
     for l in board["listings"].as_array().into_iter().flatten() {
         let Some(script) = l["deposit_script"].as_str().and_then(|h| hex::decode(h).ok()).map(bitcoin::ScriptBuf::from_bytes) else { continue };
@@ -1177,6 +1225,12 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
         }
         let Ok(terms) = serde_json::from_value::<lazswap_taker::protocol2::Terms>(l["terms"].clone()) else { continue };
         let xbt = if terms.chain_b == Coin::Xbt { terms.amount_b } else { terms.amount_a };
+        // Would rebalance the bot, whatever stops it being taken this round (coins unconfirmed,
+        // the 35% room, a limit): the rebalancer waits for it before using the exchange.
+        let short_of = if terms.chain_b == Coin::Xbt { need.0 } else { need.1 };
+        if terms.amount_b < short_of.saturating_mul(2) && buyer::rebalances(&terms, f, mids, t).is_ok() {
+            seen.candidate = true;
+        }
         // The paying wallet keeps 35% of the total after this and all it owes (R14-1); a fee of
         // up to 1% of the payment is allowed for.
         if terms.amount_a + terms.amount_a / 100 > if terms.chain_a == Coin::Xbt { room.0 } else { room.1 } {
@@ -1200,6 +1254,9 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
         // Best first: the most below (buying XBT) or above (selling XBT) the mid.
         let p = if terms.chain_b == Coin::Xbt { terms.amount_a as f64 / terms.amount_b as f64 } else { terms.amount_b as f64 / terms.amount_a as f64 };
         fit.push((if terms.chain_b == Coin::Xbt { -p } else { p }, l.clone()));
+    }
+    if capped {
+        return Ok(());
     }
     fit.sort_by(|x, y| y.0.total_cmp(&x.0));
     let Some((_, l)) = fit.into_iter().next() else { return Ok(()) };
@@ -1227,6 +1284,7 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
         v.retain(|u| !p.pay_tx.input.iter().any(|i| i.previous_output.txid == u.txid && i.previous_output.vout == u.vout));
     }
     log(format!("took listing {}{}: {} {} for {} {} (mid {:.8})", p.id, if buyer::worth(&terms, b, assets, f, mids, t).is_err() { " to rebalance" } else { "" }, coins(terms.amount_b), name(cb), coins(terms.amount_a), name(ca), b.mid));
+    seen.took = true;
     Ok(())
 }
 
@@ -1305,12 +1363,18 @@ impl rebalance::Host for Hands<'_, '_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &HashMap<&str, (u64, u64)>, spare: &HashMap<&str, Coins>, book: Option<(&price::Book, &price::Assets)>, fees: Option<price::Fees>, go: bool, reshaped: bool, t: u64) -> Result<(), Error> {
+fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &HashMap<&str, (u64, u64)>, spare: &HashMap<&str, Coins>, book: Option<(&price::Book, &price::Assets)>, fees: Option<price::Fees>, go: bool, reshaped: bool, board_first: bool, t: u64) -> Result<(), Error> {
     let state: rebalance::State = ctx.store.get("rebalance")?.unwrap_or_default();
     let idle = state == rebalance::State::Idle;
     // A batch starts only when both wallets were read this round and their coins are as read.
     let both = wallets.contains_key("XBT") && wallets.contains_key("BTC");
     if idle && (!both || reshaped) {
+        return Ok(());
+    }
+    // A listing on the board does the rebalance, or is about to: no new batch (a batch already
+    // under way carries on).
+    if idle && board_first {
+        log("rebalance: a listing on the board rebalances the wallets; no batch on the exchange this round");
         return Ok(());
     }
     let total = |c: &str| wallets.get(c).map_or(0, |v| v.1);

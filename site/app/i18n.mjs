@@ -47,6 +47,9 @@ const EXACT = {
   "Check which coin you are sending. This address is for Bitcoin XBT, the blake2b chain. Do not send from a wallet or exchange account that holds the SHA-256 coin, which most call \"BTC\" or \"Bitcoin\". Both chains use addresses that look the same.": "请确认你发送的是哪种币。这个地址收的是比特币 XBT（blake2b 链）。不要从持有 SHA-256 币的钱包或交易所账户发送，那种币通常被叫做“BTC”或“比特币”。两条链的地址看起来一样。",
   "I've checked: my wallet is sending Bitcoin XBT": "我已确认：我的钱包发送的是比特币 XBT",
   "The QR code holds the address only: enter the amount in your wallet.": "二维码只包含地址：请在钱包中输入金额。",
+  "Send at least this amount, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off.": "请至少发送这个金额，网络手续费另付。如果钱包提供“从金额中扣除手续费”的选项，请关闭它。",
+  "The full amount has arrived. It goes on the board at 1 confirmation.": "全部金额已到账，获得 1 个确认后上架。",
+  "Made again": "已重新挂单",
   "Sent the other coin by mistake? This page sends it back to your refund address on that coin's chain, while it is open.": "误转了另一种币？本页面打开时，会把它退回到你在那条链上的退款地址。",
   "Sent the other coin by mistake? It comes back to your refund address on that coin's chain at your refund time.": "误转了另一种币？它会在你的退款时间退回到你在那条链上的退款地址。",
   "Market activity": "市场行情", "Could not load the market data.": "无法加载行情数据。", "NonKYC price": "NonKYC 价格", "Best price here to buy XBT": "这里买入 XBT 的最好价格", "Best price here to sell XBT": "这里卖出 XBT 的最好价格",
@@ -151,6 +154,11 @@ const EXACT = {
 // ---- patterns, for text with numbers, names or times in it ($1… are the captures)
 const C = (c) => c; // coin tickers stay as they are
 const PATTERNS = [
+  [/^Your listing is (\w+), so it was not made again at a smaller size\.$/, (m) => `你的挂单当前状态为 ${m[1]}，因此没有按更小的数量重新挂出。`],
+  [/^Made again from your deposit, which was (\d+) sats short: it now sells (\d+) sats for (\d+), at the same price\.$/, (m) => `已用你的存款重新挂单（存款少了 ${m[1]} 聪）：现在以相同价格出售 ${m[2]} 聪，换 ${m[3]}。`],
+  [/^Your deposit was (\d+) sats short, so this listing was made again at the size it pays for, at the same price: see the new one\.$/, (m) => `你的存款少了 ${m[1]} 聪，因此本挂单已按存款能支付的数量、以相同价格重新挂出：请查看新的挂单。`],
+  [/^(\d+) sats have arrived, (\d+) short of what the lock needs \((\d+), and each extra coin's own fee\)\. Send at least (\d+) sats more to the same address, with your wallet's fee on top of it\.$/, (m) => `已到账 ${m[1]} 聪，距锁定所需（${m[3]} 聪，另加每多一枚币的手续费）还差 ${m[2]} 聪。请再向同一地址发送至少 ${m[4]} 聪，钱包手续费另付。`],
+  [/^Send the rest from your (XBT|SPM) wallet( \(it shows the coin as BTC\))? to the same address$/, (m) => `用你的 ${m[1]} 钱包${m[2] ? "（钱包里显示为 BTC）" : ""}把剩余部分发送到同一地址`],
   [/^(\$[\d,.]+) per XBT (above|below) NonKYC$/, (m) => `每个 XBT 比 NonKYC ${m[2] === "above" ? "高" : "低"} ${m[1]}`],
   [/^≈ (\$[\d,.]+) per XBT$/, (m) => `每个 XBT ≈ ${m[1]}`],
   [/^Early test swaps far from the market price \((\d+)\) are counted in the volume but not drawn here\.$/, (m) => `早期测试兑换中价格远离市场的（${m[1]} 笔）计入成交量，但不在此图中显示。`],

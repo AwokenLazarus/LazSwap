@@ -337,6 +337,7 @@ function payBox(label, address, amount, chain, role = "taker") {
       el("div", {}, chip(chain), " ", el("code", { textContent: address }), " ", copyButton(address)),
       el("div", {}, "Amount: ", el("code", { textContent: coins(amount) }), ` ${NAME[chain]} `, copyButton(coins(amount))),
       el("div", { className: "small", textContent: "The QR code holds the address only: enter the amount in your wallet." }),
+      el("div", { className: "small warn-hint", textContent: "Send at least this amount, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off." }),
       el("div", { className: "small warn-hint", textContent: MISTAKE[role === "seller" ? "seller" : "taker"] })));
   if (coinChecked.has(address)) { box.append(details()); return box; }
   const ok = el("button", { type: "button", className: "chain-ok", textContent: CHECK[chain].button });
@@ -378,7 +379,7 @@ function stages(r) {
 function stepper(r) {
   const s = stages(r);
   if (s.i === undefined) {
-    const back = { refunded: "Refunded", cancelling: "Refund on its way", lost: "Refund pending", cancelled: "Cancelled", expired: "Ended" }[r.phase] || r.phase;
+    const back = { refunded: "Refunded", cancelling: "Refund on its way", lost: "Refund pending", cancelled: "Cancelled", expired: "Ended", relisted: "Made again" }[r.phase] || r.phase;
     return el("div", { className: "track off" }, el("span", { className: "track-end", textContent: back }));
   }
   const ol = el("ol", { className: "track" }, ...s.steps.map((name, k) => el("li", { className: k < s.i ? "done" : k === s.i ? "now" : "" }, el("span", { textContent: name }))));
@@ -389,7 +390,13 @@ function card(r) {
   const t = r.terms;
   const title = r.role === "seller" ? `Selling ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}` : `Buying ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}`;
   const c = el("div", { className: "card" }, el("h3", { textContent: title }), stepper(r), el("p", { className: "note", textContent: r.note || "" }));
-  if (r.role === "seller" && r.phase === "listed" && !r.funded) c.append(payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet${t.chain_b === "btc" ? " (it shows the coin as BTC)" : ""} to`, r.deposit_address, r.deposit_sats, t.chain_b, "seller"));
+  // Funding: the whole amount, or only what is still missing when part has arrived (2026-12-05).
+  const missing = r.deposit_have > 0 ? r.deposit_missing ?? r.deposit_sats - r.deposit_have : r.deposit_sats;
+  if (r.role === "seller" && r.phase === "listed" && !r.funded && missing > 0) {
+    c.append(r.deposit_have > 0
+      ? payBox(`Send the rest from your ${NAME[t.chain_b]} wallet${t.chain_b === "btc" ? " (it shows the coin as BTC)" : ""} to the same address`, r.deposit_address, missing, t.chain_b, "seller")
+      : payBox(`Fund the listing: send from your ${NAME[t.chain_b]} wallet${t.chain_b === "btc" ? " (it shows the coin as BTC)" : ""} to`, r.deposit_address, r.deposit_sats, t.chain_b, "seller"));
+  }
   if (r.role === "taker" && r.phase === "pay") {
     if (r.pay_seen_txid) {
       c.append(el("p", { className: "seen" }, "✓ Payment seen on chain: ", txLink(t.chain_a, r.pay_seen_txid, "view it"), " · waiting for its first confirmation."));
@@ -460,7 +467,8 @@ function card(r) {
   // Declining (signing a buyer's payment back) is left to the Lazarus bot during the beta: a
   // seller on two devices, or restoring an older backup, could otherwise lock for a payment it
   // had signed back (audit 2026-12-02, C3). flow.decline stays for when that is guarded.
-  if (r.role === "seller" && !["taken", "locking", "locked"].includes(r.phase)) {
+  // A listing made again at its deposit's size offers nothing: its coins back the new one.
+  if (r.role === "seller" && !["taken", "locking", "locked", "relisted"].includes(r.phase) && !r.relist) {
     const b = el("button", { textContent: r.phase === "listed" ? "Cancel and take my deposit back" : "Take back what is at the deposit address" });
     b.addEventListener("click", async () => {
       b.disabled = true;

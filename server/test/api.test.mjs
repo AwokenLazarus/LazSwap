@@ -1678,3 +1678,108 @@ test("a listing whose deposit is already confirmed goes on the board when it is 
   env.chains.xbt.utxos = utxos;
   assert.equal((await env.store.get("listing", idd)).status, "unfunded");
 });
+
+test("a deposit holding at least half its amount waits a day for the rest, not two hours (2026-12-05)", async () => {
+  const { UNFUNDED_TTL, PART_FUNDED_TTL } = await import("../src/api.mjs");
+  const at = (env, seller, value, confirmed = true) => env.chains.xbt.coins.set(seller.deposit_address, value ? [{ txid: "e1".repeat(32), vout: 0, value, confirmed }] : []);
+  // Short by the wallet's fee: still unfunded after two hours, but kept.
+  const env = world();
+  const { id, seller } = await list(env, null, 21, false);
+  at(env, seller, seller.deposit_sats - 575);
+  env.clock += UNFUNDED_TTL + 60;
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).status, "unfunded");
+  // Only the 575 that is missing: still short, because the second coin pays its own input fee
+  // (68 vB at the listing's rate), or the lock would fail.
+  const { depositCoins } = await import("../../web/chain.mjs");
+  const first = { txid: "e1".repeat(32), vout: 0, value: seller.deposit_sats - 575, confirmed: true };
+  env.chains.xbt.coins.set(seller.deposit_address, [first, { txid: "e2".repeat(32), vout: 0, value: 1000, confirmed: true }]);
+  const need = depositCoins([first], seller.deposit_sats, terms.fee_rate_b).missing;
+  assert.equal(need, Math.max(1000, 575 + Math.ceil((68 * terms.fee_rate_b) / 1000)), "the 575, the second coin's input fee, and at least the 1,000-sat floor");
+  if (need > 1000) {
+    await watch(env);
+    assert.equal((await env.store.get("listing", id)).status, "unfunded");
+  }
+  // The rest with its fee arrives: on the board.
+  env.chains.xbt.coins.set(seller.deposit_address, [first, { txid: "e2".repeat(32), vout: 0, value: Math.max(need, 1000), confirmed: true }]);
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).status, "open");
+  // Never topped up: ends after the day.
+  const env2 = world();
+  const two = await list(env2, null, 21, false);
+  at(env2, two.seller, Math.ceil(two.seller.deposit_sats / 2));
+  env2.clock += PART_FUNDED_TTL;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "unfunded");
+  env2.clock += 1;
+  await watch(env2);
+  assert.equal((await env2.store.get("listing", two.id)).status, "expired");
+  // Half, but unconfirmed: cheap to send and to replace, so only the two hours (review 43).
+  const env4 = world();
+  const four = await list(env4, null, 21, false);
+  at(env4, four.seller, four.seller.deposit_sats, false);
+  env4.clock += UNFUNDED_TTL + 1;
+  await watch(env4);
+  assert.equal((await env4.store.get("listing", four.id)).status, "expired");
+  // A chain read that fails ends nothing: the half-funded listing is still there after two hours
+  // of failed reads, and the day applies again once the chain answers (review 43).
+  const env5 = world();
+  const five = await list(env5, null, 21, false);
+  at(env5, five.seller, Math.ceil(five.seller.deposit_sats / 2));
+  await watch(env5);
+  const utxos = env5.chains.xbt.utxos;
+  env5.chains.xbt.utxos = async () => { throw new Error("explorer down"); };
+  env5.clock += UNFUNDED_TTL + 60;
+  await watch(env5);
+  assert.equal((await env5.store.get("listing", five.id)).status, "unfunded");
+  env5.chains.xbt.utxos = utxos;
+  await watch(env5);
+  assert.equal((await env5.store.get("listing", five.id)).status, "unfunded");
+  // Under half: the two hours as before.
+  const env3 = world();
+  const three = await list(env3, null, 21, false);
+  at(env3, three.seller, Math.floor(three.seller.deposit_sats / 2) - 1);
+  env3.clock += UNFUNDED_TTL + 1;
+  await watch(env3);
+  assert.equal((await env3.store.get("listing", three.id)).status, "expired");
+});
+
+test("a deposit in several coins is funded only when it also covers each extra coin's input fee (2026-12-05)", async () => {
+  const { depositCoins, depositNeed, INPUT_VB } = await import("../../web/chain.mjs");
+  const rate = 16_000, ds = 928_648, fee = Math.ceil((INPUT_VB * rate) / 1000);
+  const c = (value, n = 1, confirmed = true) => ({ txid: n.toString(16).padStart(64, "0"), vout: 0, value, confirmed });
+  // The live case: 925,625 and a top-up of exactly the 3,023 missing: not enough for two inputs.
+  assert.equal(depositCoins([c(925_625, 1), c(3_023, 2)], ds, rate).ok, false);
+  assert.equal(depositCoins([c(925_625, 1)], ds, rate).missing, 3_023 + fee);
+  assert.equal(depositCoins([c(925_625, 1), c(3_023 + fee, 2)], ds, rate).ok, true);
+  assert.equal(depositNeed(ds, rate, 3), ds + 2 * fee);
+  // One coin of the full amount: as before.
+  assert.equal(depositCoins([c(ds, 1)], ds, rate).ok, true);
+  // Unconfirmed coins and dust are not counted; dust cannot make a funded deposit unfunded.
+  assert.equal(depositCoins([c(ds, 1, false)], ds, rate).ok, false);
+  const dusted = depositCoins([c(ds, 1), c(999, 2), c(fee, 3)], ds, rate);
+  assert.equal(dusted.ok, true);
+  assert.equal(dusted.coins.length, 1);
+  // At most 20 coins, the largest.
+  const many = Array.from({ length: 25 }, (_, i) => c(100_000 + i, i + 1));
+  assert.equal(depositCoins(many, 1_000_000, rate).coins.length, 20);
+  assert.equal(depositCoins(many, 1_000_000, rate).coins[0].value, 100_024);
+});
+
+test("at twenty coins a top-up is priced to take the smallest one's place (review 44, Kimi)", async () => {
+  const { depositCoins, depositNeed } = await import("../../web/chain.mjs");
+  const rate = 16_000, ds = 2_000_000;
+  const c = (value, n) => ({ txid: n.toString(16).padStart(64, "0"), vout: 0, value, confirmed: true });
+  const twenty = Array.from({ length: 20 }, (_, i) => c(90_000, i + 1));
+  const r = depositCoins(twenty, ds, rate);
+  assert.equal(r.ok, false);
+  assert.equal(r.missing, depositNeed(ds, rate, 20) - (r.sum - 90_000), "the new coin replaces a 90,000 one");
+  // Too small to be chosen: nothing changes.
+  assert.equal(depositCoins([...twenty, c(90_000, 99)], ds, rate).ok, false);
+  // Chosen, in place of a smaller one, but not enough.
+  assert.equal(depositCoins([...twenty, c(r.missing - 1, 99)], ds, rate).ok, false);
+  // Exactly what was asked: funded, still twenty coins.
+  const done = depositCoins([...twenty, c(r.missing, 99)], ds, rate);
+  assert.equal(done.ok, true);
+  assert.equal(done.coins.length, 20);
+});

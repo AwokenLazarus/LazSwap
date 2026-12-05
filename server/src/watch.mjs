@@ -11,8 +11,8 @@
 // ignored. When the chain cannot be read it tries again next minute; a refund that is due is
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
-import { keepRefund, takerMail, UNFUNDED_TTL, TAKE_GRACE } from "./api.mjs";
-import { lockSpends, payOut } from "../../web/chain.mjs";
+import { keepRefund, takerMail, UNFUNDED_TTL, PART_FUNDED_TTL, TAKE_GRACE } from "./api.mjs";
+import { lockSpends, payOut, depositCoins } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
 const PER_RUN = 10;
@@ -122,16 +122,23 @@ export async function watch(env) {
     for (const l of await env.store.oldest("listing", [was], PER_RUN)) {
       // A listing with a holder stays takeable by that holder for TAKE_GRACE past its end.
       if (l.expires + (l.reserved_by ? TAKE_GRACE : 0) <= now) { await put(l, "expired", was); continue; }
+      // Confirmed coins at the deposit, as last read: a failed read keeps the last count rather
+      // than reading as none (review 43), and unconfirmed coins, cheap to send and to replace,
+      // never earn a listing the longer wait (review 43, Kimi: the unfunded queue).
       const funded = await guard(`funds ${l.id}`, async () => {
         const coins = await env.chains[l.terms.chain_b].utxos(address(env, l.deposit_script));
-        return coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0) >= l.deposit_sats;
+        l.deposit_seen = coins.filter((u) => u.confirmed).reduce((sum, u) => sum + u.value, 0);
+        // By the seller's lock's own rule: each coin beyond the first pays its own input fee.
+        return depositCoins(coins, l.deposit_sats, l.terms.fee_rate_b).ok;
       });
       if (funded !== undefined) l.funded = funded;
       if (funded) report.funded++;
       // When the chain could not be read, the listing stays where it is.
       const next = funded === undefined ? was : funded ? "open" : "unfunded";
       if (next === "unfunded" && was === "open") l.unfunded_since = now;
-      if (next === "unfunded" && now > (l.unfunded_since ?? l.created) + UNFUNDED_TTL) {
+      const ttl = (l.deposit_seen ?? 0) * 2 >= l.deposit_sats ? PART_FUNDED_TTL : UNFUNDED_TTL;
+      // Nothing is ended on a read that failed: the next run decides.
+      if (next === "unfunded" && funded !== undefined && now > (l.unfunded_since ?? l.created) + ttl) {
         l.outcome = "never funded";
         await env.store.delete("email", l.id);
         await put(l, "expired", was);

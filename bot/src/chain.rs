@@ -347,6 +347,37 @@ impl Chain {
         Ok((rates[(rates.len() - 1) / 2] * 1000.0).ceil() as u64)
     }
 
+    /// The fee for the bot's own wallet transactions (reshaping its coins, a batch to the exchange):
+    /// the highest estimate the explorers give, but never above three times the median. One
+    /// explorer that sees no backlog cannot leave these stuck for hours (2026-12-05: one said 1
+    /// sat/vB while blocks cleared at 11), and one that lies high cannot push them past 3x.
+    pub fn fee_rate_own(&self) -> Result<u64, Error> {
+        let mut rates: Vec<f64> = std::thread::scope(|s| {
+            let jobs: Vec<_> = self
+                .bases
+                .iter()
+                .map(|b| {
+                    s.spawn(move || -> Option<f64> {
+                        let v1 = Self::json(&self.http.get(&format!("{b}/api/v1/fees/recommended")).ok().flatten());
+                        if let Some(f) = v1["fastestFee"].as_f64().filter(|f| *f > 0.0) {
+                            return Some(f);
+                        }
+                        let est = Self::json(&self.http.get(&format!("{b}/api/fee-estimates")).ok().flatten());
+                        est["2"].as_f64().or(est["1"].as_f64()).filter(|f| *f > 0.0)
+                    })
+                })
+                .collect();
+            jobs.into_iter().filter_map(|j| j.join().ok().flatten()).filter(|f| f.is_finite()).collect()
+        });
+        if rates.len() < self.quorum {
+            return Err(Error::NoQuorum("no fee estimate".into()));
+        }
+        rates.sort_by(f64::total_cmp);
+        let median = rates[(rates.len() - 1) / 2];
+        let high = rates[rates.len() - 1].min(median * 3.0);
+        Ok((high * 1000.0).ceil() as u64)
+    }
+
     /// How a lock has been spent, if it has, judged by signatures. A candidate that is neither a
     /// real claim nor a real refund is ignored: nothing an explorer makes up can stand in for a
     /// spend, or hide one that another explorer shows.

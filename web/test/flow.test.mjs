@@ -1368,7 +1368,7 @@ import { CONFIRMATIONS, FINAL, pick as pickCoins } from "../flow.mjs";
 
 test("defaults and constants are the ones the specification states", async () => {
   assert.deepEqual(CONFIRMATIONS, { btc: 2, xbt: 6 });
-  assert.deepEqual(FINAL, ["done", "refunded", "cancelled", "expired"]);
+  assert.deepEqual(FINAL, ["done", "refunded", "cancelled", "expired", "relisted"]);
   const w = world();
   // A page made with no clock and no confirmation counts uses the device's time and the defaults.
   const p = w.party();
@@ -1393,7 +1393,7 @@ test("defaults and constants are the ones the specification states", async () =>
 test("a finished record is left as it is, whatever is asked of it", async () => {
   const w = world();
   const { x, t, s } = await locked(w);
-  for (const phase of ["done", "refunded", "cancelled", "expired"]) {
+  for (const phase of ["done", "refunded", "cancelled", "expired", "relisted"]) {
     const rec = { ...structuredClone(s), phase, note: "kept" };
     const sent = w.ledgers.xbt.txs.size + w.ledgers.btc.txs.size;
     const out = await x.seller.sellerStep(structuredClone(rec));
@@ -1922,4 +1922,119 @@ test("a deposit coin from before the split (unspent on both chains) is not swept
   for (const base of w.ledgers.btc.explorers(3)) w.ledgers.btc.lie(base, () => { throw new Error("down"); });
   assert.equal(await seller.twinStep(s), null);
   await assert.rejects(seller.twinStep(s, { force: true }));
+});
+
+test("a deposit well short of the amount says how much is missing, and the rest completes it (2026-12-05)", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  // 5% short: more than a wallet's fee, so the listing is not made again; the rest is asked for.
+  const first = Math.floor(s.deposit_sats * 0.95);
+  w.pay("btc", s.deposit_address, first);
+  w.ledgers.btc.mine();
+  s = await seller.sellerStep(s);
+  assert.equal(s.funded, false);
+  assert.equal(s.phase, "listed");
+  assert.equal(s.deposit_have, first);
+  // Missing: the rest, and the second coin's own input fee (68 vB at the listing's rate).
+  const missing = s.deposit_sats - first + Math.ceil((68 * s.terms.fee_rate_b) / 1000);
+  assert.equal(s.deposit_missing, missing);
+  assert.match(s.note, new RegExp(`^${first} sats have arrived, ${missing} short of what the lock needs \\(${s.deposit_sats}, and each extra coin's own fee\\)\\. Send at least ${missing} sats more`));
+  // The rest, unconfirmed: all there, waiting for the confirmation.
+  w.pay("btc", s.deposit_address, missing);
+  s = await seller.sellerStep(s);
+  assert.match(s.note, /The full amount has arrived\. It goes on the board at 1 confirmation\./);
+  w.ledgers.btc.mine();
+  s = await seller.sellerStep(s);
+  assert.equal(s.funded, true);
+  assert.match(s.note, /Funded and on the board/);
+});
+
+test("when the deposit cannot be read, the page does not ask again for a top-up already on its way (review 43)", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  w.pay("btc", s.deposit_address, Math.floor(s.deposit_sats * 0.95));
+  w.ledgers.btc.mine();
+  s = await seller.sellerStep(s);
+  const asked = s.deposit_missing;
+  // The top-up is sent (unconfirmed); then the explorer stops answering.
+  w.pay("btc", s.deposit_address, asked);
+  s = await seller.sellerStep(s);
+  assert.match(s.note, /The full amount has arrived/);
+  const utxos = seller.chains.btc.utxos;
+  seller.chains.btc.utxos = async () => { throw new Error("explorer down"); };
+  s = await seller.sellerStep(s);
+  seller.chains.btc.utxos = utxos;
+  assert.equal(s.deposit_missing, 0, "what was last read stands: nothing more is asked for");
+  assert.doesNotMatch(s.note, /short of/);
+});
+
+test("a deposit a little short (a wallet that took its fee out) is listed again at the size it pays for, at the same price (2026-12-05)", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  const old = structuredClone(s);
+  w.pay("btc", s.deposit_address, s.deposit_sats - 575);
+  w.ledgers.btc.mine();
+  const next = await seller.sellerStep(s);
+  // The new listing: same deposit address, smaller by exactly what was missing, same price.
+  assert.notEqual(next.id, old.id);
+  assert.equal(next.phase, "listed");
+  assert.equal(next.deposit_address, old.deposit_address);
+  assert.equal(next.deposit_sats, old.deposit_sats - 575);
+  assert.equal(next.terms.amount_b, old.terms.amount_b - 575);
+  assert.equal(next.terms.amount_a, Math.floor((old.terms.amount_a * next.terms.amount_b) / old.terms.amount_b));
+  assert.match(next.note, /^Made again from your deposit, which was 575 sats short/);
+  // The old record is closed and offers no withdrawal; the server has the old listing cancelled
+  // and the new one on the board once watched.
+  const closed = await seller.store.get(`swap/${old.id}`);
+  assert.equal(closed.phase, "relisted");
+  assert.equal(closed.relisted_to, next.id);
+  await assert.rejects(seller.withdraw(closed), /made again/);
+  assert.equal((await seller.api("GET", `/api/listings/${old.id}`)).status, "cancelled");
+  await watch(w.server);
+  assert.equal((await seller.api("GET", `/api/listings/${next.id}`)).status, "open");
+  // Funded by the coin that arrived.
+  const stepped = await seller.sellerStep(next);
+  assert.equal(stepped.funded, true);
+  assert.match(stepped.note, /Funded and on the board/);
+  // Not when the deposit is more than 2% short, nor while a top-up is on its way.
+  const w2 = world();
+  const p2 = w2.party();
+  let s2 = await p2.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  w2.pay("btc", s2.deposit_address, s2.deposit_sats - 575);
+  w2.ledgers.btc.mine();
+  w2.pay("btc", s2.deposit_address, 5_000);
+  s2 = await p2.sellerStep(s2);
+  assert.equal(s2.phase, "listed");
+  assert.equal(s2.id, (await p2.records())[0].id, "a top-up on its way: left alone");
+});
+
+test("a relisting whose old listing was taken meanwhile is dropped, and the buyer's swap goes on (review 44, Kimi)", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  w.pay("btc", s.deposit_address, s.deposit_sats - 575);
+  w.ledgers.btc.mine();
+  // The plan is saved, then the page stops before cancelling; meanwhile the old listing is taken.
+  const cancel = seller.api.bind(seller);
+  seller.api = async (method, path, body, token) => {
+    if (method === "POST" && path.endsWith("/cancel")) throw new Error("connection lost");
+    return cancel(method, path, body, token);
+  };
+  await assert.rejects(seller.sellerStep(s), /connection lost/);
+  seller.api = cancel;
+  s = await seller.store.get(`swap/${s.id}`);
+  assert.ok(s.relist, "the plan was saved first");
+  const l = await w.server.store.get("listing", s.id);
+  await w.server.store.put("listing", s.id, "taken", { ...l, status: "taken" }, [l.status]);
+  // The next step: the cancel is refused (409), the listing is not off the board, so the plan is
+  // dropped and the record carries on as the old listing.
+  s = await seller.sellerStep(s);
+  assert.equal(s.relist, undefined);
+  assert.equal(s.phase, "listed");
+  assert.match(s.note, /Your listing is taken, so it was not made again/);
+  s = await seller.sellerStep(s);
+  assert.equal(s.phase, "taken", "the buyer's swap is handled as before");
 });

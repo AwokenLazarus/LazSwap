@@ -77,6 +77,17 @@ fn script(req: &Value, name: &str) -> Result<ScriptBuf, String> {
     Ok(ScriptBuf::from(bytes(req, name)?))
 }
 
+/// A listing from its terms: the swap key from `seed`, the given deposit key and refund address.
+fn new_listing(req: &Value, terms: protocol2::Terms, seed: &[u8; 32], refund_b: ScriptBuf, deposit_key: [u8; 32]) -> Reply {
+    let seller = protocol2::Seller::new(terms.clone(), derive(seed, "ks"), script(req, "recv_a")?, refund_b.clone()).map_err(err)?;
+    let deposit_script = sign::p2wpkh_script(&sign::pubkey(&deposit_key).map_err(err)?);
+    let listing = seller.listing().map_err(err)?;
+    let (deposit_pubkey, deposit_proof) = protocol2::prove_listing(&listing, &deposit_key).map_err(err)?;
+    let state = SellerState { seller, deposit_key, chain_b: terms.chain_b, amount_b: terms.amount_b, fee_rate_b: terms.fee_rate_b, refund_b };
+    Ok(json!({"state": save(&state)?, "listing": listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "deposit_script": hex::encode(deposit_script.as_bytes()),
+        "deposit_address": address_of(&deposit_script, network(req)?)?, "deposit_sats": wallet::deposit_for(terms.amount_b, terms.fee_rate_b)}))
+}
+
 /// A seller as the page keeps it: the swap state and the key of its deposit address.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SellerState {
@@ -100,15 +111,29 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             "seller_new" => {
                 let terms: protocol2::Terms = field(req, "terms")?;
                 let seed: [u8; 32] = fixed(req, "seed")?;
-                let refund_b = script(req, "refund_b")?;
-                let seller = protocol2::Seller::new(terms.clone(), derive(&seed, "ks"), script(req, "recv_a")?, refund_b.clone()).map_err(err)?;
-                let deposit_key = derive(&seed, "deposit");
-                let deposit_script = sign::p2wpkh_script(&sign::pubkey(&deposit_key).map_err(err)?);
-                let listing = seller.listing().map_err(err)?;
-                let (deposit_pubkey, deposit_proof) = protocol2::prove_listing(&listing, &deposit_key).map_err(err)?;
-                let state = SellerState { seller, deposit_key, chain_b: terms.chain_b, amount_b: terms.amount_b, fee_rate_b: terms.fee_rate_b, refund_b };
-                Ok(json!({"state": save(&state)?, "listing": listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "deposit_script": hex::encode(deposit_script.as_bytes()),
-                    "deposit_address": address_of(&deposit_script, network(req)?)?, "deposit_sats": wallet::deposit_for(terms.amount_b, terms.fee_rate_b)}))
+                new_listing(req, terms, &seed, script(req, "refund_b")?, derive(&seed, "deposit"))
+            }
+            // A listing made again from an earlier one's deposit (2026-12-05: a deposit a little
+            // short of its amount, the seller's wallet having taken its fee out). The deposit key
+            // and refund address are the earlier listing's, so the coins already there fund it;
+            // the swap key comes from a fresh seed, so no swap key is used twice. The coins and
+            // the chains stay as they were, and the amount may only shrink.
+            "seller_relist" => {
+                let old: SellerState = state(req)?;
+                let terms: protocol2::Terms = field(req, "terms")?;
+                let seed: [u8; 32] = fixed(req, "seed")?;
+                terms.validate().map_err(err)?;
+                if terms.chain_b != old.chain_b {
+                    return Err("a listing made again keeps its coins".into());
+                }
+                if terms.amount_b > old.amount_b {
+                    return Err("a listing made again may only be smaller".into());
+                }
+                // The earlier listing's seed would give it the same swap key again.
+                if derive(&seed, "deposit") == old.deposit_key {
+                    return Err("a fresh seed is needed".into());
+                }
+                new_listing(req, terms, &seed, old.refund_b, old.deposit_key)
             }
             // The seller's one visit. `take.lock_a_tx` must be confirmed on chain: the page checks.
             "seller_lock" => {
@@ -233,7 +258,7 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
     })())
 }
 
-const KNOWN2: [&str; 19] = ["spend_kind", "listing_check", "take_check", "locked_check", "cancel_check", "terms_check", "seller_new", "seller_lock", "seller_decline", "seller_withdraw", "seller_withdraw_twin", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_refund_twin", "taker_cancel", "taker_claim", "finish"];
+const KNOWN2: [&str; 20] = ["spend_kind", "listing_check", "take_check", "locked_check", "cancel_check", "terms_check", "seller_new", "seller_relist", "seller_lock", "seller_decline", "seller_withdraw", "seller_withdraw_twin", "taker_new", "taker_take", "taker_take_time", "taker_refund", "taker_refund_twin", "taker_cancel", "taker_claim", "finish"];
 
 /// One request. See the module's tests for each operation's fields.
 pub fn call(request: &str) -> String {

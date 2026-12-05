@@ -13,7 +13,7 @@
 //   store   { get(key), set(key, value), keys() } kept on the user's device
 //   clock   () -> Unix seconds
 
-import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE, inputsOf, paidBy } from "./chain.mjs";
+import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE, inputsOf, paidBy, depositCoins, depositNeed } from "./chain.mjs";
 export { inputsOf, paidBy };
 
 // XBT: 6 (Mike, 2026-12-04; was 3): a reorg on the smaller chain is the risk.
@@ -27,7 +27,10 @@ const MIN_FEE_RATE = 2000, MAX_FEE_RATE = 300_000;
 // of the coin they move.
 const SWAP_TX_VBYTES = 200;
 const CLAIM_MARGIN = 3 * 3600;
-export const FINAL = ["done", "refunded", "cancelled", "expired"];
+export const FINAL = ["done", "refunded", "cancelled", "expired", "relisted"];
+// A deposit at most this short of its amount, all of it confirmed, is listed again at the size it
+// can pay for, at the same price (2026-12-05: a wallet that took its fee out of the deposit).
+export const SHRINK_MAX = 0.02;
 
 const randomHex = (bytes) => [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -141,7 +144,7 @@ export class Flow {
     const { id } = await this.api("POST", "/api/listings", { terms, listing: made.listing, deposit_pubkey: made.deposit_pubkey, deposit_proof: made.deposit_proof, deposit_sats: made.deposit_sats,
       auth_hash: await sha256hex(token), email: email || undefined });
     const rec = { id, role: "seller", created: this.clock(), token, terms, state: made.state, listing: made.listing, deposit_address: made.deposit_address, deposit_script: made.deposit_script,
-      deposit_sats: made.deposit_sats, funded: false };
+      deposit_sats: made.deposit_sats, funded: false, email: email || undefined };
     return this.save(this.note(rec, "listed", "Send your coins to the deposit address to fund the listing."));
   }
 
@@ -154,9 +157,13 @@ export class Flow {
       const coins = await this.chains[rec.terms.chain_b].utxos(rec.deposit_address);
       const kept = pick(coins.filter((u) => u.confirmed), Infinity, MAX_INPUTS);
       if (kept.length) rec.coins = kept;
+      rec.deposit_read = true;
       return coins;
     } catch (e) {
       if (!rec.coins?.length) throw e;
+      // The remembered coins: enough to lock from, but not the whole picture (a top-up on its way
+      // is not among them), so what is missing is not worked out from them (review 43).
+      rec.deposit_read = false;
       return rec.coins.map((u) => ({ ...u, confirmed: true }));
     }
   }
@@ -171,19 +178,103 @@ export class Flow {
     return { chain: rec.terms.chain_b, txid: rec.lock_b_tx.txid, vout: rec.lock_b_vout, address: this.address(rec.lock_b_script), hex: rec.lock_b_tx.hex, script: f.lock_b_script, kt: f.kt, ks: f.ks, owner: f.ks };
   }
 
+  // ---- a deposit a little short: the listing made again at the size it pays for (2026-12-05)
+  //
+  // Only for a listing that is not on the board (unfunded: nobody can be taking it), whose deposit
+  // is all confirmed (no top-up on its way) and at most SHRINK_MAX short. The new listing is made
+  // from the same deposit key with a fresh swap key and token (swap engine `seller_relist`),
+  // its secrets saved in this record before anything is sent, so every step can be resumed: the
+  // old listing is cancelled, the new one posted, its record written, and this one closed as
+  // "relisted" (final: it offers no withdrawal, the coins back the new listing).
+  shrinkPlan(rec, coins) {
+    const { terms } = rec;
+    if (coins.some((u) => !u.confirmed)) return null;
+    const got = depositCoins(coins, rec.deposit_sats, terms.fee_rate_b);
+    if (got.ok || !got.coins.length || got.sum < rec.deposit_sats * (1 - SHRINK_MAX)) return null;
+    // What the coins there pay for: the deposit for one coin, less each further coin's input fee,
+    // less the lock's own fee part (deposit_sats - amount_b, the same at the same fee rate).
+    const oneCoin = got.sum - (depositNeed(rec.deposit_sats, terms.fee_rate_b, got.coins.length) - rec.deposit_sats);
+    const amount_b = oneCoin - (rec.deposit_sats - terms.amount_b);
+    if (!(amount_b > 0 && amount_b < terms.amount_b)) return null;
+    const amount_a = Math.floor((terms.amount_a * amount_b) / terms.amount_b);
+    const next = { ...terms, amount_a, amount_b };
+    try { this.swap({ op: "terms_check", terms: next }); } catch { return null; }
+    return next;
+  }
+
+  async shrink(rec) {
+    const r = rec.relist;
+    if (!r.posted) {
+      // The old listing off first: the server lets a deposit back one listing at a time.
+      await this.api("POST", `/api/listings/${rec.id}/cancel`, {}, rec.token).catch((e) => { if (e.status !== 409) throw e; });
+      const l = await this.api("GET", `/api/listings/${rec.id}`);
+      // Not off the board (a top-up confirmed meanwhile and someone took it, or the cancel did not
+      // take): the new listing was never posted, so the old one still owns the deposit. The plan is
+      // dropped and the old listing handled as before, a buyer's swap included (review 44, Kimi).
+      if (!["cancelled", "expired"].includes(l.status)) {
+        delete rec.relist;
+        return this.save(this.note(rec, null, `Your listing is ${l.status}, so it was not made again at a smaller size.`));
+      }
+      let id;
+      try {
+        ({ id } = await this.api("POST", "/api/listings", { terms: r.terms, listing: r.made.listing, deposit_pubkey: r.made.deposit_pubkey, deposit_proof: r.made.deposit_proof, deposit_sats: r.made.deposit_sats,
+          auth_hash: await sha256hex(r.token), email: rec.email }));
+      } catch (e) {
+        // Posted before, its answer lost: the deposit already backs our new listing (its swap key).
+        const other = /already backs listing ([0-9a-f]{18})/.exec(e.message || "")?.[1];
+        if (!other) throw e;
+        const o = await this.api("GET", `/api/listings/${other}`);
+        if (o.listing?.ks !== r.made.listing.ks) throw e;
+        id = other;
+      }
+      r.posted = id;
+      await this.save(rec);
+    }
+    const next = { id: r.posted, role: "seller", created: this.clock(), token: r.token, terms: r.terms, state: r.made.state, listing: r.made.listing, deposit_address: rec.deposit_address,
+      deposit_script: rec.deposit_script, deposit_sats: r.made.deposit_sats, funded: false, email: rec.email, coins: rec.coins, relisted_from: rec.id };
+    if (!(await this.store.get(`swap/${next.id}`))) await this.save(this.note(next, "listed", `Made again from your deposit, which was ${rec.deposit_sats - r.made.deposit_sats} sats short: it now sells ${r.terms.amount_b} sats for ${r.terms.amount_a}, at the same price.`));
+    rec.relisted_to = next.id;
+    await this.save(this.note(rec, "relisted", `Your deposit was ${rec.deposit_sats - r.made.deposit_sats} sats short, so this listing was made again at the size it pays for, at the same price: see the new one.`));
+    return this.store.get(`swap/${next.id}`);
+  }
+
   async sellerStep(rec) {
     const { terms } = rec;
     const a = this.chains[terms.chain_a], b = this.chains[terms.chain_b];
+    if (rec.phase === "listed" && rec.relist) return this.shrink(rec);
     if (rec.phase === "listed") {
       const coins = await this.deposit(rec);
-      rec.funded = coins.filter((u) => u.confirmed).reduce((s, u) => s + u.value, 0) >= rec.deposit_sats;
+      // Funded by the lock's own rule (chain.mjs depositCoins): each coin beyond the first pays
+      // its own input fee, or the lock would come up short (2026-12-05).
+      rec.funded = depositCoins(coins, rec.deposit_sats, terms.fee_rate_b).ok;
+      // Everything at the deposit, confirmed or not: a deposit short of the amount (a wallet that
+      // took its fee out of it, 2026-12-05) is told how much is missing, not just "waiting".
+      if (rec.deposit_read) {
+        const asIf = depositCoins(coins.map((u) => ({ ...u, confirmed: true })), rec.deposit_sats, terms.fee_rate_b);
+        rec.deposit_have = coins.reduce((s, u) => s + u.value, 0);
+        rec.deposit_missing = asIf.missing;
+      }
       // Remembered for good: a deposit that was once there and is gone was spent, not missing.
       if (rec.funded) rec.was_funded = true;
       const l = await this.api("GET", `/api/listings/${rec.id}`);
+      if (!rec.funded && rec.deposit_read && l.status === "unfunded") {
+        const terms2 = this.shrinkPlan(rec, coins);
+        if (terms2) {
+          const made = this.swap({ op: "seller_relist", state: rec.state, terms: terms2, seed: randomHex(32), recv_a: rec.listing.recv_a, network: this.network });
+          if (made.deposit_address !== rec.deposit_address) throw new Error("a listing made again must keep its deposit address");
+          rec.relist = { terms: terms2, made, token: randomHex(32), posted: null };
+          await this.save(rec);
+          return this.shrink(rec);
+        }
+      }
       if (l.status === "taken") return this.save(this.note(rec, "taken", "A buyer has paid. Checking their payment."));
       if (l.status === "cancelled" || l.status === "expired") return this.save(this.note(rec, l.status, `The listing is ${l.status}. If coins are still at its deposit address you can take them back.`));
       if (["locked", "done", "abandoned"].includes(l.status)) return this.save(this.note(rec, null, "The server shows this listing as already swapped, but this browser has no record of it. Restore your latest backup or safety file."));
-      return this.save(this.note(rec, null, rec.funded ? "Funded and on the board. Waiting for a buyer." : `Waiting for ${rec.deposit_sats} sats at the deposit address (confirmed).`));
+      const short = rec.deposit_missing;
+      return this.save(this.note(rec, null, rec.funded ? "Funded and on the board. Waiting for a buyer."
+        : rec.deposit_have > 0 && short > 0 ? `${rec.deposit_have} sats have arrived, ${short} short of what the lock needs (${rec.deposit_sats}, and each extra coin's own fee). Send at least ${short} sats more to the same address, with your wallet's fee on top of it.`
+        : rec.deposit_have > 0 ? "The full amount has arrived. It goes on the board at 1 confirmation."
+        : `Waiting for ${rec.deposit_sats} sats at the deposit address (confirmed).`));
     }
     if (rec.phase === "taken") {
       let sw;
@@ -209,7 +300,7 @@ export class Flow {
       // Every confirmed coin worth spending goes into the lock, largest first, with the change
       // to the refund address: nothing is left at the deposit address for a second lock to
       // spend. Dust that others sent is left alone.
-      const coins = pick((await this.deposit(rec)).filter((u) => u.confirmed), Infinity, MAX_INPUTS);
+      const coins = depositCoins(await this.deposit(rec), rec.deposit_sats, rec.terms.fee_rate_b).coins;
       let visit;
       try {
         visit = this.swap({ op: "seller_lock", state: rec.state, take: sw.take, utxos: coins, now });
@@ -285,6 +376,8 @@ export class Flow {
   // whatever became of the listing, except while the coins are promised to a buyer.
   async withdraw(rec) {
     if (["taken", "locking", "locked"].includes(rec.phase)) throw new Error("a buyer has paid for this listing: it cannot be withdrawn now");
+    // Its coins back the listing it was made again as: that one is the one to cancel.
+    if (rec.phase === "relisted" || rec.relist) throw new Error("this listing was made again at the size of its deposit: use the new one in My swaps");
     if (rec.phase === "listed") {
       // The server is asked to take the listing off first, so that nobody pays for it meanwhile.
       // If the server cannot be reached at all, nobody can take the listing either.
@@ -341,8 +434,8 @@ export class Flow {
     // The board's word is checked here: the deposit address is the one whose key signed the
     // listing, and the coins are there, confirmed.
     const proven = this.swap({ op: "listing_check", listing: listing.listing, deposit_pubkey: listing.deposit_pubkey, deposit_proof: listing.deposit_proof }).deposit_script;
-    const funds = (await this.chains[terms.chain_b].utxos(this.address(proven))).filter((u) => u.confirmed).reduce((s, u) => s + u.value, 0);
-    if (funds < listing.deposit_sats || listing.deposit_sats < terms.amount_b) throw new Error("this listing is not funded");
+    const funded = depositCoins(await this.chains[terms.chain_b].utxos(this.address(proven)), listing.deposit_sats, terms.fee_rate_b).ok;
+    if (!funded || listing.deposit_sats < terms.amount_b) throw new Error("this listing is not funded");
     const [receiveScript, refundScript, now] = [this.script(receive), this.script(refund), await this.now()];
     const seed = randomHex(32), token = randomHex(32);
     const held = await this.api("POST", `/api/listings/${listing.id}/reserve`, { auth_hash: await sha256hex(token) });
