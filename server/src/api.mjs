@@ -89,6 +89,10 @@ async function authed(token, hash) {
 // The Lazarus bot's own listing: its deposit is one of the two pinned bot wallets.
 const isBot = (env, l) => (env.operatorDeposits || []).includes(l.deposit_script);
 
+/** When an unfunded listing ends if no more arrives: two hours from its making (or from its deposit
+ *  leaving), a day when at least half is there in confirmed coins. */
+export const unfundedEnds = (l) => (l.unfunded_since ?? l.created) + ((l.deposit_seen ?? 0) * 2 >= l.deposit_sats ? PART_FUNDED_TTL : UNFUNDED_TTL);
+
 function publicListing(l) {
   const { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price } = l;
   return { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price };
@@ -379,6 +383,17 @@ async function notifySeller(env, l) {
   try { await env.mail(e.email, "Your LazSwap listing was taken", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
 }
 
+// The deposit arrived and confirmed but is short, and the seller is not on the page to finish it:
+// one mail, ever, for this listing (2026-12-05). Kept apart from the "taken" mail's mark.
+export async function notifyShort(env, l) {
+  const e = await env.store.get("email", l.id);
+  if (!e || e.short_sent) return;
+  await env.store.put("email", l.id, "kept", { ...e, short_sent: env.now(), updated: env.now() });
+  const ends = new Date(unfundedEnds(l) * 1000).toISOString().slice(0, 16).replace("T", " ");
+  const text = `Your LazSwap deposit has arrived and confirmed, but it is a little short of what the listing needs. This usually means your wallet took its network fee out of the amount you sent.\n\nOpen LazSwap in the browser you made the listing with, and go to "My swaps":\nhttps://swap.lazarus-xbt.xyz/\n\nIf the deposit is only slightly short, the page makes the listing again at the size the deposit covers, at the same price, by itself. Otherwise it shows exactly how much more to send to the same address.\n\nIf nothing more happens, the listing ends at ${ends} UTC. Your coins stay at the deposit address, and only you can take them back.\n\nListing ${l.id}.`;
+  try { await env.mail(e.email, "Your LazSwap listing needs one more step", text); } catch (err) { console.log("mail failed", String(err?.message).slice(0, 80)); }
+}
+
 // The buyer's turn: the seller has locked, and the buyer's page has a few hours to collect.
 async function notifyTaker(env, l) {
   const e = await env.store.get("email", takerMail(l.id));
@@ -571,7 +586,11 @@ export async function handle(env, method, path, body, ip = "local", token = null
   }
   if (parts.length === 1 && method === "POST") { await gate(env, operator); return createListing(env, body, ip, operator); }
   const id = parts[1];
-  if (parts.length === 2 && method === "GET") { const l = await getListing(env, id); return { ...publicListing(l), bot: isBot(env, l) }; }
+  if (parts.length === 2 && method === "GET") {
+    const l = await getListing(env, id);
+    // While it waits for its deposit, when it ends: the seller's page says so (2026-12-05).
+    return { ...publicListing(l), bot: isBot(env, l), ...(l.status === "unfunded" ? { unfunded_ends: unfundedEnds(l) } : {}) };
+  }
   if (parts.length === 3 && method === "GET" && parts[2] === "swap") return swapView(env, id, token);
   if (parts.length === 3 && method === "POST") {
     if (parts[2] === "cancel") return cancel(env, id, token);

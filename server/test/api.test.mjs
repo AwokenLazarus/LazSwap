@@ -1048,7 +1048,9 @@ test("misshapen requests are refused as bad requests, whatever their shape", asy
   // The listing's price is what is wanted per unit sold, and the public view carries no secrets.
   const view = await get(env, `/api/listings/${exact.id}`);
   assert.equal(view.price, terms.amount_a / terms.amount_b);
-  assert.deepEqual(Object.keys(view).sort(), ["bot", "created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "status", "terms", "updated"]);
+  // Unfunded, it also says when it ends if nothing arrives (2026-12-05); nothing else is added.
+  assert.deepEqual(Object.keys(view).sort(), ["bot", "created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "status", "terms", "unfunded_ends", "updated"]);
+  assert.equal(view.unfunded_ends, view.created + 2 * 3600);
   assert.equal(view.expires - view.created, 30 * 24 * 3600);
 
   // Takes, lock reports and refunds of the wrong shape.
@@ -1782,4 +1784,36 @@ test("at twenty coins a top-up is priced to take the smallest one's place (revie
   const done = depositCoins([...twenty, c(r.missing, 99)], ds, rate);
   assert.equal(done.ok, true);
   assert.equal(done.coins.length, 20);
+});
+
+test("a seller whose deposit is confirmed but short is mailed once, after ten minutes, and the taken mail still comes (2026-12-05)", async () => {
+  const env = world();
+  const { id, seller } = await list(env, "seller@example.org", 21, false);
+  env.chains.xbt.coins.set(seller.deposit_address, [{ txid: "f1".repeat(32), vout: 0, value: seller.deposit_sats - 575, confirmed: true }]);
+  await watch(env);
+  assert.equal(env.mails.length, 0, "not at once: a seller on the page has it resized first");
+  env.clock += 599;
+  await watch(env);
+  assert.equal(env.mails.length, 0);
+  env.clock += 1;
+  await watch(env);
+  assert.equal(env.mails.length, 1);
+  assert.equal(env.mails[0].to, "seller@example.org");
+  assert.equal(env.mails[0].subject, "Your LazSwap listing needs one more step");
+  assert.match(env.mails[0].text, /a little short/);
+  assert.match(env.mails[0].text, /the listing ends at \d{4}-\d\d-\d\d \d\d:\d\d UTC/);
+  env.clock += 3600;
+  await watch(env);
+  assert.equal(env.mails.length, 1, "once, ever");
+  // The "taken" mail is kept apart: it still goes when a buyer pays.
+  const e = await env.store.get("email", id);
+  assert.ok(e.short_sent && !e.sent);
+  // No address given: nothing is sent.
+  const env2 = world();
+  const two = await list(env2, null, 21, false);
+  env2.chains.xbt.coins.set(two.seller.deposit_address, [{ txid: "f2".repeat(32), vout: 0, value: two.seller.deposit_sats - 575, confirmed: true }]);
+  await watch(env2);
+  env2.clock += 601;
+  await watch(env2);
+  assert.equal(env2.mails.length, 0);
 });

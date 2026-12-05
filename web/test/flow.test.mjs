@@ -62,7 +62,7 @@ async function start(w, sell, { amount = 40_000_000, want = 15_000_000, email } 
   assert.equal(s.phase, "listed");
   s = await seller.sellerStep(s);
   assert.equal(s.funded, false);
-  assert.match(s.note, new RegExp(`Waiting for ${s.deposit_sats} sats`));
+  assert.match(s.note, new RegExp(`^Waiting for ${(s.deposit_sats / 1e8).toFixed(8).replace(/0+$/, "")} (XBT|SPM) at the deposit address\\.$`));
   w.pay(sell, s.deposit_address, s.deposit_sats);
   s = await seller.sellerStep(s);
   assert.equal(s.funded, false, "an unconfirmed deposit is not funds");
@@ -1939,11 +1939,14 @@ test("a deposit well short of the amount says how much is missing, and the rest 
   // Missing: the rest, and the second coin's own input fee (68 vB at the listing's rate).
   const missing = s.deposit_sats - first + Math.ceil((68 * s.terms.fee_rate_b) / 1000);
   assert.equal(s.deposit_missing, missing);
-  assert.match(s.note, new RegExp(`^${first} sats have arrived, ${missing} short of what the lock needs \\(${s.deposit_sats}, and each extra coin's own fee\\)\\. Send at least ${missing} sats more`));
+  const amt = (sats) => `${(sats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "")} SPM`;
+  assert.equal(s.note, `${amt(first)} has arrived; ${amt(missing)} more is needed (a second payment costs a little extra to spend). Send at least ${amt(missing)} to the same address, with your wallet's fee on top.`);
+  assert.ok(s.unfunded_ends > 0, "the page knows when the listing ends");
   // The rest, unconfirmed: all there, waiting for the confirmation.
   w.pay("btc", s.deposit_address, missing);
   s = await seller.sellerStep(s);
   assert.match(s.note, /The full amount has arrived\. It goes on the board at 1 confirmation\./);
+  assert.equal(s.deposit_missing, 0);
   w.ledgers.btc.mine();
   s = await seller.sellerStep(s);
   assert.equal(s.funded, true);
@@ -2037,4 +2040,24 @@ test("a relisting whose old listing was taken meanwhile is dropped, and the buye
   assert.match(s.note, /Your listing is taken, so it was not made again/);
   s = await seller.sellerStep(s);
   assert.equal(s.phase, "taken", "the buyer's swap is handled as before");
+});
+
+test("a top-up still confirming that will leave the deposit only a little short is not asked for again (2026-12-05)", async () => {
+  const w = world();
+  const seller = w.party();
+  let s = await seller.list({ sell: "btc", amount: 900_000, want: 330_000_000, receive: addr(1).address, refund: addr(2).address });
+  // Tonight's case: well short, then a top-up of just the missing amount, not yet confirmed. Once
+  // confirmed it is a little short (the second coin's own fee): the page will resize it then.
+  w.pay("btc", s.deposit_address, Math.floor(s.deposit_sats * 0.95));
+  w.ledgers.btc.mine();
+  s = await seller.sellerStep(s);
+  w.pay("btc", s.deposit_address, s.deposit_sats - Math.floor(s.deposit_sats * 0.95));
+  s = await seller.sellerStep(s);
+  assert.equal(s.deposit_missing, 0, "no pay box");
+  assert.equal(s.note, "Your payment is on its way. Once it confirms, the listing goes on the board, made a little smaller if it is still short, at the same price. There is nothing more to send.");
+  // It confirms: made again at the size the two coins pay for.
+  w.ledgers.btc.mine();
+  const next = await seller.sellerStep(s);
+  assert.notEqual(next.id, s.id);
+  assert.match(next.note, /^Made again from your deposit/);
 });

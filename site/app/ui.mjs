@@ -390,6 +390,11 @@ function card(r) {
   const t = r.terms;
   const title = r.role === "seller" ? `Selling ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}` : `Buying ${coins(t.amount_b)} ${NAME[t.chain_b]} for ${coins(t.amount_a)} ${NAME[t.chain_a]}`;
   const c = el("div", { className: "card" }, el("h3", { textContent: title }), stepper(r), el("p", { className: "note", textContent: r.note || "" }));
+  // Waiting for its deposit: when the listing ends if not enough arrives (2026-12-05).
+  if (r.role === "seller" && r.phase === "listed" && !r.funded && r.unfunded_ends) {
+    const at = new Date(r.unfunded_ends * 1000).toISOString().slice(0, 16).replace("T", " ");
+    c.append(el("p", { className: "small", textContent: `If not enough has arrived by ${at} UTC, the listing ends. Your coins stay at the deposit address for you to take back.` }));
+  }
   // Funding: the whole amount, or only what is still missing when part has arrived (2026-12-05).
   const missing = r.deposit_have > 0 ? r.deposit_missing ?? r.deposit_sats - r.deposit_have : r.deposit_sats;
   if (r.role === "seller" && r.phase === "listed" && !r.funded && missing > 0) {

@@ -50,6 +50,7 @@ const EXACT = {
   "Send at least this amount, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off.": "请至少发送这个金额，网络手续费另付。如果钱包提供“从金额中扣除手续费”的选项，请关闭它。",
   "The full amount has arrived. It goes on the board at 1 confirmation.": "全部金额已到账，获得 1 个确认后上架。",
   "Made again": "已重新挂单",
+  "Your payment is on its way. Once it confirms, the listing goes on the board, made a little smaller if it is still short, at the same price. There is nothing more to send.": "你的付款正在确认中。确认后挂单就会上架；如果仍略有不足，会以相同价格自动调小一点。不需要再发送任何款项。",
   "Sent the other coin by mistake? This page sends it back to your refund address on that coin's chain, while it is open.": "误转了另一种币？本页面打开时，会把它退回到你在那条链上的退款地址。",
   "Sent the other coin by mistake? It comes back to your refund address on that coin's chain at your refund time.": "误转了另一种币？它会在你的退款时间退回到你在那条链上的退款地址。",
   "Market activity": "市场行情", "Could not load the market data.": "无法加载行情数据。", "NonKYC price": "NonKYC 价格", "Best price here to buy XBT": "这里买入 XBT 的最好价格", "Best price here to sell XBT": "这里卖出 XBT 的最好价格",
@@ -154,10 +155,12 @@ const EXACT = {
 // ---- patterns, for text with numbers, names or times in it ($1… are the captures)
 const C = (c) => c; // coin tickers stay as they are
 const PATTERNS = [
-  [/^Your listing is (\w+), so it was not made again at a smaller size\.$/, (m) => `你的挂单当前状态为 ${m[1]}，因此没有按更小的数量重新挂出。`],
+  [/^([\d.]+) (XBT|SPM) has arrived; ([\d.]+) (XBT|SPM) more is needed \(a second payment costs a little extra to spend\)\. Send at least ([\d.]+) (XBT|SPM) to the same address, with your wallet's fee on top\.$/, (m) => `已到账 ${m[1]} ${m[2]}；还需要 ${m[3]} ${m[4]}（第二笔付款花费时需要多一点手续费）。请向同一地址再发送至少 ${m[5]} ${m[6]}，钱包手续费另付。`],
+  [/^Waiting for ([\d.]+) (XBT|SPM) at the deposit address\.$/, (m) => `正在等待 ${m[1]} ${m[2]} 到账存款地址。`],
+  [/^If not enough has arrived by ([\d-]+ [\d:]+) UTC, the listing ends\. Your coins stay at the deposit address for you to take back\.$/, (m) => `如果到 ${m[1]} UTC 时到账仍不足，挂单将结束。你的币会留在存款地址，可以随时取回。`],
+  [/^Your listing is (\w+), so it was not made again at a smaller size\.$/, (m) => `你的挂单${({ taken: "已被接单", reserved: "正在被接单", open: "已上架", unfunded: "尚未注资" })[m[1]] || `状态为 ${m[1]}`}，因此没有按更小的数量重新挂出。`],
   [/^Made again from your deposit, which was (\d+) sats short: it now sells (\d+) sats for (\d+), at the same price\.$/, (m) => `已用你的存款重新挂单（存款少了 ${m[1]} 聪）：现在以相同价格出售 ${m[2]} 聪，换 ${m[3]}。`],
   [/^Your deposit was (\d+) sats short, so this listing was made again at the size it pays for, at the same price: see the new one\.$/, (m) => `你的存款少了 ${m[1]} 聪，因此本挂单已按存款能支付的数量、以相同价格重新挂出：请查看新的挂单。`],
-  [/^(\d+) sats have arrived, (\d+) short of what the lock needs \((\d+), and each extra coin's own fee\)\. Send at least (\d+) sats more to the same address, with your wallet's fee on top of it\.$/, (m) => `已到账 ${m[1]} 聪，距锁定所需（${m[3]} 聪，另加每多一枚币的手续费）还差 ${m[2]} 聪。请再向同一地址发送至少 ${m[4]} 聪，钱包手续费另付。`],
   [/^Send the rest from your (XBT|SPM) wallet( \(it shows the coin as BTC\))? to the same address$/, (m) => `用你的 ${m[1]} 钱包${m[2] ? "（钱包里显示为 BTC）" : ""}把剩余部分发送到同一地址`],
   [/^(\$[\d,.]+) per XBT (above|below) NonKYC$/, (m) => `每个 XBT 比 NonKYC ${m[2] === "above" ? "高" : "低"} ${m[1]}`],
   [/^≈ (\$[\d,.]+) per XBT$/, (m) => `每个 XBT ≈ ${m[1]}`],

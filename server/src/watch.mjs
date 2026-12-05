@@ -11,7 +11,7 @@
 // ignored. When the chain cannot be read it tries again next minute; a refund that is due is
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
-import { keepRefund, takerMail, UNFUNDED_TTL, PART_FUNDED_TTL, TAKE_GRACE } from "./api.mjs";
+import { keepRefund, takerMail, unfundedEnds, notifyShort, TAKE_GRACE } from "./api.mjs";
 import { lockSpends, payOut, depositCoins } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
@@ -136,13 +136,20 @@ export async function watch(env) {
       // When the chain could not be read, the listing stays where it is.
       const next = funded === undefined ? was : funded ? "open" : "unfunded";
       if (next === "unfunded" && was === "open") l.unfunded_since = now;
-      const ttl = (l.deposit_seen ?? 0) * 2 >= l.deposit_sats ? PART_FUNDED_TTL : UNFUNDED_TTL;
       // Nothing is ended on a read that failed: the next run decides.
-      if (next === "unfunded" && funded !== undefined && now > (l.unfunded_since ?? l.created) + ttl) {
+      if (next === "unfunded" && funded !== undefined && now > unfundedEnds(l)) {
         l.outcome = "never funded";
         await env.store.delete("email", l.id);
         await put(l, "expired", was);
         continue;
+      }
+      // Confirmed but short for ten minutes (a seller on the page has had it resized by then): the
+      // seller is mailed once, if they gave an address (2026-12-05).
+      if (next === "unfunded" && funded === false && (l.deposit_seen ?? 0) > 0) {
+        l.short_since ??= now;
+        if (now >= l.short_since + 600) await guard(`short mail ${l.id}`, () => notifyShort(env, l));
+      } else if (funded !== undefined) {
+        delete l.short_since;
       }
       await put(l, next, was);
     }

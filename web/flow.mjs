@@ -252,7 +252,12 @@ export class Flow {
       if (rec.deposit_read) {
         const asIf = depositCoins(coins.map((u) => ({ ...u, confirmed: true })), rec.deposit_sats, terms.fee_rate_b);
         rec.deposit_have = coins.reduce((s, u) => s + u.value, 0);
-        rec.deposit_missing = asIf.missing;
+        // A payment still confirming that, once confirmed, either funds the listing or leaves it
+        // short by no more than the page makes good itself: nothing more is asked for meanwhile.
+        rec.deposit_pending = coins.some((u) => !u.confirmed);
+        rec.deposit_full = asIf.ok;
+        rec.deposit_will_fit = rec.deposit_pending && (asIf.ok || asIf.sum >= rec.deposit_sats * (1 - SHRINK_MAX));
+        rec.deposit_missing = rec.deposit_will_fit ? 0 : asIf.missing;
       }
       // Remembered for good: a deposit that was once there and is gone was spent, not missing.
       if (rec.funded) rec.was_funded = true;
@@ -267,14 +272,18 @@ export class Flow {
           return this.shrink(rec);
         }
       }
+      // When it ends if not enough arrives (the server's word; only while it waits).
+      rec.unfunded_ends = l.status === "unfunded" ? l.unfunded_ends ?? null : null;
       if (l.status === "taken") return this.save(this.note(rec, "taken", "A buyer has paid. Checking their payment."));
       if (l.status === "cancelled" || l.status === "expired") return this.save(this.note(rec, l.status, `The listing is ${l.status}. If coins are still at its deposit address you can take them back.`));
       if (["locked", "done", "abandoned"].includes(l.status)) return this.save(this.note(rec, null, "The server shows this listing as already swapped, but this browser has no record of it. Restore your latest backup or safety file."));
-      const short = rec.deposit_missing;
+      const amt = (sats) => `${(sats / 1e8).toFixed(8).replace(/0+$/, "").replace(/\.$/, "")} ${terms.chain_b === "btc" ? "SPM" : "XBT"}`;
       return this.save(this.note(rec, null, rec.funded ? "Funded and on the board. Waiting for a buyer."
-        : rec.deposit_have > 0 && short > 0 ? `${rec.deposit_have} sats have arrived, ${short} short of what the lock needs (${rec.deposit_sats}, and each extra coin's own fee). Send at least ${short} sats more to the same address, with your wallet's fee on top of it.`
-        : rec.deposit_have > 0 ? "The full amount has arrived. It goes on the board at 1 confirmation."
-        : `Waiting for ${rec.deposit_sats} sats at the deposit address (confirmed).`));
+        : !rec.deposit_have ? `Waiting for ${amt(rec.deposit_sats)} at the deposit address.`
+        : rec.deposit_pending && rec.deposit_will_fit && !rec.deposit_full
+          ? "Your payment is on its way. Once it confirms, the listing goes on the board, made a little smaller if it is still short, at the same price. There is nothing more to send."
+        : rec.deposit_missing === 0 ? "The full amount has arrived. It goes on the board at 1 confirmation."
+        : `${amt(rec.deposit_have)} has arrived; ${amt(rec.deposit_missing)} more is needed (a second payment costs a little extra to spend). Send at least ${amt(rec.deposit_missing)} to the same address, with your wallet's fee on top.`));
     }
     if (rec.phase === "taken") {
       let sw;
