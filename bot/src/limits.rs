@@ -2,6 +2,10 @@
 //! amount counts at the NonKYC mid. Pure: the ledger and the clock come in as arguments.
 //!
 //! Stage 1: 2 XBT a swap, 12 XBT a day, 0.5 XBT lost in a day pauses the bot and alerts Mike.
+//! Stage 2 (Mike, 2026-12-05): 3 XBT a swap, so the bot can take the ~3 XBT listings others post.
+//! The confirmation rule: swaps wait for 6 XBT confirmations. Rentable blake2b hashpower can
+//! rewrite blocks, and the replacement blocks pay the attacker, so this is an accepted risk, not
+//! a proof: Mike reviewed that analysis (review 38) and chose 6 confirmations with 3 XBT a swap.
 //! The per-swap cap doubles after each 14 days without a pause or a balance mismatch
 //! ("automatic doubling"), up to `ceiling`, which the XBT confirmation rule sets. No swap takes
 //! more than `float_share` of the stock it is paid from.
@@ -23,7 +27,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { per_swap: 2 * SATS, per_day: 12 * SATS, loss_per_day: SATS / 2, clean_days: 14, ceiling: 2 * SATS, float_share: 0.3 }
+        Limits { per_swap: 3 * SATS, per_day: 12 * SATS, loss_per_day: SATS / 2, clean_days: 14, ceiling: 3 * SATS, float_share: 0.3 }
     }
 }
 

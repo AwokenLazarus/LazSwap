@@ -116,16 +116,17 @@ fn caps_per_swap_day_loss_stock_doubling_and_reset() {
         Verdict::No(s) | Verdict::Pause(s) => s,
         Verdict::Ok { .. } => String::new(),
     };
-    assert!(ok(&allowed(2 * SATS, &[], 100 * SATS, since, &[], NOW, &l)));
-    assert!(why(allowed(3 * SATS, &[], 100 * SATS, since, &[], NOW, &l)).contains("cap per swap"));
+    // 3 XBT a swap (Mike, 2026-12-05; was 2).
+    assert!(ok(&allowed(3 * SATS, &[], 100 * SATS, since, &[], NOW, &l)));
+    assert!(why(allowed(3 * SATS + 1, &[], 100 * SATS, since, &[], NOW, &l)).contains("cap per swap"));
     let busy: Vec<Trade> = (0..6).map(|i| Trade { time: NOW - 1000 * i, xbt: 2 * SATS, pnl_xbt: 1000 }).collect();
     assert!(why(allowed(SATS, &busy, 100 * SATS, since, &[], NOW, &l)).contains("day's"));
     let losing = [Trade { time: NOW - 10, xbt: SATS, pnl_xbt: -(SATS as i64) / 2 }];
     assert!(matches!(allowed(SATS, &losing, 100 * SATS, since, &[], NOW, &l), Verdict::Pause(_)));
     assert!(why(allowed(2 * SATS, &[], 5 * SATS, since, &[], NOW, &l)).contains("stock"));
     let open = Limits { ceiling: 64 * SATS, ..Limits::default() };
-    assert_eq!(swap_cap(NOW - 29 * 86_400, &[], NOW, &open), 8 * SATS);
-    assert_eq!(swap_cap(NOW - 29 * 86_400, &[NOW - 86_400], NOW, &open), 2 * SATS);
+    assert_eq!(swap_cap(NOW - 29 * 86_400, &[], NOW, &open), 12 * SATS);
+    assert_eq!(swap_cap(NOW - 29 * 86_400, &[NOW - 86_400], NOW, &open), 3 * SATS);
     assert_eq!(swap_cap(NOW - 100 * 86_400, &[], NOW, &l), l.ceiling, "held at the ceiling");
 }
 

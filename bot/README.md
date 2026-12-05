@@ -9,9 +9,11 @@ without ever trading at a loss. It runs on its own Raspberry Pi (`docs/bot-host.
 
 ## Decisions (Mike, 2026-12-01)
 
-- Margin 1.5% over all costs (2% until 2026-12-02). No loss guaranteed up to the payout ladder's 3x fee rung (10x can cost a few dollars, counted by the loss limit). Limits in XBT: 2 a swap, 12 a day, 0.5 lost in a day pauses and alerts.
+- Margin 1.5% over all costs (2% until 2026-12-02). No loss guaranteed up to the payout ladder's 3x fee rung (10x can cost a few dollars, counted by the loss limit). Limits in XBT: 3 a swap (2 until 2026-12-05), 12 a day, 0.5 lost in a day pauses and alerts.
   The per-swap cap doubles after each 14 clean days, up to the ceiling the XBT confirmation rule
-  allows (held at 2 XBT until that rule is set).
+  allows (held at 2 XBT until that rule is set). Raised to 3 XBT (Mike, 2026-12-05) as an accepted
+  risk: swaps wait for 6 XBT confirmations; rentable blake2b hashpower could rewrite them and the
+  replacement blocks would pay the attacker (review 38), and Mike chose 6 confirmations anyway.
 - Float about 9 XBT a side, from jfaq, moved only after Mike's yes. Above float + 9 XBT the
   excess is swept to the profit addresses (95/5 partner rule).
 - The bot may place NonKYC limit orders and withdrawals itself, within the limits, only to
