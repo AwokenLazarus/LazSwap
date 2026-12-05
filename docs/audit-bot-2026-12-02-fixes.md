@@ -751,3 +751,14 @@ The buyer's fee check uses `top_claim_rate`, what the dearest claim actually bui
 | Holds are free; a fresh token passed every per-taker rule, so one address kept several listings held, and their sellers (the bot included, seen live) could not reprice | Server: one address (/56) holds one listing at a time (`holder/<ip>` names the listing and its hold's end); the same listing may be held again |
 | Bot as buyer: after a lost race (the seller refunded lock B and collected lock A with the secret) the purchase went between `Lost` and `Claiming` for ever, was never booked, and stopped every later take | In `Claiming`, the seller's refund of lock B buried and lock A paid out by a claim that is not the bot's cancel: `Done` with `got = 0` (booked as a loss by the ledger) and `Error::Stop` (an alert) |
 | Coins at a swap's address on the OTHER chain (a wrong wallet, or a copy) were returned to the refund script, an address given for the chain paid from; where that was an exchange's deposit address, nobody held its key on the other chain | Engine: `Taker::refund_twin` pays the taker's `recv_b`, and `seller_withdraw_twin` the seller's `recv_a`: each is the address that party gave for that chain. New wasm `3fb4805d…`. Page: new twin records carry `to: "recv"` and are worded so; ones signed before keep their wording; the help text says "the address you gave for that coin" |
+
+### Reviews 57 to 57g (both GREEN at `17b9e16`; deployed as v0.2.15-beta)
+
+`deals()` leaves out a purchase ended `Done` with nothing received. The address's hold place is taken by one conditional write before the listing is written, lasts for the hold and the grace after it, is freed at once by a take, and goes back to its earlier end when a repeat hold is refused.
+
+## Deep review, round 58
+
+| Finding | Fix |
+|---|---|
+| Page: the mark that the secret had been shown (`claim_sent`) was saved before the first send; a page whose every send failed, opened again after the seller's refund time, still published the claim, showing the secret for a lock already going back | `claim_out`: set once a claim can have reached anyone (an explorer took it, or did not answer; or a version is on chain). While it is false the two guards before the first claim (no refund of lock B in sight, `CLAIM_MARGIN` left) apply again each time. `Chain.broadcast` reports `allRefused` (every explorer answered, and answered no) and `payOut` reports `nowhere` (every version tried was). Records that had sent before the flag count as out |
+| Page: the emailed backup held every swap ever made and outgrew the server's size after about four; `btoa(String.fromCharCode(...bytes))` fails on a large one | The emailed copy holds open swaps and finished ones still inside their week of watching; encoded in pieces; a clear message if still too large. The backup file still holds everything |

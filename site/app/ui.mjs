@@ -522,7 +522,8 @@ window.addEventListener("lazswap:lang", () => { if (flow) drawMine(); });
 // ---- the encrypted backup by email (Mike, first live swap)
 // Encrypted here with a passphrase the user chooses (PBKDF2-SHA-256, 600,000 rounds; AES-256-GCM).
 // The passphrase never leaves this page; the server only relays the ciphertext to the address.
-const b64 = (u8) => btoa(String.fromCharCode(...u8));
+// In pieces: one call with every byte as an argument fails on a large backup (deep review).
+const b64 = (u8) => { let s = ""; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode(...u8.subarray(i, i + 8192)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 async function backupKey(pass, salt) {
   const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
@@ -559,7 +560,21 @@ function offerMail(email) {
     if (form.pass.value !== form.again.value) { out.className = "out bad"; out.textContent = "The two passphrases differ."; return; }
     out.className = "out"; out.textContent = "Encrypting…";
     try {
-      const sealed = await seal({ lazswap_backup: 1, records: await flow.records() }, form.pass.value);
+      // The emailed copy holds the swaps that still need their keys: open ones, and finished ones
+      // still watched for stray coins (deep review, 2026-12-05: with every swap ever made in it,
+      // it outgrew what an email may carry after about four). The backup file holds them all.
+      const now = Date.now() / 1000;
+      // A finished swap still needs its keys, whatever its age, while a seller's deposit may still
+      // be at its address (ended without being paid, and never taken back) or a refund of stray
+      // coins is not done (review 58).
+      const open = (m) => Object.values(m || {}).some((x) => !x.done);
+      const needs = (r) => !FINAL.includes(r.phase) || now < Math.max(r.refund_time || 0, r.updated || 0) + 7 * 86400
+        // (a withdrawal sent is not one confirmed, and coins can arrive after it: these are kept)
+        || (r.role === "seller" && ["cancelled", "expired"].includes(r.phase))
+        || open(r.twin_refunds) || open(r.deposit_twins) || r.extra_waiting > 0;
+      const live = (await flow.records()).filter(needs);
+      const sealed = await seal({ lazswap_backup: 1, records: live }, form.pass.value);
+      if (sealed.length > 48 * 1024) throw new Error("Too many open swaps for an emailed backup. Use \"Save backup of all swaps\" instead: it holds everything.");
       await api("POST", "/api/backup", { email: form.email.value.trim(), backup: sealed });
       form.replaceChildren(el("p", { className: "out", textContent: `Sent to ${form.email.value.trim()}. Keep that email and your passphrase until your swaps are finished.` }));
     } catch (err) { out.className = "out bad"; out.textContent = err.message; }

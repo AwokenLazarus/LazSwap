@@ -91,6 +91,14 @@ export class Chain {
     return { txid, hex, confirmations, blockHash };
   }
 
+  // Whether ANY explorer shows this transaction, in a block or in its mempool. Not agreement: one
+  // answer is enough, and one explorer can say yes to anything. For the one question where a
+  // single sighting matters: has a transaction that carries a secret reached anyone at all.
+  async anySees(txid) {
+    const answers = await this.#all(`/tx/${txid}/hex`, "text");
+    return answers.some(([, v]) => typeof v === "string" && v.length > 0);
+  }
+
   // Coins at an address: [{txid, vout, value, confirmed}], as a quorum reports them.
   async utxos(address) {
     // Agreement is on the confirmed coins only (deep review, 2026-12-05): unconfirmed ones differ

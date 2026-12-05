@@ -686,15 +686,32 @@ export class Flow {
       const spent = await lockSpends(b, this.swap, rec.lock_b);
       // The seller's own refund, buried: the coins are gone back. Nothing else ends this phase.
       if (spent.refund?.confirmations >= SETTLED && !spent.claim) return this.lost(rec, "The seller took their coins back before you collected.");
-      if (!rec.claim_sent) {
+      // `claim_out`: a claim has reached someone, so the secret is out. Known from an explorer
+      // that took one, or from any explorer showing one. What a failed send's answer was proves
+      // nothing either way (review 58: an error can follow a delivery, and no answer can mean the
+      // bytes never left this browser), so the chain is asked instead: a version that reached an
+      // explorer's node is shown by that explorer, and one sighting is enough. Records from before
+      // this flag that had already sent count as out.
+      if ((rec.claim_sent && rec.claim_out === undefined) || seen) rec.claim_out = true;
+      if (!rec.claim_out && rec.claim_sent) {
+        const glimpsed = await Promise.all(ladder.map((c) => b.anySees(c.txid).catch(() => false)));
+        if (glimpsed.some(Boolean)) rec.claim_out = true;
+      }
+      if (!rec.claim_out) {
         // Before the secret is shown for the first time: the lock must not be on its way back,
-        // and time must remain.
+        // and time must remain. The same holds for as long as no claim can have reached anyone
+        // (deep review, 2026-12-05: the mark was set before the first send, so a page whose
+        // every send had failed, opened again after the seller's refund time, still published
+        // the claim, showing the secret for a lock already going back).
         if (spent.refund) return this.lost(rec, "The seller is taking their coins back.");
         const first = await this.now();
         if (first + CLAIM_MARGIN > rec.refund_b_time) return this.lost(rec, "Too little time is left to collect safely.");
-        rec.claim_sent = true;
-        rec.claim_first_sent = first;
-        await this.save(rec);
+        if (!rec.claim_sent) {
+          rec.claim_sent = true;
+          rec.claim_out = false;
+          rec.claim_first_sent = first;
+          await this.save(rec);
+        }
       }
       // Once sent, the claim is pushed until it is buried: the secret is out, and stopping
       // could only help the other side. Unconfirmed after half an hour it is replaced by the
@@ -705,6 +722,8 @@ export class Flow {
       const out = await payOut(b, ladder, { firstSent: rec.claim_first_sent ?? now, now, refundTime: rec.refund_b_time, after: CLAIM_BUMP_AFTER, allBefore: CLAIM_BUMP_ALL_BEFORE });
       rec.claim_first_sent ??= now;
       rec.claim_step = out.step;
+      // Out for certain once an explorer has taken a version; otherwise asked of the chain next time.
+      if (seen || out.sent?.accepted > 0) rec.claim_out = true;
       const sent = out.sent || { accepted: 1, errors: [] };
       return this.save(this.note(rec, null, seen ? `Your coins are on their way (${seen.confirmations} of ${SETTLED} confirmations).` : sent.accepted ? "Your coins are on their way." : `Could not publish yet: ${sent.errors[0] || "no explorer answered"}. Keep this page open.`));
     }

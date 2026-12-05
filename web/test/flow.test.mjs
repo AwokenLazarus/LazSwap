@@ -2163,3 +2163,59 @@ test("a smaller listing the server refuses for good does not trap the deposit: w
   w.ledgers.btc.mine(2);
   assert.ok(w.ledgers.btc.received(addr(2).address) > 800_000);
 });
+
+test("a claim that reached nobody is not published after the seller's refund has started", async () => {
+  // Deep review, 2026-12-05: the mark that the secret was shown was set before the first send.
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  w.pay("btc", t.lock_a_address, t.amount);
+  w.ledgers.btc.mine();
+  t = await x.taker.takerStep(t);
+  let s = await x.seller.store.get(`swap/${t.id}`);
+  for (let i = 0; i < 6 && s.phase !== "locked"; i++) { s = await x.seller.sellerStep(s); w.ledgers.xbt.mine(); w.ledgers.btc.mine(); }
+  assert.equal(s.phase, "locked");
+  for (let i = 0; i < 8; i++) w.ledgers.xbt.mine();
+  // Every explorer refuses the claim (as when a tab dies, or a mempool is full, at every try).
+  const b = x.taker.chains.xbt, real = b.broadcast.bind(b);
+  b.broadcast = async () => ({ accepted: 0, errors: ["min relay fee not met"] });
+  for (let i = 0; i < 3 && t.phase !== "claiming"; i++) t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "claiming");
+  t = await x.taker.takerStep(t);
+  assert.equal(t.claim_sent, true);
+  assert.notEqual(t.claim_out, true, "nothing reached anyone");
+  // The buyer comes back after the seller's refund time; the seller's refund is in the mempool.
+  w.advance(t.refund_b_time + 3601);
+  s = await x.seller.sellerStep(await x.seller.store.get(`swap/${t.id}`));
+  b.broadcast = real;
+  const sentBefore = w.ledgers.xbt.sent?.length;
+  t = await x.taker.takerStep(t);
+  assert.equal(t.phase, "lost", t.note);
+  assert.equal(w.ledgers.xbt.sent?.length, sentBefore, "the claim, and the secret in it, was not published");
+});
+
+test("a claim whose send failed but which one explorer shows is out: the page keeps pushing it", async () => {
+  // Review 58: an error answer can follow a delivery; one sighting on the chain settles it.
+  const w = world();
+  const x = await start(w, "xbt");
+  let t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  w.pay("btc", t.lock_a_address, t.amount);
+  w.ledgers.btc.mine();
+  t = await x.taker.takerStep(t);
+  let s = await x.seller.store.get(`swap/${t.id}`);
+  for (let i = 0; i < 6 && s.phase !== "locked"; i++) { s = await x.seller.sellerStep(s); w.ledgers.xbt.mine(); w.ledgers.btc.mine(); }
+  for (let i = 0; i < 8; i++) w.ledgers.xbt.mine();
+  const b = x.taker.chains.xbt, real = b.broadcast.bind(b);
+  b.broadcast = async () => ({ accepted: 0, errors: ["500 internal error"] });
+  for (let i = 0; i < 3 && t.phase !== "claiming"; i++) t = await x.taker.takerStep(t);
+  t = await x.taker.takerStep(t);
+  assert.notEqual(t.claim_out, true);
+  // One explorer does show the first version (it took it before its answer failed).
+  const first = (t.claim_txs?.[0] || t.claim_tx).txid, sees = b.anySees.bind(b);
+  b.anySees = async (txid) => txid === first || sees(txid);
+  w.advance(t.refund_b_time + 3601);
+  b.broadcast = real;
+  t = await x.taker.takerStep(t);
+  assert.equal(t.claim_out, true);
+  assert.equal(t.phase, "claiming", "not given up: the secret is out");
+});
