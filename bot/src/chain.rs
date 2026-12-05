@@ -344,7 +344,11 @@ impl Chain {
             return Err(Error::NoQuorum("no fee estimate".into()));
         }
         rates.sort_by(f64::total_cmp);
-        Ok((rates[(rates.len() - 1) / 2] * 1000.0).ceil() as u64)
+        // With only two answers there is no middle: the higher, but never over three times the
+        // lower (deep review, 2026-12-05: the lower was taken, so with one explorer down, one that
+        // saw no backlog set the rate swaps were signed at).
+        let rate = if rates.len() == 2 { rates[1].min(rates[0] * 3.0) } else { rates[(rates.len() - 1) / 2] };
+        Ok((rate * 1000.0).ceil() as u64)
     }
 
     /// The fee for the bot's own wallet transactions (reshaping its coins, a batch to the exchange):

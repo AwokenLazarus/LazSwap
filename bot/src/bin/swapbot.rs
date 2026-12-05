@@ -727,7 +727,8 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 _ => p.returned.as_ref().map_or(0.0, |tx| v(p.terms.chain_a, tx.output.iter().map(|o| o.value.to_sat()).sum())),
             };
             // Booked when it ends, so that a loss counts in the day it is known, not the day it began.
-            let e = Entry { time: t, xbt: p.xbt(), pnl_xbt: (got - paid).round() as i64, mid };
+            // A rebalancing take books its gain or loss but no volume (Mike, 2026-12-05).
+            let e = Entry { time: t, xbt: if p.rebalance { 0 } else { p.xbt() }, pnl_xbt: (got - paid).round() as i64, mid };
             log(format!("ledger take {}: {:?}, {:+} sats of XBT", p.id, p.phase, e.pnl_xbt));
             if !ctx.dry {
                 ctx.store.put(&k, &e)?;
@@ -788,7 +789,8 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         let legacy = (times.is_empty() && r.lock_a_txid.is_some() && r.updated + 86_400 > t) as u64;
         day_paid += (recent + legacy) * xbt_value(r);
     }
-    day_paid += takes.iter().filter(|p| p.created + 86_400 > t).map(|p| p.xbt()).sum::<u64>();
+    // Takes that rebalance the wallets do not count toward the day's volume (Mike, 2026-12-05).
+    day_paid += takes.iter().filter(|p| p.created + 86_400 > t && !p.rebalance).map(|p| p.xbt()).sum::<u64>();
     let mut on_board: u64 = recs.iter().filter(|r| r.phase == Phase::Listed).map(xbt_value).sum();
 
     let stop_why = if paused {
@@ -1176,7 +1178,9 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         }
         t.saturating_sub(since) < BOARD_WAIT
     } else {
-        if ctx.store.get::<u64>("board-first")?.is_some() {
+        // The mark outlives the listing by six hours: one that goes and comes back does not get a
+        // fresh hour each time (deep review).
+        if ctx.store.get::<u64>("board-first")?.is_some_and(|since| t.saturating_sub(since) > 6 * BOARD_WAIT) {
             ctx.store.delete("board-first")?;
         }
         false
@@ -1190,7 +1194,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         let pins: Option<rebalance::Pins> = std::fs::read(store_dir().join("exchange-pins.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
         match (creds, pins) {
             (Some(creds), Some(pins)) => match NonKyc::new(&creds) {
-                Ok(ex) => rebalance_round(ctx, &ex, &pins, &wallets, &spare, book.as_ref().map(|b| (&b.0, &b.1)), fees, !(paused || stale || fees.is_none()), reshaped, board_first, t)?,
+                Ok(ex) => rebalance_round(ctx, &ex, &pins, &wallets, &spare, book.as_ref().map(|b| (&b.0, &b.1)), fees, !(paused || stale), reshaped, board_first, t)?,
                 Err(e) => log(format!("rebalancing is off: {e}")),
             },
             _ => {
@@ -1244,18 +1248,26 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
             return Err(e.into());
         }
     };
-    let mut fit: Vec<(f64, serde_json::Value)> = Vec::new();
+    let mut fit: Vec<(f64, serde_json::Value, bool)> = Vec::new();
     for l in board["listings"].as_array().into_iter().flatten() {
         let Some(script) = l["deposit_script"].as_str().and_then(|h| hex::decode(h).ok()).map(bitcoin::ScriptBuf::from_bytes) else { continue };
         if l["status"] != "open" || l["funded"] != true || ours.contains(&script) || shy.contains(&&script) || l["expires"].as_u64().unwrap_or(0) < t + 25 * 60 {
             continue;
         }
         let Ok(terms) = serde_json::from_value::<lazswap_taker::protocol2::Terms>(l["terms"].clone()) else { continue };
+        // Checked before any sum is made with its numbers (deep review).
+        if terms.validate().is_err() {
+            continue;
+        }
         let xbt = if terms.chain_b == Coin::Xbt { terms.amount_b } else { terms.amount_a };
         // Would rebalance the bot, whatever stops it being taken this round (coins unconfirmed,
         // the 35% room, a limit): the rebalancer waits for it before using the exchange.
+        // A rebalance: it brings in the coin the bot is short of, ends nearer even than it started
+        // (less than twice the shortfall), and is still clearly better than the market (Mike,
+        // 2026-12-05).
         let short_of = if terms.chain_b == Coin::Xbt { need.0 } else { need.1 };
-        if terms.amount_b < short_of.saturating_mul(2) && buyer::rebalances(&terms, f, mids, t).is_ok() {
+        let rebalance = terms.amount_b < short_of.saturating_mul(2) && buyer::rebalances(&terms, f, mids, t).is_ok();
+        if rebalance {
             seen.candidate = true;
         }
         // The paying wallet keeps 35% of the total after this and all it owes (R14-1); a fee of
@@ -1267,26 +1279,28 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
             Coin::Xbt => stock.get("XBT").copied().unwrap_or(0),
             Coin::Btc => (stock.get("BTC").copied().unwrap_or(0) as f64 / b.mid) as u64,
         };
-        if !matches!(limits::allowed(xbt, trades, stock_xbt, started, &[], t, &limits::Limits::default()), limits::Verdict::Ok { .. }) || day + xbt > PER_DAY_XBT {
+        // A rebalance does not count toward the day's volume, so the day's caps do not stop it; the
+        // loss pause, the cap per swap and the share of stock still do (Mike, 2026-12-05).
+        let lim = if rebalance { limits::Limits { per_day: u64::MAX, ..limits::Limits::default() } } else { limits::Limits::default() };
+        if !matches!(limits::allowed(xbt, trades, stock_xbt, started, &[], t, &lim), limits::Verdict::Ok { .. }) || (!rebalance && day + xbt > PER_DAY_XBT) {
             continue;
         }
-        // Worth it as a trade (beats the exchange round trip), or as a rebalance: it brings in the
-        // coin the bot is short of, ends nearer even than it started (less than twice the shortfall),
-        // and is still clearly better than the market (Mike, 2026-12-05).
-        let short = if terms.chain_b == Coin::Xbt { need.0 } else { need.1 };
-        let rebalance = terms.amount_b < short.saturating_mul(2) && buyer::rebalances(&terms, f, mids, t).is_ok();
+        // Worth it as a trade (beats the exchange round trip), or as a rebalance (above).
         if !rebalance && buyer::worth(&terms, b, assets, f, mids, t).is_err() {
             continue;
         }
-        // Best first: the most below (buying XBT) or above (selling XBT) the mid.
+        // Best first: how far its price is on the bot's side of the mid, as a share of it, so that
+        // the two directions compare (deep review: by the bare price, any listing giving BTC beat
+        // every listing giving XBT). A rebalance goes before any other.
         let p = if terms.chain_b == Coin::Xbt { terms.amount_a as f64 / terms.amount_b as f64 } else { terms.amount_b as f64 / terms.amount_a as f64 };
-        fit.push((if terms.chain_b == Coin::Xbt { -p } else { p }, l.clone()));
+        let edge = if terms.chain_b == Coin::Xbt { 1.0 - p / b.mid } else { p / b.mid - 1.0 };
+        fit.push((edge + if rebalance { 1000.0 } else { 0.0 }, l.clone(), rebalance));
     }
     if capped {
         return Ok(());
     }
     fit.sort_by(|x, y| y.0.total_cmp(&x.0));
-    let Some((_, l)) = fit.into_iter().next() else { return Ok(()) };
+    let Some((_, l, rebalancing)) = fit.into_iter().next() else { return Ok(()) };
     let terms: lazswap_taker::protocol2::Terms = serde_json::from_value(l["terms"].clone()).map_err(|e| Error::Stop(e.to_string()))?;
     let (ca, cb) = (terms.chain_a, terms.chain_b);
     // Paid only from coins nothing else has a claim to.
@@ -1306,7 +1320,13 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, assets: &price::Asse
         }
         Ok((tx, fee))
     };
-    let p = ctx.bot.take(&l, &ctx.wallet_address(cb), &ctx.wallet_address(ca), b.mid, &pay)?;
+    let mut p = ctx.bot.take(&l, &ctx.wallet_address(cb), &ctx.wallet_address(ca), b.mid, &pay)?;
+    // Marked once made (Mike, 2026-12-05): if the bot stops before this, the take counts toward the
+    // day's volume, the safe way round.
+    if rebalancing {
+        p.rebalance = true;
+        ctx.bot.save_purchase(&p)?;
+    }
     if let Some(v) = spare.get_mut(name(ca)) {
         v.retain(|u| !p.pay_tx.input.iter().any(|i| i.previous_output.txid == u.txid && i.previous_output.vout == u.vout));
     }
@@ -1342,6 +1362,12 @@ struct Rebalanced {
     /// none, and are taken as traded.
     #[serde(default)]
     traded: Option<bool>,
+    /// The share of it that traded (0 to 1), and when it ended: what the pause before the next
+    /// batch goes by (deep review). Older records have neither.
+    #[serde(default)]
+    share: Option<f64>,
+    #[serde(default)]
+    ended: u64,
     /// XBT that came back from buying, and XBT sold.
     #[serde(default)]
     bought: u64,
@@ -1414,7 +1440,10 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
                 }
             }
         }
-        if let Some(until) = rebalance::waits_until(last.map(|l| (l.traded, l.time)), t) {
+        // By the share that traded and the batch's end; a record from before those, by its mark
+        // and its start.
+        let newest = last.map(|l| (l.share.or(l.traded.map(|x| if x { 1.0 } else { 0.0 })), if l.ended > 0 { l.ended } else { l.time }));
+        if let Some(until) = rebalance::waits_until(newest, t) {
             log(format!("rebalance: the last batch traded nothing; the next waits until {until}"));
             return Ok(());
         }
@@ -1472,6 +1501,7 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
         // cost (in the ledger), not XBT sold (review 48, Grok).
         let traded = rebalance::traded(d.b.dir, d.got_xbt, d.got_btc);
         ctx.store.put(&format!("rebal-{}", d.b.id), &Rebalanced { time: d.b.started, xbt: d.b.xbt_value, traded: Some(traded),
+            share: Some(rebalance::traded_share(d.b.dir, d.b.sats, d.got_xbt, d.got_btc)), ended: t,
             bought: if d.b.dir == rebalance::Dir::BtcToXbt { d.got_xbt } else { 0 },
             sold: if d.b.dir == rebalance::Dir::XbtToBtc && traded { d.b.sats.saturating_sub(d.got_xbt) } else { 0 } })?;
         ctx.store.put(&format!("ledger-rebal-{}", d.b.id), &Entry { time: t, xbt: 0, pnl_xbt: -cost, mid: d.b.mid })?;

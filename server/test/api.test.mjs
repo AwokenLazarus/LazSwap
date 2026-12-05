@@ -303,8 +303,11 @@ test("while LazSwap is not open only the operator starts anything; a lister must
   const other = swap({ op: "seller_new", terms, seed: key(33), recv_a: addr(1).script, refund_b: addr(2).script });
   await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_pubkey: other.deposit_pubkey }, "y"), /listing/);
   await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_proof: other.deposit_proof }, "y"), /listing/);
-  const made = await handle(env, "POST", "/api/listings", { ...good, deposit_script: other.deposit_script }, "y");
-  assert.equal((await get(env, `/api/listings/${made.id}`)).deposit_script, seller.deposit_script, "the address is derived from the key, not taken from the request");
+  // The first listing's proof, posted again now that it has ended, is refused: a swap key lists once.
+  await assert.rejects(handle(env, "POST", "/api/listings", good, "y"), (e) => e.status === 409 && /already backs listing/.test(e.message));
+  const fresh = swap({ op: "seller_new", terms, seed: key(34), recv_a: addr(1).script, refund_b: addr(2).script });
+  const made = await handle(env, "POST", "/api/listings", { ...good, listing: fresh.listing, deposit_pubkey: fresh.deposit_pubkey, deposit_proof: fresh.deposit_proof, deposit_script: other.deposit_script }, "y");
+  assert.equal((await get(env, `/api/listings/${made.id}`)).deposit_script, fresh.deposit_script, "the address is derived from the key, not taken from the request");
 });
 
 test("a taker the server never accepted can still leave its refund with the watchtower", async () => {
@@ -426,7 +429,7 @@ test("listings nobody funds stay off the board, are few, and do not last", async
   // A funded listing first, then a crowd of empty ones from many addresses.
   const real = await list(env, null, 21);
   const post1 = async (n) => {
-    const seller = swap({ op: "seller_new", terms, seed: key(40 + (n % 200)), recv_a: addr(1).script, refund_b: addr(2).script });
+    const seller = swap({ op: "seller_new", terms, seed: (40_000 + n).toString(16).padStart(64, "0"), recv_a: addr(1).script, refund_b: addr(2).script });
     return handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) }, `ip${n}`, null);
   };
   for (let n = 0; n < MAX_UNFUNDED; n++) await post1(n);
@@ -446,7 +449,7 @@ test("listings nobody funds stay off the board, are few, and do not last", async
   for (let i = 0; i < 25; i++) { env.clock += 60; await watch(env); }
   assert.equal((await env.store.list("listing", ["unfunded"], 500)).length, 0);
   assert.deepEqual((await get(env, "/api/listings")).listings.map((l) => l.id), [real.id], "the funded one is untouched");
-  await post1(1);
+  await post1(150 + MAX_UNFUNDED);
   // A seller can still cancel a listing it never funded.
   const mine = await list(env, null, 33, false);
   assert.deepEqual(await post(env, `/api/listings/${mine.id}/cancel`, {}, SELLER_TOKEN), {});
@@ -1368,11 +1371,12 @@ test("one deposit backs one live listing at a time, even when two are made at on
   const env2 = world();
   const both = await Promise.allSettled([handle(env2, "POST", "/api/listings", body, "a"), handle(env2, "POST", "/api/listings", body, "b")]);
   assert.equal(both.filter((r) => r.status === "fulfilled").length, 1);
-  // Once the listing is over the deposit may back a new one.
+  // Once the listing is over, its proof is spent (deep review, 2026-12-05): anyone can copy a proof
+  // from the board, and it does not sign the terms. The deposit backs a new listing only under a
+  // fresh swap key, which takes the deposit's own key to sign (the page's resize does this).
   await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
-  const { id: again } = await make("10.0.0.3");
-  assert.notEqual(again, id);
-  await assert.rejects(make("10.0.0.4"), (e) => e.status === 409);
+  await assert.rejects(make("10.0.0.3"), (e) => e.status === 409 && /already backs listing/.test(e.message));
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, terms: { ...body.terms, amount_a: body.terms.amount_a + 1 }, auth_hash: await sha("thief") }, "10.0.0.5"), (e) => e.status === 409, "nor under other terms and another token");
 });
 
 test("with as many swaps in flight as the watchtower is asked to carry, new holds and takes wait", async () => {
@@ -1480,7 +1484,9 @@ test("the operator's rights hold only for the pinned wallets: several listings o
   // One wallet (seed 180) under listings of different sizes.
   const bodyFor = async (n, seed = 180) => {
     const t = { ...terms, amount_a: 30_000 + n, amount_b: 9_000_000 + n * 1000 };
-    const s = swap({ op: "seller_new", terms: t, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+    // The bot's wallet backs each listing under a fresh swap key (the same deposit key).
+    const base = swap({ op: "seller_new", terms: { ...t, amount_b: 9_900_000 }, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
+    const s = seed === 181 ? swap({ op: "seller_relist", state: base.state, terms: t, seed: (70_000 + n).toString(16).padStart(64, "0"), recv_a: addr(1).script }) : swap({ op: "seller_new", terms: t, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
     return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN + n), script: s.deposit_script };
   };
   // Not pinned: the code gives nothing, neither several listings nor more than ten an hour.
@@ -1494,7 +1500,9 @@ test("the operator's rights hold only for the pinned wallets: several listings o
   const made = asked.filter((r) => r.status === "fulfilled").map((r) => r.value.id);
   assert.equal(made.length, MAX_OPERATOR_LISTINGS, asked.map((r) => r.reason?.message).join("; "));
   // Without the code the same wallet has no such rights.
-  await assert.rejects(handle(env, "POST", "/api/listings", { ...(await bodyFor(50, 181)), id: "ab".repeat(9) }, "w", null, "q".repeat(40)).then(() => handle(env, "GET", `/api/listings/${"ab".repeat(9)}`, null, "w")), (e) => e.status === 404);
+  // Without the code the same wallet lists nothing at all (deep review, 2026-12-05).
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...(await bodyFor(50, 181)), id: "ab".repeat(9) }, "w", null, "q".repeat(40)), (e) => e.status === 403);
+  await assert.rejects(handle(env, "POST", "/api/listings", await bodyFor(51, 181), "w"), (e) => e.status === 403);
   // A swap in progress still holds its place; an ended listing frees it.
   const l = await env.store.get("listing", made[0]);
   await env.store.put("listing", made[0], "locked", l);
@@ -1610,7 +1618,13 @@ test("the board labels the Lazarus bot's own listings and leaves every other lis
   // The bot's wallet is the deposit of a listing made from seed 31.
   const bot = swap({ op: "seller_new", terms, seed: key(31), recv_a: addr(1).script, refund_b: addr(2).script });
   env.operatorDeposits = [swap({ op: "address", address: bot.deposit_address, network: "main" }).script];
-  const { id: mine } = await list(env, null, 31);
+  env.operatorHash = await sha("p".repeat(40));
+  const botBody = { terms, listing: bot.listing, deposit_pubkey: bot.deposit_pubkey, deposit_proof: bot.deposit_proof, deposit_sats: bot.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  // Its proof, copied from the board, lists nothing without the bot's own code (deep review, 2026-12-05).
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...botBody, terms: { ...terms, amount_a: terms.amount_a + 1 }, auth_hash: await sha("thief") }, "z"), (e) => e.status === 403);
+  const { id: mine } = await handle(env, "POST", "/api/listings", botBody, "b", null, "p".repeat(40));
+  env.chains.xbt.coins.set(bot.deposit_address, [{ txid: "ee".repeat(32), vout: 0, value: bot.deposit_sats, confirmed: true }]);
+  await watch(env);
   const board = (await get(env, "/api/listings")).listings;
   assert.equal(board.find((l) => l.id === mine).bot, true);
   assert.equal(board.find((l) => l.id === other).bot, false);
@@ -1623,7 +1637,11 @@ test("the market view shows price history and finished swaps as amounts and time
   env.candles = async () => ({ hours: [[1000, 0.0027], [4600, 0.0028], [8200, "x"], [9000, 2]], quarters: [[1000, 0.0027]], source: "NonKYC" });
   const { id } = await list(env, null, 21);
   const l = await env.store.get("listing", id);
-  await env.store.put("listing", id, "done", { ...l, status: "done", updated: 5000 }, [l.status]);
+  await env.store.put("listing", id, "done", { ...l, status: "done", outcome: "completed", updated: 5000 }, [l.status]);
+  // A swap whose seller was refunded is "done" too, and was no trade.
+  const { id: back } = await list(env, null, 22);
+  const l2 = await env.store.get("listing", back);
+  await env.store.put("listing", back, "done", { ...l2, status: "done", outcome: "seller refunded", updated: 6000 }, [l2.status]);
   const m = await get(env, "/api/market");
   assert.deepEqual(m.prices.hours, [[1000, 0.0027], [4600, 0.0028]], "bad points are left out");
   assert.equal(m.swaps.length, 1);
@@ -1826,4 +1844,68 @@ test("an unfunded listing's end is whichever comes first: the deposit rule or th
   // A listing made to last an hour ends at its hour, whatever the deposit rule says.
   assert.equal(unfundedEnds({ ...base, expires: 1000 + 3600, deposit_seen: 50_000 }), 1000 + 3600);
   assert.equal(unfundedEnds({ ...base, expires: 1000 + 3600, reserved_by: "x" }), 1000 + 3600 + TAKE_GRACE);
+});
+
+test("a rejected buyer's address is forgotten", async () => {
+  // Deep review, 2026-12-05.
+  const env = world();
+  const { id } = await list(env, null, 21);
+  await env.store.put("email", `${id}/taker`, "kept", { updated: env.clock, email: "first@example.org" });
+  const l = await env.store.get("listing", id);
+  await env.store.put("listing", id, "taken", { ...l, status: "taken", swap: { refund_kept: true, refund_a_time: env.clock + 86400, log: [] } });
+  await post(env, `/api/listings/${id}/reject`, {}, SELLER_TOKEN);
+  assert.equal(await env.store.get("email", `${id}/taker`), null, "the next buyer's lock is not mailed to the first");
+});
+
+test("a listing that could not be made can be posted again after the grace; a retry after the listing ended is told its id", async () => {
+  // Review 54 (both reviewers).
+  const env = world();
+  const { MAX_UNFUNDED } = await import("../src/api.mjs");
+  const body = await listingBody(90);
+  // The listing write fails once (as when the unfunded cap fills between the check and the write).
+  const claim = env.store.claim.bind(env.store);
+  let failed = false;
+  env.store.claim = async (kind, ...rest) => { if (kind === "listing" && !failed) { failed = true; return false; } return claim(kind, ...rest); };
+  await assert.rejects(handle(env, "POST", "/api/listings", body, "a"), (e) => e.status === 429);
+  // Nothing is undone at once (no delete can race another request's listing); the same proof
+  // posts again after the grace, taking the key and the place over.
+  await assert.rejects(handle(env, "POST", "/api/listings", body, "a"), (e) => e.status === 409 && /another request/.test(e.message));
+  env.clock += 61;
+  const { id } = await handle(env, "POST", "/api/listings", body, "a");
+  assert.equal((await env.store.get("ks", body.listing.ks)).status, id);
+  assert.ok(MAX_UNFUNDED > 0 && id);
+  // Ended, then posted again (an answer lost long ago): the id comes back, and no second listing.
+  await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
+  await assert.rejects(handle(env, "POST", "/api/listings", body, "a"), (e) => e.status === 409 && e.message.includes(id));
+});
+
+test("a key left without its listing by a crash is taken over by the retry, once no request could still be writing it", async () => {
+  // Review 54c.
+  const env = world();
+  const body = await listingBody(91);
+  await env.store.claim("ks", body.listing.ks, "aa".repeat(9), { updated: env.clock });
+  await assert.rejects(handle(env, "POST", "/api/listings", body, "a"), (e) => e.status === 409 && /another request/.test(e.message));
+  env.clock += 600;
+  const { id } = await handle(env, "POST", "/api/listings", body, "a");
+  assert.equal((await env.store.get("ks", body.listing.ks)).status, id);
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, auth_hash: await sha("thief") }, "b"), (e) => e.status === 409 && e.message.includes(id), "and then it is a used key like any other");
+});
+
+test("two posts of one named bot listing at once: the one that loses leaves the winner's key and place alone", async () => {
+  // Review 54e (both reviewers).
+  const env = world();
+  env.operatorHash = await sha("p".repeat(40));
+  const body = await listingBody(192), id = "0123456789abcdef02";
+  const script = swap({ op: "seller_new", terms, seed: key(192), recv_a: addr(1).script, refund_b: addr(2).script }).deposit_script;
+  env.operatorDeposits = [script];
+  const post2 = () => handle(env, "POST", "/api/listings", { ...body, id }, "a", null, "p".repeat(40));
+  const both = await Promise.allSettled([post2(), post2()]);
+  assert.equal(both.filter((r) => r.status === "fulfilled").length, 1, both.map((r) => r.reason?.message).join("; "));
+  assert.equal((await env.store.get("ks", body.listing.ks))?.status, id, "the key still names the listing");
+  assert.ok((await env.store.get("listing", id)));
+  const places = [];
+  for (let n = 0; n < 8; n++) { const d = await env.store.get("deposit", `${script}/${n}`); if (d) places.push(d.status); }
+  assert.ok(places.includes(id), "the listing keeps a place");
+  // And the proof cannot open a second listing under another name.
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, id: "0123456789abcdef03" }, "a", null, "p".repeat(40)), (e) => e.status === 409 && e.message.includes(id));
 });

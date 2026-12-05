@@ -411,11 +411,13 @@ fn a_position_is_undone_only_as_far_as_its_own_price_covers_against_the_real_boo
     let (cap, most) = undo(MID, &sold, 2 * X, &asks, true, 0.01, 0.06, &cfg);
     assert_eq!(cap, MID * 1.054, "the limit reaches the level the refill needs");
     assert_eq!(most, 2 * X, "all of it: average (0.1 x 0.1% + 1 x 1.8% + 0.9 x 5.4%) is under 6.9%");
-    // Sold at +4%: only as much as keeps the average under +3%.
+    // Sold at +4%: only the levels that are themselves under +3% (deep review, 2026-12-05). The
+    // limit is the worst of them, so a book that has thinned by the time the deposit is credited
+    // cannot fill the batch above its own break-even.
     let sold = [(2 * X, (2.0 * X as f64 * MID * 1.04) as u64)];
     let (cap, most) = undo(MID, &sold, 2 * X, &asks, true, 0.01, 0.06, &cfg);
-    let avg = |q: f64| { let (mut left, mut c) = (q, 0.0); for l in &asks { let n = left.min(l.qty as f64); c += n * l.price; left -= n; } c / q };
-    assert!(cap == MID * 1.054 && most > X && most < 2 * X && avg(most as f64) <= MID * 1.04 * 0.99 + 1e-12, "{cap} {most}");
+    assert_eq!((cap, most), (MID * 1.018, X + X / 10), "the +5.4% level is left alone");
+    assert!(cap <= MID * 1.04 * 0.99, "the limit itself is within break-even");
     // Never past the band, and nothing beyond what is open.
     assert_eq!(undo(MID, &[(2 * X, (2.0 * X as f64 * MID * 1.20) as u64)], 2 * X, &asks, true, 0.01, 0.05, &cfg).0, MID * 1.018);
     assert_eq!(undo(MID, &[(2 * X, (2.0 * X as f64 * MID * 1.20) as u64)], X / 2, &asks, true, 0.01, 0.06, &cfg), (MID * 1.015, 0), "a position under a batch waits; it is never undone at today's price");
@@ -569,14 +571,22 @@ fn a_batch_that_traded_nothing_holds_the_next_for_six_hours_either_way() {
     // Buying XBT, came home untraded: its own BTC back, no XBT.
     assert!(!traded(Dir::BtcToXbt, 0, 2_990_000));
     assert!(traded(Dir::BtcToXbt, 100_000_000, 0));
-    // The pause: six hours from the untraded batch's start, in either direction; none after a
-    // traded one, an old record without the mark, or no batch at all.
+    // The pause: six hours from the end of a batch less than half traded, in either direction;
+    // none after one that mostly traded, an old record without the share, or no batch at all.
     let start = 1_000_000;
-    assert_eq!(waits_until(Some((Some(false), start)), start + 60), Some(start + PAUSE_AFTER_NOTHING));
-    assert_eq!(waits_until(Some((Some(false), start)), start + PAUSE_AFTER_NOTHING - 1), Some(start + PAUSE_AFTER_NOTHING));
-    assert_eq!(waits_until(Some((Some(false), start)), start + PAUSE_AFTER_NOTHING), None);
-    assert_eq!(waits_until(Some((Some(true), start)), start + 60), None);
+    assert_eq!(waits_until(Some((Some(0.0), start)), start + 60), Some(start + PAUSE_AFTER_NOTHING));
+    assert_eq!(waits_until(Some((Some(0.0), start)), start + PAUSE_AFTER_NOTHING - 1), Some(start + PAUSE_AFTER_NOTHING));
+    assert_eq!(waits_until(Some((Some(0.0), start)), start + PAUSE_AFTER_NOTHING), None);
+    assert_eq!(waits_until(Some((Some(0.3), start)), start + 60), Some(start + PAUSE_AFTER_NOTHING), "a tenth or a third traded is still followed by the pause");
+    assert_eq!(waits_until(Some((Some(0.5), start)), start + 60), None);
+    assert_eq!(waits_until(Some((Some(1.0), start)), start + 60), None);
     assert_eq!(waits_until(Some((None, start)), start + 60), None);
+    // The share: of the coin sent, what did not come back.
+    use lazswap_bot::rebalance::traded_share;
+    assert_eq!(traded_share(Dir::XbtToBtc, 300_000_000, 299_250_000, 0), 0.0, "home untraded");
+    assert!((traded_share(Dir::XbtToBtc, 300_000_000, 200_000_000, 300_000) - 1.0 / 3.0).abs() < 1e-9);
+    assert_eq!(traded_share(Dir::XbtToBtc, 300_000_000, 0, 900_000), 1.0);
+    assert!((traded_share(Dir::BtcToXbt, 1_000_000, 80_000_000, 750_000) - 0.25).abs() < 1e-9);
     assert_eq!(waits_until(None, start), None);
 }
 
@@ -595,4 +605,61 @@ fn only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory() {
         assert!(!State::Settling { b: b(dir), at: 3, asks: vec![ask(true), ask(false)] }.all_home());
     }
     assert!(!State::Hold { why: "x".into(), at: 3, was: Box::new(State::Idle) }.all_home());
+}
+
+#[test]
+fn coins_the_batch_did_not_send_are_never_traded_or_withdrawn() {
+    // Deep review, 2026-12-05: the account is the owner's too. A deposit of theirs while the batch's
+    // own is still on its way must not be taken for it and sold.
+    let w = World::default();
+    w.no_credit.set(true);
+    let wal = heavy(Dir::XbtToBtc);
+    let mut now = 1_000;
+    now += 90;
+    round(&w, wal, market(MID), true, now);
+    let State::Depositing { b, .. } = w.disk.borrow().clone() else { panic!("{:?}", w.disk.borrow()) };
+    // The owner's 5 XBT arrive; the batch sent less.
+    assert!(b.sats < 5 * X);
+    w.bal.borrow_mut().xbt.available += 5 * X;
+    now += 90;
+    round(&w, wal, market(MID), true, now);
+    assert!(matches!(*w.disk.borrow(), State::Hold { .. }), "{:?}", w.disk.borrow());
+    assert!(w.orders.borrow().is_empty() && w.paid.borrow().is_empty(), "nothing sold, nothing withdrawn");
+
+    // The same while trading: the batch's deposit is in, an order rests, then more XBT appears.
+    let w = World::default();
+    w.no_fill.set(true);
+    let mut now = 1_000;
+    for _ in 0..4 { now += 90; round(&w, wal, market(MID), true, now); w.tick(); }
+    assert!(matches!(*w.disk.borrow(), State::Trading { order: Some(_), .. }));
+    let placed = w.orders.borrow().len();
+    w.bal.borrow_mut().xbt.available += 5 * X;
+    for _ in 0..12 { now += 90; round(&w, wal, market(MID), true, now); w.tick(); }
+    assert!(matches!(*w.disk.borrow(), State::Hold { .. }), "{:?}", w.log.borrow());
+    assert!(w.orders.borrow().len() <= placed + 1 && w.paid.borrow().is_empty());
+    assert!(w.orders.borrow().iter().all(|o| o.xbt <= b.sats), "no order is ever larger than the batch");
+
+    // Proceeds no trade of the batch could explain (an order of the owner's filled): held too.
+    let b = Batch { sats: 3 * X, mid: MID, dir: Dir::XbtToBtc, ..b };
+    let mut bal = Balances::default();
+    bal.btc.available = (3.0 * X as f64 * MID * 1.2) as u64;
+    assert!(stranger(&b, &bal).is_none(), "its own proceeds, even at a good price");
+    bal.btc.available = (3.0 * X as f64 * MID * 1.3) as u64;
+    assert!(stranger(&b, &bal).is_some());
+}
+
+#[test]
+fn an_order_does_not_rest_on_the_book_while_the_batch_is_on_hold() {
+    // Deep review: after a long outage the batch went to hold with its order still live.
+    let w = World::default();
+    w.no_fill.set(true);
+    let wal = heavy(Dir::XbtToBtc);
+    let mut now = 1_000;
+    for _ in 0..4 { now += 90; round(&w, wal, market(MID), true, now); w.tick(); }
+    assert!(w.orders.borrow().iter().any(|o| !o.closed), "an order rests");
+    // Eleven hours with the bot off.
+    now += 11 * 3600;
+    round(&w, wal, market(MID * 1.2), true, now);
+    assert!(matches!(*w.disk.borrow(), State::Hold { .. }), "{:?}", w.disk.borrow());
+    assert!(w.orders.borrow().iter().all(|o| o.closed), "cancelled on the way to hold");
 }

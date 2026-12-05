@@ -172,6 +172,22 @@ async function createListing(env, body, ip, operator = null) {
     id = hex(body.id, 9, "id");
     if (await env.store.get("listing", id)) throw new HttpError(409, "this listing already exists");
   }
+  // A listing's proof signs its swap key and addresses, not its terms: copied from the board, it
+  // would pass above under anyone's terms and token (deep review, 2026-12-05). So: the bot's two
+  // wallets list only with the operator's code, and a swap key lists once, ever (below).
+  if (!botWallet && (env.operatorDeposits || []).includes(deposit_script)) throw new HttpError(403, "this wallet lists only through its own bot");
+  const usedKey = await env.store.get("ks", listing.ks);
+  if (usedKey && !(botWallet && body.id != null && usedKey.status === body.id)) {
+    const first = await env.store.get("listing", usedKey.status);
+    // Posted before with its answer lost: named as the pages and the bot expect, so they find it
+    // again, whether it is still live or has ended since (review 54: a retry that came after the
+    // listing ended got no id, and the page's resize could not finish).
+    if (first) throw new HttpError(409, `this deposit already backs listing ${first.id}`);
+    // A key with no listing: a creation that stopped between the two writes (a crash, a lost
+    // write). It is taken over below once it is older than any request still running could be
+    // (review 54c); until then another request may be about to write its listing.
+    if (usedKey.updated > now - PLACE_GRACE) throw new HttpError(409, "this listing is being made by another request, try again");
+  }
   // One live listing per deposit: otherwise one deposit could fund hundreds of listings and fill
   // the board (audit 2026-12-02, H2). The deposit's record names the listing it backs, as its
   // status, so that taking it over from an ended listing is one atomic compare-and-swap.
@@ -181,9 +197,10 @@ async function createListing(env, body, ip, operator = null) {
   // one wallet. It may hold up to MAX_OPERATOR_LISTINGS live listings on one deposit; it lists
   // no more than the wallet covers, and each lock spends only the coins that swap needs.
   const mark = { updated: now, listing: id };
+  let placeKey = deposit_script;
   if (botWallet) {
     let placed = false;
-    for (let n = 0; n < MAX_OPERATOR_LISTINGS && !placed; n++) placed = (await takePlace(env, `${deposit_script}/${n}`, id, mark)).ok;
+    for (let n = 0; n < MAX_OPERATOR_LISTINGS && !placed; n++) { placeKey = `${deposit_script}/${n}`; placed = (await takePlace(env, placeKey, id, mark)).ok; }
     if (!placed) throw new HttpError(409, `this wallet already backs ${MAX_OPERATOR_LISTINGS} listings`);
   } else {
     const place = await takePlace(env, deposit_script, id, mark);
@@ -192,8 +209,20 @@ async function createListing(env, body, ip, operator = null) {
   }
   const doc = { created: now, updated: now, expires: now + ttl, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
+  // The swap key is this listing's for good: one atomic claim, so two posts of one proof cannot both pass.
+  const keyed = usedKey
+    // Taking over a key left without its listing: only if it still names the same lost attempt.
+    ? usedKey.status === id || (await env.store.put("ks", listing.ks, id, { updated: now }, [usedKey.status]))
+    : await env.store.claim("ks", listing.ks, id, { updated: now });
+  if (!keyed) throw new HttpError(409, "this listing's key was used before: make a new listing");
   // The count of unfunded listings and this one's creation are one statement (re-check, M1).
-  if (!(await env.store.claim("listing", id, "unfunded", doc, { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED }))) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
+  // If this write does not happen (the cap, a fault, a crash), nothing is undone here: the key
+  // and the deposit's place are left naming an id with no listing, and a retry of the same proof
+  // takes both over once the grace has passed (above, and `takePlace`). Undoing them here took
+  // separate reads and deletes, which could race a listing of the same id being made by another
+  // request and remove what it had just written (reviews 54e and 54g).
+  const made = await env.store.claim("listing", id, "unfunded", doc, { kind: "listing", statuses: ["unfunded"], max: MAX_UNFUNDED });
+  if (!made) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   if (email) await env.store.put("email", id, "kept", { updated: now, email });
   // A deposit already confirmed (the bot's wallet, a seller's coins already there) puts the listing
   // on the board now, not at the watchtower's next minute: a repriced listing's replacement shows
@@ -521,6 +550,8 @@ async function reject(env, id, token) {
   // The hold was used by a take that is now over: it no longer keeps the seller from cancelling.
   l.reserved_until = 0;
   await save(env, l, "open", "taken");
+  // The rejected buyer's address goes with their take: the next buyer's lock is not mailed to them (deep review).
+  await env.store.delete("email", takerMail(l.id));
   return {};
 }
 
@@ -558,7 +589,8 @@ export async function handle(env, method, path, body, ip = "local", token = null
       const c = env.candles ? await env.candles() : null;
       if (c) prices = { hours: c.hours.filter(ok), quarters: c.quarters.filter(ok), source: c.source };
     } catch { prices = null; }
-    const swaps = (await env.store.list("listing", ["done"], 2000)).map((l) => {
+    // Completed swaps only: one whose seller was refunded is "done" too, and was no trade (deep review).
+    const swaps = (await env.store.list("listing", ["done"], 2000)).filter((l) => l.outcome === "completed").map((l) => {
       const t = l.terms;
       const xbt = t.chain_b === "xbt" ? t.amount_b : t.amount_a;
       const btc = t.chain_b === "xbt" ? t.amount_a : t.amount_b;

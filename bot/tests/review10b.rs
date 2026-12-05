@@ -190,3 +190,14 @@ fn every_listing_that_is_not_over_reserves_its_refill_on_the_book_at_its_saved_f
     b.terms.amount_a = X;
     assert_eq!(book_reserve(&b, w), (false, X));
 }
+
+#[test]
+fn a_take_saved_before_the_rebalance_mark_counts_as_an_ordinary_take() {
+    // Older records have no `rebalance`: they count toward the day's volume, as they did.
+    let p = take(BP::Taken);
+    assert!(!p.rebalance);
+    let mut v = serde_json::to_value(&p).unwrap();
+    v["rebalance"] = serde_json::json!(true);
+    let marked: Purchase = serde_json::from_value(v).unwrap();
+    assert!(marked.rebalance);
+}

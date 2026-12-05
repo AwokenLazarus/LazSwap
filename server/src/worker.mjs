@@ -82,8 +82,11 @@ export default {
     // Cloudflare's cache for a few seconds: a flood of them costs no database reads (audit
     // 2026-12-02, H3). Nothing private is ever cached: both are the same for every caller.
     const cacheable = request.method === "GET" && Object.hasOwn(CACHED, url.pathname);
+    // Cached by path alone (and the board's language): any other query string would make a new
+    // cache entry, and each miss costs database reads (deep review, 2026-12-05).
+    const cacheKey = new Request(`${url.origin}${url.pathname}${url.pathname === "/api/board.html" && url.searchParams.get("lang") === "zh" ? "?lang=zh" : ""}`, { method: "GET" });
     if (cacheable) {
-      const hit = await caches.default.match(request);
+      const hit = await caches.default.match(cacheKey);
       // A cached copy comes back with the zone's browser lifetime (4 hours), not ours: set ours again,
       // or a browser could keep showing old listings (the no-JavaScript page reloads every minute).
       if (hit) {
@@ -125,13 +128,13 @@ export default {
         let price = null;
         try { price = await handle(e, "GET", "/api/price", null, ip); } catch { price = null; }
         const page = new Response(boardHtml({ listings, price, zh: url.searchParams.get("lang") === "zh" }), { status: 200, headers: { ...HTML_HEADERS, "cache-control": `public, max-age=${CACHED["/api/board.html"]}` } });
-        ctx?.waitUntil(caches.default.put(request, page.clone()));
+        ctx?.waitUntil(caches.default.put(cacheKey, page.clone()));
         return page;
       }
       const out = await handle(await environment(env), request.method, url.pathname, body, ip, request.headers.get("x-lazswap-token"), request.headers.get("x-lazswap-operator"));
       if (cacheable) {
         const shared = new Response(JSON.stringify(out), { status: 200, headers: { "content-type": "application/json", "cache-control": `public, max-age=${CACHED[url.pathname]}`, "x-content-type-options": "nosniff" } });
-        ctx?.waitUntil(caches.default.put(request, shared.clone()));
+        ctx?.waitUntil(caches.default.put(cacheKey, shared.clone()));
         return shared;
       }
       return json(200, out);

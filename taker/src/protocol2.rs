@@ -766,15 +766,17 @@ pub fn classify_spend(chain: Chain, lock_tx: &Transaction, script: &bitcoin::Scr
     }
     let mut unsigned = seen.clone();
     unsigned.input[0].witness = bitcoin::Witness::new();
-    let hash = chain.sighash_p2wsh(&unsigned, script, value)?;
+    // Each signature is checked as a node checks it, under its own hash type (deep review,
+    // 2026-12-05): a claim whose taker signed their own half another way is the same transaction,
+    // as valid, and carries the secret all the same.
     match items.len() {
         5 => {
-            chain.verify(kt, &hash, items[1]).map_err(|_| Error::Refused("the taker's signature"))?;
-            chain.verify(ks, &hash, items[2]).map_err(|_| Error::Refused("the seller's signature"))?;
+            chain.verify_seen(kt, &unsigned, script, value, items[1]).map_err(|_| Error::Refused("the taker's signature"))?;
+            chain.verify_seen(ks, &unsigned, script, value, items[2]).map_err(|_| Error::Refused("the seller's signature"))?;
             Ok(SpendKind::Claim)
         }
         3 => {
-            chain.verify(owner, &hash, items[0]).map_err(|_| Error::Refused("the owner's signature"))?;
+            chain.verify_seen(owner, &unsigned, script, value, items[0]).map_err(|_| Error::Refused("the owner's signature"))?;
             Ok(SpendKind::Refund)
         }
         _ => Err(Error::Refused("not a claim or a refund")),

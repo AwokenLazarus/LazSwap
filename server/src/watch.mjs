@@ -21,6 +21,8 @@ const BURIED = 2;
 // A swap whose seller's lock never appeared is still looked at until this long after the
 // taker's refund time, in case the lock turns up late and the taker collects it.
 const KEEP_WATCHING = 2 * 86400;
+// A locked swap still unresolved this long after the taker's refund time is closed.
+const STALE_AFTER = 7 * 86400;
 
 function note(l, env, what) {
   l.swap.log.push({ at: env.now(), what: String(what).slice(0, 200) });
@@ -89,7 +91,12 @@ export async function watch(env) {
   for (const l of await env.store.oldest("listing", ["locked", "abandoned"], PER_RUN)) {
     report.locked++;
     const was = l.status;
-    const result = await guard(`listing ${l.id}`, () => watchLocked(env, l));
+    let result = await guard(`listing ${l.id}`, () => watchLocked(env, l));
+    // Every locked swap ends (deep review, 2026-12-05): one whose payout can never confirm, or whose
+    // lock was spent by something that is no claim the watchtower can finish, would otherwise hold
+    // one of the active places for good. By then both refund times are a week past and every
+    // signed transaction has been sent many times over.
+    if (!result && now > l.swap.refund_a_time + STALE_AFTER) { l.outcome = "ended unresolved"; result = "expired"; }
     if (result === "done") report.done++;
     await put(l, result || was, was);
   }

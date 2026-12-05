@@ -47,6 +47,7 @@ const EXACT = {
   "Check which coin you are sending. This address is for Bitcoin XBT, the blake2b chain. Do not send from a wallet or exchange account that holds the SHA-256 coin, which most call \"BTC\" or \"Bitcoin\". Both chains use addresses that look the same.": "请确认你发送的是哪种币。这个地址收的是比特币 XBT（blake2b 链）。不要从持有 SHA-256 币的钱包或交易所账户发送，那种币通常被叫做“BTC”或“比特币”。两条链的地址看起来一样。",
   "I've checked: my wallet is sending Bitcoin XBT": "我已确认：我的钱包发送的是比特币 XBT",
   "The QR code holds the address only: enter the amount in your wallet.": "二维码只包含地址：请在钱包中输入金额。",
+  "Send exactly this amount, in one payment, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off. Do not send to this address twice.": "请一次性准确发送这个金额，网络手续费另付。如果钱包提供“从金额中扣除手续费”的选项，请关闭它。不要向这个地址重复付款。",
   "Send at least this amount, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off.": "请至少发送这个金额，网络手续费另付。如果钱包提供“从金额中扣除手续费”的选项，请关闭它。",
   "The full amount has arrived. It goes on the board at 1 confirmation.": "全部金额已到账，获得 1 个确认后上架。",
   "Made again": "已重新挂单",

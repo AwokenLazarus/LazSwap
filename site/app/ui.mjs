@@ -241,6 +241,10 @@ sellForm.addEventListener("change", (e) => {
     sellCoins();
     sellForm.amount.value = sellForm.sell.value === "xbt" ? "1" : "0.002";
     sellForm.want.value = "";
+    // The two address boxes change coins with it: what was typed is for the other chain now, and
+    // both kinds start with bc1, so nothing else would catch it.
+    sellForm.refund.value = "";
+    sellForm.receive.value = "";
     if (market) { pricePct ??= 0; applyPct(); }
   }
   showPrice();
@@ -337,7 +341,9 @@ function payBox(label, address, amount, chain, role = "taker") {
       el("div", {}, chip(chain), " ", el("code", { textContent: address }), " ", copyButton(address)),
       el("div", {}, "Amount: ", el("code", { textContent: coins(amount) }), ` ${NAME[chain]} `, copyButton(coins(amount))),
       el("div", { className: "small", textContent: "The QR code holds the address only: enter the amount in your wallet." }),
-      el("div", { className: "small warn-hint", textContent: "Send at least this amount, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off." }),
+      el("div", { className: "small warn-hint", textContent: role === "seller"
+        ? "Send at least this amount, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off."
+        : "Send exactly this amount, in one payment, with the network fee on top. If your wallet offers to take the fee out of the amount (\"subtract fee from amount\"), turn that off. Do not send to this address twice." }),
       el("div", { className: "small warn-hint", textContent: MISTAKE[role === "seller" ? "seller" : "taker"] })));
   if (coinChecked.has(address)) { box.append(details()); return box; }
   const ok = el("button", { type: "button", className: "chain-ok", textContent: CHECK[chain].button });

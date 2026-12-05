@@ -15,7 +15,9 @@ without ever trading at a loss. It runs on its own Raspberry Pi (`docs/bot-host.
   risk: swaps wait for 6 XBT confirmations; rentable blake2b hashpower could rewrite them and the
   replacement blocks would pay the attacker (review 38), and Mike chose 6 confirmations anyway.
 - Float about 9 XBT a side, from jfaq, moved only after Mike's yes. Above float + 9 XBT the
-  excess is swept to the profit addresses (95/5 partner rule).
+  excess is swept to Mike's profit addresses: 100% (Mike, 2026-12-05: the bot trades his own
+  liquidity, so there is no partner share; the 95/5 rule planned earlier is withdrawn, and was never
+  built).
 - The bot may place NonKYC limit orders and withdrawals itself, within the limits, only to
   allow-listed addresses, never below break-even.
 - **Quote on request**: the board shows the bot's current price and largest size; a buyer asks
@@ -36,7 +38,7 @@ without ever trading at a loss. It runs on its own Raspberry Pi (`docs/bot-host.
 | seller | Port of `web/flow.mjs` seller steps; cross-tested against the JS taker on regtest | to do |
 | ledger | Per swap: price, costs, break-even refill price, P&L in coin units; incidents | to do |
 | refill | Resting limit orders at or better than break-even; XBT from pool income | to do |
-| sweep | Above float + 9 XBT to the profit addresses, 95/5 | to do |
+| sweep | Above float + 9 XBT to Mike's profit addresses, 100% | to do |
 
 ## Live check, 2026-12-01
 
@@ -92,4 +94,4 @@ badge** on their board listings. Not now: payouts swapped to BTC automatically.
   (BIP-322 style) by a pool payout address. Opt-out, and say plainly on the page that the check
   links pool and swap (already public on chain).
 - Needs: read-only pool data per address (payouts, coinbase outputs, tips, last 30 days): check
-  what the pool API exposes before building. Discounts reduce the partner's 5% share of profit too.
+  what the pool API exposes before building.

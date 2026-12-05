@@ -97,6 +97,30 @@ impl Chain {
         key.verify_prehash(sighash, &sig).map_err(|_| Error::WrongSignature)
     }
 
+    /// Checks one signature of a transaction seen on the chain, as the chain's nodes would: the
+    /// signature's own last byte says what it signs (deep review, 2026-12-05). A party may sign
+    /// its own half of a claim, or its refund, with any hash type the nodes take, and the
+    /// transaction is the same and as valid; judged only by the swap's usual type, such a spend
+    /// went unseen, and the secret in it unread. `tx` has one input, spending `value` locked in the
+    /// P2WSH of `script`. A signature with a high S (valid in a block) is accepted too.
+    pub fn verify_seen(self, pubkey: &[u8; 33], tx: &Transaction, script: &Script, value: u64, sig: &[u8]) -> Result<(), Error> {
+        let (ty, der) = sig.split_last().ok_or(Error::InvalidSignature)?;
+        if tx.input.len() != 1 {
+            return Err(Error::Sighash);
+        }
+        let hash = if self == Chain::Xbt && ty & crate::sighash::SIGHASH_UNIFIED != 0 {
+            let spent = [TxOut { value: Amount::from_sat(value), script_pubkey: script.to_p2wsh() }];
+            unified_sighash(script.as_bytes(), tx, 0, *ty, ScriptType::WitnessV0, &spent).map_err(|_| Error::Sighash)?
+        } else {
+            bip143(tx, script, value, *ty)
+        };
+        let (r, s) = curve::parse_der(der).map_err(|_| Error::InvalidSignature)?;
+        let sig = Signature::from_scalars(r, s).map_err(|_| Error::InvalidSignature)?;
+        let sig = sig.normalize_s();
+        let key = VerifyingKey::from_sec1_bytes(pubkey).map_err(|_| Error::InvalidKey)?;
+        key.verify_prehash(&hash, &sig).map_err(|_| Error::WrongSignature)
+    }
+
     /// Decrypts an adaptor signature ([`crate::ecdsa_adaptor`]) into one ready for a witness.
     pub fn decrypt(self, decrypt_key: &[u8; 32], sig: &[u8; crate::ecdsa_adaptor::ADAPTOR_SIG_LEN]) -> Result<Vec<u8>, Error> {
         Ok(self.finish(crate::ecdsa_adaptor::decrypt_der(decrypt_key, sig)?))
@@ -119,6 +143,45 @@ impl Chain {
             _ => Err(Error::InvalidSignature),
         }
     }
+}
+
+/// The BIP143 message for the one input of `tx`, for any hash type byte, as a node computes it:
+/// the low five bits pick the outputs signed (2 none, 3 the one at the input's index, anything
+/// else all), 0x80 leaves the other inputs out, and the byte itself is part of the message.
+fn bip143(tx: &Transaction, script_code: &Script, value: u64, ty: u8) -> [u8; 32] {
+    use bitcoin::consensus::Encodable;
+    use bitcoin::hashes::sha256d;
+    let dsha = |write: &dyn Fn(&mut Vec<u8>)| -> [u8; 32] {
+        let mut v = Vec::new();
+        write(&mut v);
+        sha256d::Hash::hash(&v).to_byte_array()
+    };
+    let put = |v: &mut Vec<u8>, item: &dyn Fn(&mut Vec<u8>)| item(v);
+    let (base, acp) = (ty & 0x1f, ty & 0x80 != 0);
+    let (none, single) = (base == 2, base == 3);
+    let zero = [0u8; 32];
+    let prevouts = if acp { zero } else { dsha(&|v| tx.input.iter().for_each(|i| { i.previous_output.consensus_encode(v).expect("vec write"); })) };
+    let sequences = if acp || none || single { zero } else { dsha(&|v| tx.input.iter().for_each(|i| { i.sequence.consensus_encode(v).expect("vec write"); })) };
+    let outputs = if !none && !single {
+        dsha(&|v| tx.output.iter().for_each(|o| { o.consensus_encode(v).expect("vec write"); }))
+    } else if single && !tx.output.is_empty() {
+        dsha(&|v| { tx.output[0].consensus_encode(v).expect("vec write"); })
+    } else {
+        zero
+    };
+    let input = &tx.input[0];
+    let mut msg = Vec::with_capacity(200);
+    put(&mut msg, &|v| { tx.version.consensus_encode(v).expect("vec write"); });
+    msg.extend_from_slice(&prevouts);
+    msg.extend_from_slice(&sequences);
+    input.previous_output.consensus_encode(&mut msg).expect("vec write");
+    script_code.consensus_encode(&mut msg).expect("vec write");
+    msg.extend_from_slice(&value.to_le_bytes());
+    input.sequence.consensus_encode(&mut msg).expect("vec write");
+    msg.extend_from_slice(&outputs);
+    tx.lock_time.consensus_encode(&mut msg).expect("vec write");
+    msg.extend_from_slice(&(ty as u32).to_le_bytes());
+    sha256d::Hash::hash(&msg).to_byte_array()
 }
 
 pub fn pubkey(key: &[u8; 32]) -> Result<[u8; 33], Error> {

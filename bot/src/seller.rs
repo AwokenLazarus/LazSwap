@@ -890,7 +890,8 @@ impl<'a> Bot<'a> {
             if let Some(claim) = spent.claim {
                 let f = rec.finisher.as_ref().ok_or_else(|| Error::Stop("no finisher".into()))?;
                 let ladder = f.finish_all(&claim.tx).map_err(|e| Error::Stop(format!("finish: {e:?}")))?;
-                let now = self.now()?;
+                // The payout does not wait for both chains' tips to be readable (deep review): by the clock then.
+                let now = self.now().unwrap_or_else(|_| (self.clock)());
                 let first = *rec.payout_first_sent.get_or_insert(now);
                 let paid = a.pay_out(&ladder, first, now, rec.pay_deadline.unwrap_or(0) as u64)?;
                 rec.payout_txid = Some(paid.txid);

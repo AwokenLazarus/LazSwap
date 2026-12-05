@@ -316,11 +316,24 @@ pub fn traded(dir: Dir, got_xbt: u64, got_btc: u64) -> bool {
 /// After a batch that traded nothing, how long until the next may start (Mike, 2026-12-05).
 pub const PAUSE_AFTER_NOTHING: u64 = 6 * 3600;
 
-/// When the next batch may start, given the newest finished one (`traded`, when it started): `None`
-/// if it may start now. Older records without `traded` count as traded.
-pub fn waits_until(newest: Option<(Option<bool>, u64)>, now: u64) -> Option<u64> {
-    let (traded, started) = newest?;
-    (traded == Some(false) && now < started + PAUSE_AFTER_NOTHING).then_some(started + PAUSE_AFTER_NOTHING)
+/// The share of a finished batch that traded, 0 to 1: of the source coin sent, what did not come
+/// back (a batch home untraded gets its own coin back less a withdrawal fee, which is no trade).
+pub fn traded_share(dir: Dir, sats: u64, got_xbt: u64, got_btc: u64) -> f64 {
+    if !traded(dir, got_xbt, got_btc) || sats == 0 {
+        return 0.0;
+    }
+    let back = if dir == Dir::XbtToBtc { got_xbt } else { got_btc };
+    (sats.saturating_sub(back) as f64 / sats as f64).clamp(0.0, 1.0)
+}
+
+/// When the next batch may start, given the newest finished one (the share of it that traded, and
+/// when it ended): `None` if it may start now. A batch less than half traded is followed by the
+/// pause, counted from its end (deep review: counted from its start, a batch that took seven hours
+/// left none of it; one that traded a tenth skipped it). Older records without a share count as
+/// traded.
+pub fn waits_until(newest: Option<(Option<f64>, u64)>, now: u64) -> Option<u64> {
+    let (share, ended) = newest?;
+    (share.is_some_and(|s| s < 0.5) && now < ended + PAUSE_AFTER_NOTHING).then_some(ended + PAUSE_AFTER_NOTHING)
 }
 
 impl Done {
@@ -387,32 +400,48 @@ pub fn undo(mid: f64, deals: &[(u64, u64)], open: u64, levels: &[Level], buying:
     let Some((xbt, btc)) = open_price(deals, open) else { return (near, u64::MAX) };
     let target = btc / xbt as f64 * if buying { 1.0 - keep } else { 1.0 + keep };
     let edge = if buying { mid * (1.0 + band) } else { mid * (1.0 - band) };
-    let (mut q, mut c, mut last) = (0f64, 0f64, near);
+    let (mut q, mut last) = (0f64, near);
     for l in levels {
         let p = l.price;
         if (buying && p > edge) || (!buying && p < edge) || q >= xbt as f64 {
             break;
         }
-        let n = (l.qty as f64).min(xbt as f64 - q);
-        let ok_all = if buying { c + n * p <= target * (q + n) } else { c + n * p >= target * (q + n) };
-        if ok_all {
-            q += n;
-            c += n * p;
-            last = p;
-            continue;
+        // Only levels that are themselves within the deals' own price (deep review, 2026-12-05):
+        // the batch's limit is the worst of them, so whatever the book has become by the time the
+        // deposit is credited, no fill is worse than break-even. (An average over the levels held
+        // only for the book as it was at the start.)
+        if (buying && p > target) || (!buying && p < target) {
+            break;
         }
-        // Part of this level, as far as the average allows.
-        let part = if buying { (p * q - c) / (p - target) - q } else { (c - p * q) / (target - p) - q };
-        if part > 0.0 {
-            q += part.min(n);
-            last = p;
-        }
-        break;
+        q += (l.qty as f64).min(xbt as f64 - q);
+        last = p;
     }
     if q < cfg.min_batch as f64 {
         return (near, 0);
     }
     (last, q as u64)
+}
+
+/// Coins on the shared account beyond what this batch can account for (deep review, 2026-12-05):
+/// more of the source coin than it sent, or more of the other coin than its whole amount could
+/// have fetched at a price a quarter better than its starting mid. The account is the owner's too;
+/// a deposit or a filled order of theirs while the batch is away must never be traded or withdrawn
+/// as the batch's. The answer is the reason to stop for a person.
+pub fn stranger(b: &Batch, bal: &Balances) -> Option<String> {
+    let (src, dst) = (b.dir.source(), if b.dir.source() == Coin::Xbt { Coin::Btc } else { Coin::Xbt });
+    let have_src = b.base.ours(bal, src);
+    if have_src > b.sats + b.sats / 1000 {
+        return Some(format!("the exchange account holds {have_src} sats of {src:?} beyond its start, more than the {} this batch sent: coins it did not send are there", b.sats));
+    }
+    let most = match b.dir {
+        Dir::XbtToBtc => b.sats as f64 * b.mid * 1.25,
+        Dir::BtcToXbt => b.sats as f64 / (b.mid * 0.75),
+    };
+    let have_dst = b.base.ours(bal, dst);
+    if b.mid > 0.0 && have_dst as f64 > most {
+        return Some(format!("the exchange account holds {have_dst} sats of {dst:?} beyond its start, more than this batch could have fetched: coins it did not trade for are there"));
+    }
+    None
 }
 
 /// What the rebalancer needs of the bot besides the exchange.
@@ -465,7 +494,20 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
         (State::Hold { why, at: now, was: Box::new(was) }, None)
     };
     match state {
-        State::Hold { .. } => (state, None),
+        // Nothing moves on hold, but an order still on the book is cancelled if it can be: its
+        // price is from before the stop (deep review).
+        State::Hold { ref was, .. } => {
+            if let State::Trading { order: Some(o), .. } = &**was {
+                if let Ok(Some(x)) = ex.find(&o.cid) {
+                    if !x.closed {
+                        if let Err(e) = ex.cancel(&x.id) {
+                            host.log(format!("rebalance: on hold, cancelling {}: {e}", o.cid));
+                        }
+                    }
+                }
+            }
+            (state, None)
+        }
         State::Idle => {
             let Some(m) = market.filter(|_| go) else { return (State::Idle, None) };
             let Some((dir, sats)) = plan(w, m.mid, done_today, cfg) else { return (State::Idle, None) };
@@ -475,6 +517,7 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
             let depth = if dir == Dir::XbtToBtc { m.takes.min(m.sell_most) } else { m.gives.min(m.buy_most) };
             let value = if c == Coin::Xbt { sats } else { (sats as f64 / m.mid) as u64 };
             if depth < cfg.min_batch {
+                host.log(format!("rebalance {dir:?}: wanted, but the exchange's book gives {depth} sats of XBT within the bot's price (a batch is at least {}); nothing sent", cfg.min_batch));
                 return (State::Idle, None);
             }
             let sats = if depth < value { (sats as f64 * (depth as f64 / value as f64)) as u64 } else { sats };
@@ -515,6 +558,12 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
         State::Depositing { b, tx } => {
             let c = b.dir.source();
             match ex.balances() {
+                // More of the source coin than the batch sent: coins it did not send have arrived
+                // on the shared account. Nothing of them is traded; a person checks (deep review).
+                Ok(bal) if stranger(&b, &bal).is_some() => {
+                    let why = stranger(&b, &bal).unwrap_or_default();
+                    return hold(State::Depositing { b, tx }, why);
+                }
                 // The exchange takes no deposit fee; a hair is allowed for rounding.
                 Ok(bal) if b.base.ours(&bal, c) + b.sats / 1000 >= b.sats => {
                     host.log(format!("rebalance {:?}: the deposit is credited", b.dir));
@@ -538,6 +587,17 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
             let ending = ending || !go || moved || late;
             let keep = |order: Option<Resting>| State::Trading { b: b.clone(), at, stage, seq, order, ending };
             if now.saturating_sub(at) > cfg.trade_secs + cfg.withdraw_secs {
+                // One more try to take the order off the book before stopping for a person: it must
+                // not rest there, at a price hours old, while nobody looks (deep review).
+                if let Some(o) = &order {
+                    if let Ok(Some(x)) = ex.find(&o.cid) {
+                        if !x.closed {
+                            if let Err(e) = ex.cancel(&x.id) {
+                                host.log(format!("rebalance: cancelling {}: {e}", o.cid));
+                            }
+                        }
+                    }
+                }
                 return hold(keep(order), "an order could not be closed, or the exchange could not be read, in time".into());
             }
             if let Some(mut o) = order {
@@ -591,6 +651,9 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
             };
             if bal.xbt.held > b.base.xbt_held || bal.btc.held > b.base.btc_held {
                 return (keep(None), None); // a closed order's coins are still being released
+            }
+            if let Some(why) = stranger(&b, &bal) {
+                return hold(keep(None), why);
             }
             let price = order_price(b.dir, stage, m, b.limit);
             // Whole 0.0001 XBT, as the exchange takes them.
@@ -654,6 +717,11 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                 match ex.balances() {
                     Err(e) => trouble = e.to_string(),
                     Ok(bal) if bal.xbt.held > b.base.xbt_held || bal.btc.held > b.base.btc_held => trouble = "coins are still held by an order".into(),
+                    // Nothing is withdrawn that the batch cannot account for (deep review).
+                    Ok(bal) if stranger(&b, &bal).is_some() => {
+                        let why = stranger(&b, &bal).unwrap_or_default();
+                        return hold(State::Settling { b, at, asks }, why);
+                    }
                     Ok(bal) => {
                         for xbt in [true, false] {
                             let c = c_of(xbt);

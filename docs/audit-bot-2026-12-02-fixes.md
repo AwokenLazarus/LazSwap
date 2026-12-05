@@ -664,3 +664,42 @@ Both: settling counted the whole batch as the other coin, which an untraded or h
 ### Review 50 (A: GREEN WITH CONDITIONS; B: RED)
 
 Settling still could not be counted exactly (B: an unconfirmed withdrawal is already in the wallet and was added again; A, B: a coin still at the exchange was left out once one withdrawal had been asked for). Taken Kimi's simple option: `State::in_flight` is replaced by `State::all_home()` (Idle only). `Saved::held` is kept only when every coin is at home; while a batch is away in any state, the whole open position counts toward the loss pause, as before round 48. Test `only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory`: every non-idle state, both directions, settling with none, one or two withdrawals asked for, and hold.
+
+## Rebalancing takes do not count toward the day's volume (Mike, 2026-12-05)
+
+Seen live: after two rebalancing takes (2.5565 and 2.861 XBT) and the day's sales, the 2 XBT sell slot stopped listing ("the day's 12 XBT would be passed"). Mike: takes that rebalance should not count.
+
+| Change | Detail |
+|---|---|
+| Mark | `Purchase.rebalance` (serde default false): set and saved (`Bot::save_purchase`) right after a take chosen as a rebalance (`take_one`: it brings in the short coin, under twice the shortfall, and passes `rebalances`). If the bot stops between the take and the mark, it counts as an ordinary take (the safe way round). |
+| Not counted | `day_paid` skips marked takes; a marked take's ledger entry books its gain or loss with `xbt: 0`, so `limits::allowed`'s daily volume skips it while its loss still counts toward the loss pause. |
+| Not stopped | A rebalance candidate is checked with `Limits { per_day: u64::MAX, .. }` and without `PER_DAY_XBT`; the loss pause, the cap per swap, the share of stock, `room`, the take caps and the shy-seller rule still apply. |
+| Tests | An older record (no field) is an ordinary take; the mark round-trips. |
+
+## Deep review, 2026-12-05 (round 54)
+
+Five read-only passes over the bot, the page and the server at `cec79ad`. Their full reports are kept outside the repository. What this round fixes; the rest is listed at the end.
+
+| Finding | Fix |
+|---|---|
+| **Critical.** A claim (or refund) whose signer used another hash type for their own signature is the same transaction and valid on chain, but `classify_spend` judged every signature by the swap's one hash type and threw it away. The seller (bot, page, watchtower) never read the secret; the buyer kept lock B and took lock A back at its refund time | `Chain::verify_seen`: each signature is checked under its own hash type byte (BIP143 for any byte; the unified message when 0x20 is set on XBT), high S accepted. `classify_spend` uses it for claims and refunds. Test `taker/tests/mixed_hashtype.rs` (0x81 and 0x02 on BTC, 0x01 and 0xa1 on XBT, high S, wrong key, other outputs). New wasm `66ecd94a…` |
+| **High.** A listing's proof signs `ks`, `recv_a` and the deposit key, not the terms: copied from the board and posted with other terms and another token, it made a funded "Lazarus bot" listing the bot never sees (buyers' coins locked to their refund time), or took an ended listing's deposit place | Server: a pinned wallet's script lists only with the operator's code (403); a swap key `ks` lists once, ever (`ks/<ks>` record, atomic claim; a lost answer is still named "already backs listing"). Existing listings' keys are entered once at deploy (SQL in the brief) |
+| A locked swap whose payout can never confirm held one of the 25 active places for good | Watchtower: unresolved a week past the taker's refund time, it ends "expired" with outcome "ended unresolved" |
+| A rejected buyer's address stayed; the next buyer's lock was mailed to it | `reject` deletes it |
+| Cached reads were keyed by the whole URL: any query string made a database read; refunded swaps showed as trades | Cache key is the path (and `lang=zh` for the board); `/api/market` lists `outcome === "completed"` only |
+| Rebalancer: with a position open the batch's limit was the dearest level of an average, so a thinned book could fill it past break-even | `undo` takes only levels within the deals' own price; the limit is the worst of them |
+| Rebalancer: coins the owner moved onto the shared account mid-batch were traded and withdrawn as the batch's | `rebalance::stranger`: more of the source coin than the batch sent, or more proceeds than it could have fetched: hold, nothing traded or withdrawn |
+| Rebalancer: on hold after a long outage the order stayed on the book | Cancelled on the way to hold, and again each round while on hold |
+| Rebalancer: the 6 h pause ran from a batch's start and was skipped after a small fill; one round without a fee reading ended a batch under way | `Rebalanced.share`/`ended`; pause after a batch less than half traded, from its end; `go` no longer needs fees |
+| `board-first` got a fresh hour whenever a listing left and came back | The mark is kept six hours |
+| `fee_rate()` took the lower of two answers | The higher, capped at three times the lower |
+| The seller's payout waited for both chains' tips | Falls back to the clock, as the buyer's claim does |
+| `take_one` ranked by bare price, so any listing giving BTC beat any giving XBT | Ranked by edge against the mid; a rebalance first |
+| Takes were costed at the bot's own fee rate for the claim | At least the listing's `fee_rate_b` |
+| Board terms were used in sums before `validate()` | Validated first |
+| Page: the buyer's pay box said "at least" | "Exactly, in one payment, never twice" for the buyer |
+| Page: flipping the coin on the Sell form kept the typed addresses under swapped labels | Both cleared |
+
+The fixed 0.02 BTC float (`1831a3d`, round 53) is reverted here (tag `float-v1-1831a3d`): both reviewers' findings on it stand, and it needs a decision from Mike on buying back above the sale prices.
+
+Still open from the five reports (next rounds): a loss is never recognised or alerted in either role; lock B / refund B at a stale fee (void, bump, chain-B fee check before locking); claim ladder adequacy before revealing the secret; `pay_out_at` climbing past refused rungs; extra payments to a buyer's lock address; wrong-chain coins returned to the other coin's refund script; a relist the server refuses; server-chosen ids trusted by the page; reference price for rebalance takes and absorbed quotes that a thin top of book cannot move; watchtower stalls on one slow explorer; conditional writes on status only (double hold); unfunded and hold caps per address prefix; mail caps; `/api/refunds` bounds; a v2 listing proof that signs the terms.

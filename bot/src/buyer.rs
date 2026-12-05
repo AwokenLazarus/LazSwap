@@ -88,6 +88,10 @@ pub struct Purchase {
     /// The transaction that brought the payment back (refund or cancel), once buried.
     #[serde(default)]
     pub returned: Option<Transaction>,
+    /// Taken to bring the wallets back toward even (it brought in the coin the bot was short of):
+    /// it does not count toward the day's volume caps (Mike, 2026-12-05). Its gain or loss counts.
+    #[serde(default)]
+    pub rebalance: bool,
 }
 
 /// One deal of the bot's: (when, sold XBT?, XBT sats, BTC sats).
@@ -223,11 +227,22 @@ fn watched_range(mids: &[(u64, f64)], now: u64) -> Result<(f64, f64), String> {
     Ok(seen.iter().fold((f64::MAX, 0f64), |(l, h), (_, m)| (l.min(*m), h.max(*m))))
 }
 
+/// The fee rates a take is costed at: the bot's own, but for the coin it collects never less than
+/// the listing's own rate, which is what its claim is signed at (deep review, 2026-12-05: a
+/// listing with a high rate of its own cost more to collect than was allowed for).
+fn claim_fees(t: &Terms, fees: Fees) -> Fees {
+    match t.chain_b {
+        Coin::Xbt => Fees { xbt: fees.xbt.max(t.fee_rate_b), ..fees },
+        Coin::Btc => Fees { btc: fees.btc.max(t.fee_rate_b), ..fees },
+    }
+}
+
 /// Whether a listing is good enough to take as a rebalance: after the bot's lock fee and the payout's
 /// fee at the guard rung, it is at least `REBALANCE_MARGIN` better than the worst mid of the watch
 /// window. (Whether it moves the wallets toward even is the caller's to check.)
 pub fn rebalances(t: &Terms, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
     let (low, high) = watched_range(mids, now)?;
+    let fees = claim_fees(t, fees);
     let rate = |c: Coin| if c == Coin::Xbt { fees.xbt } else { fees.btc };
     let paid = t.amount_a + at(rate(t.chain_a), crate::price::VB_LOCK);
     let got = t.amount_b.saturating_sub(at(rate(t.chain_b) * GUARD, crate::price::VB_PAYOUT));
@@ -244,6 +259,7 @@ pub fn rebalances(t: &Terms, fees: Fees, mids: &[(u64, f64)], now: u64) -> Resul
 /// at today's book and at the worst mid of the last quarter hour. `mids`: (time, mid), watched since.
 pub fn worth(t: &Terms, book: &Book, assets: &Assets, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
     let (low, high) = watched_range(mids, now)?;
+    let fees = claim_fees(t, fees);
     let cfg = Config { spread: TAKE_MARGIN, ..Config::default() };
     let even = Stock { have: 1, target: 0, committed: 0 };
     let no = |e: price::NoQuote| e.to_string();
@@ -270,6 +286,11 @@ impl Bot<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Saves a purchase as it is.
+    pub fn save_purchase(&self, p: &Purchase) -> Result<(), Error> {
+        Ok(self.store.put(&format!("take-{}", p.id), p)?)
     }
 
     fn keep(&self, p: &mut Purchase, phase: Option<Phase>, text: impl Into<String>) -> Result<(), Error> {
@@ -319,7 +340,7 @@ impl Bot<'_> {
         let mut p = Purchase {
             id, created: now, token, terms, taker, seller, pay_tx, pay_vout: vout as u32, pay_fee, take, refund_tx,
             reserved_until: held["reserved_until"].as_u64().unwrap_or(0), phase: Phase::Pay, note: String::new(), lost_votes: 0, refund_left: false,
-            cancel_tx: None, lock_b: None, claims: Vec::new(), claim_first: None, claimed: None, mid, got: None, returned: None,
+            cancel_tx: None, lock_b: None, claims: Vec::new(), claim_first: None, claimed: None, mid, got: None, returned: None, rebalance: false,
         };
         self.keep(&mut p, None, "Paying.")?;
         self.chain(p.terms.chain_a).broadcast(&p.pay_tx);
