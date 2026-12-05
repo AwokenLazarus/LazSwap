@@ -77,7 +77,7 @@ Running it yourself means the code that holds your keys is the code you checked,
 host serves later. The server needs no cross-origin access for this: the local script passes
 the API through, so the browser sees one origin.
 
-While LazSwap is a beta, a listing carries at most 0.01 SPM and 3 XBT.
+While LazSwap is a beta, a listing carries at most 0.03 SPM and 10 XBT.
 
 ## Running the tests
 

@@ -1302,20 +1302,20 @@ test("a seller that declines signs the buyer's payment back; the buyer finds it 
   assert.equal((await get(env, `/api/listings/${id}/swap`, "u".repeat(40))).status, "taken");
 });
 
-test("while LazSwap is a beta a listing carries at most 0.01 BTC and 3 XBT", async () => {
+test("while LazSwap is a beta a listing carries at most 0.03 SPM and 10 XBT", async () => {
   // The Worker passes the cap in every environment it builds.
   assert.match(readFileSync(new URL("../src/worker.mjs", import.meta.url), "utf8"), /\bcap: BETA_CAP,/);
-  assert.deepEqual(BETA_CAP, { btc: 1_000_000, xbt: 300_000_000 });
+  assert.deepEqual(BETA_CAP, { btc: 3_000_000, xbt: 1_000_000_000 });
   const env = { ...world(), cap: BETA_CAP };
   env.now = () => env.clock;
   const try_ = async (t) => {
     const seller = swap({ op: "seller_new", terms: t, seed: key(41), recv_a: addr(1).script, refund_b: addr(2).script });
     return post(env, "/api/listings", { terms: t, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) });
   };
-  assert.ok((await try_({ ...terms, amount_a: 1_000_000, amount_b: 300_000_000 })).id, "exactly at both caps");
-  await assert.rejects(try_({ ...terms, amount_a: 1_000_001 }), (e) => e.status === 400 && /0.01 SPM/.test(e.message));
-  await assert.rejects(try_({ ...terms, amount_b: 300_000_001 }), (e) => e.status === 400 && /3 XBT/.test(e.message));
-  await assert.rejects(try_({ ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 1_000_001 }), (e) => e.status === 400 && /0.01 SPM/.test(e.message));
+  assert.ok((await try_({ ...terms, amount_a: 3_000_000, amount_b: 1_000_000_000 })).id, "exactly at both caps");
+  await assert.rejects(try_({ ...terms, amount_a: 3_000_001 }), (e) => e.status === 400 && /0.03 SPM/.test(e.message));
+  await assert.rejects(try_({ ...terms, amount_b: 1_000_000_001 }), (e) => e.status === 400 && /10 XBT/.test(e.message));
+  await assert.rejects(try_({ ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 3_000_001 }), (e) => e.status === 400 && /0.03 SPM/.test(e.message));
 });
 
 test("a declined payment can never be taken again, however many declines come after it", async () => {

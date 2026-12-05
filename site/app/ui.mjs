@@ -24,9 +24,9 @@ const FULL = { xbt: "Bitcoin XBT", btc: "SHA-256 SPM" };
 const aWallet = (c) => (c === "btc" ? "an SPM wallet (most wallets show the coin as \"BTC\")" : "an XBT wallet");
 const zhWallet = (c) => (c === "btc" ? "SPM 钱包（大多数钱包显示为“BTC”）" : "XBT 钱包");
 const EXPLORER = { xbt: "https://mempool.lazarus-xbt.xyz", btc: "https://mempool.space" };
-// Beta limits, in sats of each coin: about 250 dollars.
+// Beta limits, in sats of each coin: about 1,300 dollars (raised 2026-12-05).
 // The server's beta caps (server/src/api.mjs BETA_CAP): checked here first, for a clear message.
-const CAP = { xbt: 300_000_000, btc: 1_000_000 };
+const CAP = { xbt: 1_000_000_000, btc: 3_000_000 };
 
 const chip = (c) => el("span", { className: `coin ${c}`, textContent: FULL[c] });
 const other = (c) => (c === "xbt" ? "btc" : "xbt");

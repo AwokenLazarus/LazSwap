@@ -550,3 +550,7 @@ The swap itself needs the page's code: keys are made and used in the visitor's b
 ### Cache lifetime on cached copies (found after the v0.2.7-beta deploy)
 
 Responses served from the Worker's cache (`caches.default.match`) came back with `cache-control: public, max-age=14400`, the zone's browser cache lifetime, instead of the Worker's 10–300 s; fresh responses kept the Worker's value. The page's own fetches use `cache: "no-store"` and the bot has no browser cache, so neither was affected; the no-JavaScript listings page (`<meta refresh 60>`) could have reloaded a copy up to 4 hours old. A cache hit now gets the Worker's `max-age` set again before it is returned.
+
+## Beta cap raised (Mike, 2026-12-05: "are we confident enough to fund more and raise limits?")
+
+After 7 mainnet swaps (4 bot sales, 2.5 XBT) and 8 refunds without a loss, and with every outside listing sitting at the old cap, one listing may carry up to **10 XBT or 0.03 SPM** (`btc`), about $1,300, instead of 3 XBT or 0.01. `BETA_CAP` (server), `CAP` (page), How it works (English and Chinese), README and the cap test. The bot's own limits are unchanged (2 XBT a swap, 12 XBT a day, pause at 0.5 XBT lost in a day, 30% of a coin's stock per listing).

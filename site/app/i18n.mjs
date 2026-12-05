@@ -114,7 +114,7 @@ const EXACT = {
   "Which address goes where": "地址填写说明", "address": "地址", "from an XBT wallet: XBT you": "来自 XBT 钱包：你", "receive": "收到", ", or XBT refunded to you": "的 XBT，或退还给你的 XBT",
   "from an SPM wallet (most call it \"BTC\"): SPM you": "来自 SPM 钱包（大多数钱包把它叫做“BTC”）：你", ", or SPM refunded to you": "的 SPM，或退还给你的 SPM",
   "Both start with": "两者都以", ". The page can't tell them apart, so take each from the right wallet.": "开头。页面无法区分它们，所以请从正确的钱包取地址。",
-  "Good to know": "须知", "Beta.": "测试版。", "Up to 3 XBT or 0.01 SPM a listing.": "每笔挂单最多 3 XBT 或 0.01 SPM。", "Pay the exact amount": "支付准确金额",
+  "Good to know": "须知", "Beta.": "测试版。", "Up to 10 XBT or 0.03 SPM a listing.": "每笔挂单最多 10 XBT 或 0.03 SPM。", "Pay the exact amount": "支付准确金额",
   "in one payment. Slow to confirm? You may speed it up (replace-by-fee, or child-pays-for-parent from its change) as long as it still pays exactly that amount to that address.": "，一次付清。确认太慢？你可以加速（RBF 手续费替换，或用找零做 CPFP），只要加速后的交易仍向该地址支付完全相同的金额。",
   "Confirmations.": "确认数。",
   "The buyer's payment is passed to the seller after 1 confirmation. A seller locks after it has 6 on XBT (about 75 minutes) or 2 on SPM (about 20 minutes), and the buyer's page collects the seller's lock after as many. Every step links to its transaction on a block explorer.": "买方的付款获得 1 个确认后转交给卖方。付款在 XBT 上达到 6 个确认（约 75 分钟）或在 SPM 上达到 2 个确认（约 20 分钟）后，卖方才锁定；买方页面同样在卖方锁定达到相同确认数后领取。每一步都链接到区块浏览器上的交易。",

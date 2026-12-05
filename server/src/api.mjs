@@ -28,9 +28,10 @@ export const TAKE_GRACE = 45 * 60;
 const HEX = /^[0-9a-f]*$/;
 // Listings that are over: their deposit may back a new listing.
 const ENDED = ["cancelled", "expired", "done"];
-// The most of each coin one listing may carry while LazSwap is a beta (Mike, 2026-12-02):
-// 0.01 BTC and 3 XBT. A bug found in the beta then costs at most this much a swap.
-export const BETA_CAP = { btc: 1_000_000, xbt: 300_000_000 };
+// The most of each coin one listing may carry while LazSwap is a beta (Mike, 2026-12-02; raised
+// 2026-12-05 after the first mainnet swaps, from 0.01 and 3): 0.03 SPM (`btc`) and 10 XBT, about
+// $1,300. A bug found in the beta then costs at most this much a swap.
+export const BETA_CAP = { btc: 3_000_000, xbt: 1_000_000_000 };
 // The most swaps in flight (taken or locked) the watchtower is asked to look after: it looks at
 // ten of each kind a minute, so every swap is seen every few minutes, well inside its windows
 // (audit 2026-12-02, H6). New holds and takes wait when it is full.
