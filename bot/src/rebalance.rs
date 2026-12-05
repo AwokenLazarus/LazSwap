@@ -253,6 +253,15 @@ pub enum State {
 
 impl State {
     /// Wallet coins a payment to the exchange spends: nothing else may use them.
+    /// Whether all the bot's coins are in its wallets (no batch away at the exchange). The loss
+    /// pause counts only inventory beyond half in each coin when they are; while a batch is away
+    /// in any state, what it holds where cannot be counted exactly (an unconfirmed withdrawal is
+    /// already in the wallet, coins can still be at the exchange, an order may be part filled), so
+    /// the whole open position counts (reviews 48, 49, 50).
+    pub fn all_home(&self) -> bool {
+        matches!(self, State::Idle)
+    }
+
     pub fn coins(&self) -> Vec<(Txid, u32)> {
         match self {
             State::Depositing { tx, .. } => tx.input.iter().map(|i| (i.previous_output.txid, i.previous_output.vout)).collect(),
@@ -293,6 +302,25 @@ pub struct Done {
     pub b: Batch,
     pub got_xbt: u64,
     pub got_btc: u64,
+}
+
+/// Whether a finished batch traded at all: some of the other coin came back. A batch that came home
+/// untraded gives back its own coin less the exchange's withdrawal fee, which is no trade.
+pub fn traded(dir: Dir, got_xbt: u64, got_btc: u64) -> bool {
+    match dir {
+        Dir::XbtToBtc => got_btc > 0,
+        Dir::BtcToXbt => got_xbt > 0,
+    }
+}
+
+/// After a batch that traded nothing, how long until the next may start (Mike, 2026-12-05).
+pub const PAUSE_AFTER_NOTHING: u64 = 6 * 3600;
+
+/// When the next batch may start, given the newest finished one (`traded`, when it started): `None`
+/// if it may start now. Older records without `traded` count as traded.
+pub fn waits_until(newest: Option<(Option<bool>, u64)>, now: u64) -> Option<u64> {
+    let (traded, started) = newest?;
+    (traded == Some(false) && now < started + PAUSE_AFTER_NOTHING).then_some(started + PAUSE_AFTER_NOTHING)
 }
 
 impl Done {

@@ -558,3 +558,41 @@ fn a_cancelled_unfilled_order_steps_the_price_even_when_the_exchange_says_nothin
     assert!(stages.iter().any(|l| l.contains("(stage 2")), "reaches the bid: {stages:?}");
     assert!(done.iter().any(|d| d.got_btc > 0), "and sells: {:?}", w.log.borrow());
 }
+
+#[test]
+fn a_batch_that_traded_nothing_holds_the_next_for_six_hours_either_way() {
+    use lazswap_bot::rebalance::{traded, waits_until, Dir, PAUSE_AFTER_NOTHING};
+    // Selling XBT, came home untraded: its own XBT back less the withdrawal fee, no BTC (review 48).
+    assert!(!traded(Dir::XbtToBtc, 299_250_000, 0));
+    assert!(traded(Dir::XbtToBtc, 0, 900_000));
+    assert!(traded(Dir::XbtToBtc, 100_000_000, 400_000), "partly traded is traded");
+    // Buying XBT, came home untraded: its own BTC back, no XBT.
+    assert!(!traded(Dir::BtcToXbt, 0, 2_990_000));
+    assert!(traded(Dir::BtcToXbt, 100_000_000, 0));
+    // The pause: six hours from the untraded batch's start, in either direction; none after a
+    // traded one, an old record without the mark, or no batch at all.
+    let start = 1_000_000;
+    assert_eq!(waits_until(Some((Some(false), start)), start + 60), Some(start + PAUSE_AFTER_NOTHING));
+    assert_eq!(waits_until(Some((Some(false), start)), start + PAUSE_AFTER_NOTHING - 1), Some(start + PAUSE_AFTER_NOTHING));
+    assert_eq!(waits_until(Some((Some(false), start)), start + PAUSE_AFTER_NOTHING), None);
+    assert_eq!(waits_until(Some((Some(true), start)), start + 60), None);
+    assert_eq!(waits_until(Some((None, start)), start + 60), None);
+    assert_eq!(waits_until(None, start), None);
+}
+
+#[test]
+fn only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory() {
+    use lazswap_bot::rebalance::{Ask, Base, Batch, Dir, State};
+    let b = |dir: Dir| Batch { id: "b".into(), dir, sats: 300_000_000, xbt_value: 300_000_000, mid: 0.003, limit: 0.0, fee: 0, base: Base::default(), started: 1 };
+    let ask = |xbt: bool| Ask { xbt, sats: 1, at: 2, id: None, before: vec![], got: None };
+    let tx = bitcoin::Transaction { version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO, input: vec![], output: vec![] };
+    assert!(State::Idle.all_home());
+    for dir in [Dir::XbtToBtc, Dir::BtcToXbt] {
+        assert!(!State::Depositing { b: b(dir), tx: tx.clone() }.all_home());
+        assert!(!State::Trading { b: b(dir), at: 3, stage: 1, seq: 0, order: None, ending: false }.all_home());
+        assert!(!State::Settling { b: b(dir), at: 3, asks: vec![] }.all_home());
+        assert!(!State::Settling { b: b(dir), at: 3, asks: vec![ask(true)] }.all_home(), "one withdrawal asked for, the rest perhaps still at the exchange");
+        assert!(!State::Settling { b: b(dir), at: 3, asks: vec![ask(true), ask(false)] }.all_home());
+    }
+    assert!(!State::Hold { why: "x".into(), at: 3, was: Box::new(State::Idle) }.all_home());
+}

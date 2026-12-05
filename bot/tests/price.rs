@@ -231,3 +231,22 @@ fn the_refill_keep_covers_every_cost_of_the_refill_in_both_directions() {
 fn rebalance_cfg() -> lazswap_bot::rebalance::Cfg {
     lazswap_bot::rebalance::Cfg::default()
 }
+
+#[test]
+fn the_loss_pause_counts_only_what_is_held_beyond_half_in_each_coin() {
+    use lazswap_bot::limits::beyond_target;
+    let mid = 0.003;
+    // 2026-12-05: 9.14 XBT sold, but the bot holds 24 XBT and 0.024 BTC (8 XBT of value): it is
+    // short of its BTC target, so none of the open position counts.
+    assert_eq!(beyond_target(914_325_499, true, Some((24 * SATS, 2_400_000)), mid), 0);
+    // Long BTC beyond half: only the excess counts, never more than the position.
+    let held = Some((5 * SATS, 4_500_000)); // 5 XBT and 15 XBT of BTC: 20 in all, 5 over half
+    assert!(beyond_target(9 * SATS, true, held, mid).abs_diff(5 * SATS) <= 1, "the excess, not the position");
+    assert_eq!(beyond_target(3 * SATS, true, held, mid), 3 * SATS);
+    // Bought XBT: the XBT side beyond half counts (15 XBT and 5 XBT of BTC: 5 over half).
+    assert_eq!(beyond_target(4 * SATS, false, Some((15 * SATS, 1_500_000)), mid), 4 * SATS);
+    assert!(beyond_target(9 * SATS, false, Some((15 * SATS, 1_500_000)), mid).abs_diff(5 * SATS) <= 1);
+    // Not yet read, or no price: all of it, as before.
+    assert_eq!(beyond_target(9 * SATS, true, None, mid), 9 * SATS);
+    assert_eq!(beyond_target(9 * SATS, true, held, 0.0), 9 * SATS);
+}

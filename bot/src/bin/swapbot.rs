@@ -505,7 +505,17 @@ struct Saved {
     /// When each wallet's coins were last reshaped (a payment to itself).
     #[serde(default)]
     shaped: HashMap<String, u64>,
+    /// Each wallet's coins as last read (XBT sats, BTC sats), coins on their way back from the
+    /// exchange counted as home: the open-loss guard runs before this round's read.
+    #[serde(default)]
+    held: Option<(u64, u64)>,
+    /// When `held` was read: older than `HELD_FRESH`, the whole open position counts.
+    #[serde(default)]
+    held_at: u64,
 }
+
+/// How old the last read of the wallets may be for the loss pause to use it (review 48, Kimi).
+const HELD_FRESH: u64 = 600;
 
 /// A finished swap, marked to the market when it finished.
 #[derive(Serialize, Deserialize)]
@@ -743,7 +753,12 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         let (deals, net, _) = position(ctx)?;
         let side = |sold: bool| deals.iter().filter(|d| d.1 == sold).map(|d| (d.2, d.3)).collect::<Vec<_>>();
         let sold = net > 0;
-        let gap = rebalance::open_loss(&side(sold), net.unsigned_abs() as u64, sold, b.mid);
+        // Only what the bot holds beyond its target, half the total value in each coin, counts
+        // (Mike, 2026-12-05): up to half in each coin is the inventory a market maker is meant to
+        // hold, and a price move on it is not a trading loss. Before the first read, all of it.
+        let held = saved.held.filter(|_| t.saturating_sub(saved.held_at) <= HELD_FRESH);
+        let counted = limits::beyond_target(net.unsigned_abs() as u64, sold, held, b.mid);
+        let gap = rebalance::open_loss(&side(sold), counted, sold, b.mid);
         if gap > 0 {
             if gap * 4 > lim.loss_per_day {
                 log(format!("the open position ({} XBT {}) would lose {} XBT if undone now", coins(net.unsigned_abs() as u64), if sold { "sold" } else { "bought" }, coins(gap)));
@@ -829,6 +844,18 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         }
     }
     let stock: HashMap<&str, u64> = wallets.iter().map(|(k, v)| (*k, v.1)).collect();
+    // Kept for the next round's open-loss guard, which runs before the wallets are read.
+    // While a rebalancing batch is away, or the record cannot be read, nothing is kept and the
+    // whole open position counts next round.
+    saved.held = None;
+    if let (Some(x), Some(btc), Ok((_, _, back)), Ok(st)) = (wallets.get("XBT"), wallets.get("BTC"), position(ctx), ctx.store.get::<rebalance::State>("rebalance")) {
+        // Only with every coin at home: a batch away in any state cannot be counted exactly, and
+        // then nothing is kept (reviews 48, 49, 50).
+        if st.unwrap_or_default().all_home() {
+            saved.held = Some((x.1 + back.0, btc.1 + back.1));
+            saved.held_at = t;
+        }
+    }
     // Confirmed coins only, for the 35% floor: a coin on its way in neither adds to what a wallet
     // can give nor to the total it is measured against (review 15).
     let firm: HashMap<&str, u64> = wallets.iter().map(|(k, v)| (*k, v.0)).collect();
@@ -1311,6 +1338,10 @@ fn position(ctx: &Ctx) -> Result<Position, Error> {
 struct Rebalanced {
     time: u64,
     xbt: u64,
+    /// Whether it traded at all: some of the other coin came back (review 48). Older records have
+    /// none, and are taken as traded.
+    #[serde(default)]
+    traded: Option<bool>,
     /// XBT that came back from buying, and XBT sold.
     #[serde(default)]
     bought: u64,
@@ -1371,6 +1402,23 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
     if idle && (!both || reshaped) {
         return Ok(());
     }
+    // A batch that came home having traded nothing (the market moved past it while it waited for
+    // its confirmations) is not tried again at once: each try costs the exchange's fees and comes
+    // home again while the market keeps moving (Mike, 2026-12-05: two in a row cost 0.014 XBT).
+    if idle {
+        let mut last: Option<Rebalanced> = None;
+        for k in ctx.store.keys("rebal-")? {
+            if let Some(r) = ctx.store.get::<Rebalanced>(&k)? {
+                if last.as_ref().is_none_or(|l| r.time > l.time) {
+                    last = Some(r);
+                }
+            }
+        }
+        if let Some(until) = rebalance::waits_until(last.map(|l| (l.traded, l.time)), t) {
+            log(format!("rebalance: the last batch traded nothing; the next waits until {until}"));
+            return Ok(());
+        }
+    }
     // A listing on the board does the rebalance, or is about to: no new batch (a batch already
     // under way carries on).
     if idle && board_first {
@@ -1420,7 +1468,12 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
         // the same entries again, never twice over.
         let cost = d.cost_xbt();
         log(format!("rebalance: batch of {} XBT value cost {cost} sats of XBT (fees, spread, slippage)", coins(d.b.xbt_value)));
-        ctx.store.put(&format!("rebal-{}", d.b.id), &Rebalanced { time: d.b.started, xbt: d.b.xbt_value, bought: if d.b.dir == rebalance::Dir::BtcToXbt { d.got_xbt } else { 0 }, sold: if d.b.dir == rebalance::Dir::XbtToBtc { d.b.sats.saturating_sub(d.got_xbt) } else { 0 } })?;
+        // Traded: some of the other coin came back. Untraded, the exchange's withdrawal fee is a
+        // cost (in the ledger), not XBT sold (review 48, Grok).
+        let traded = rebalance::traded(d.b.dir, d.got_xbt, d.got_btc);
+        ctx.store.put(&format!("rebal-{}", d.b.id), &Rebalanced { time: d.b.started, xbt: d.b.xbt_value, traded: Some(traded),
+            bought: if d.b.dir == rebalance::Dir::BtcToXbt { d.got_xbt } else { 0 },
+            sold: if d.b.dir == rebalance::Dir::XbtToBtc && traded { d.b.sats.saturating_sub(d.got_xbt) } else { 0 } })?;
         ctx.store.put(&format!("ledger-rebal-{}", d.b.id), &Entry { time: t, xbt: 0, pnl_xbt: -cost, mid: d.b.mid })?;
     }
     if let (rebalance::State::Hold { why, .. }, false) = (&next, was_held) {

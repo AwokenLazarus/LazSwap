@@ -640,3 +640,27 @@ v0.2.10-beta was deployed on Grok's GREEN alone while Kimi was out of quota (Mik
 |---|---|
 | `unfunded_ends` and the short-deposit mail must use the real end, including the listing's own TTL and any take grace | `unfundedEnds(l)` is the earlier of the deposit rule and `l.expires` (+ `TAKE_GRACE` while held). Test: a one-hour listing ends at its hour; with a holder, an hour plus the grace. |
 | A freshly relisted record showed the full "fund the listing" pay box until its deposit was read | The new record is written with `deposit_have` (what arrived), `deposit_missing: 0` and `deposit_full: true`: it was made to fit those coins. Test: after the relist, `deposit_missing` 0 and `deposit_have` the coins there. |
+
+## The loss pause and a trending market (Mike, 2026-12-05)
+
+Seen live: at 10:16 UTC the bot paused itself on its loss limit ("lost 0.59 XBT in the last 24 h") while its realised result for the day was +0.065 XBT. The rest was the open-position term (review 9b, B9-1): 9.14 XBT "sold" (mostly the opening split of Mike's all-XBT deposit) valued at today's price after XBT rose ~10% against BTC. Meanwhile the rebalancer sent two batches to NonKYC that both came home untraded (the market moved past them during 15 confirmations), each costing ~0.007 XBT. Mike unpaused the bot (14:29 UTC) and asked for both fixed.
+
+| Change | Detail |
+|---|---|
+| Loss pause: inventory | `limits::beyond_target(open, sold, held, mid)`: only the part of the open position held beyond half the total value in the coin the bot is long counts toward the pause; up to half in each coin is the inventory a market maker is meant to hold. `held` is the previous round's wallets plus coins on their way back (`Saved::held`), since the guard runs before this round's read; `None` (first round) or no price: all of it counts, as before. Realised losses count as before. Test `the_loss_pause_counts_only_what_is_held_beyond_half_in_each_coin` (today's numbers: none counts; an excess is counted up to the position; bought side; no read, no price). |
+| Rebalancer: after nothing traded | A batch that came home having traded nothing (`sold` and `bought` 0) is followed by `REBALANCE_PAUSE_AFTER_NOTHING` (6 h, from the batch's start) before the next may start. |
+
+### Review 48 (A: GREEN WITH CONDITIONS; B: RED)
+
+| Finding | Fix |
+|---|---|
+| The 6 h pause never started for an untraded XBT→BTC batch: `sold` was recorded as `sats − got_xbt`, the withdrawal fee (B: RED; A) | `rebalance::traded(dir, got_xbt, got_btc)`: some of the other coin came back. `Rebalanced.traded: Option<bool>` (older records `None`, taken as traded). An untraded batch records `sold` 0 (its withdrawal fee is a cost in the ledger, not XBT sold). `rebalance::waits_until(newest, now)` decides the pause. Test: untraded/traded/partly traded in both directions; the pause holds until exactly 6 h after the untraded batch's start, and not after a traded one, an old record, or none. |
+| The inventory for the loss pause missed coins in an active batch, and could be stale (A) | `State::in_flight()`: a batch's XBT value in the coin it is in now (source while depositing and trading; the other coin while settling home). `Saved::held` includes it; without a price for it, or an unreadable record, `held` is `None`. `Saved::held_at`: older than `HELD_FRESH` (600 s), the whole open position counts. |
+
+### Review 49 (A: GREEN WITH CONDITIONS; B: RED)
+
+Both: settling counted the whole batch as the other coin, which an untraded or half-traded batch does not hold. `State::in_flight()` now returns only coins known exactly, each in its own coin and sats, or `None`: Idle nothing; Depositing the deposit in the source coin; Settling the withdrawals not yet arrived (`asks` with `got` none), each of its own coin, and `None` while none has been asked for; Trading (possibly part filled) and Hold `None`. With `None`, `Saved::held` is not kept and the whole open position counts. Test `a_batch_away_counts_only_the_coins_known_to_be_there_either_way`: idle; depositing either way; part-traded settling either way (an arrived withdrawal not counted again); untraded settling in its own coin; unknown cases.
+
+### Review 50 (A: GREEN WITH CONDITIONS; B: RED)
+
+Settling still could not be counted exactly (B: an unconfirmed withdrawal is already in the wallet and was added again; A, B: a coin still at the exchange was left out once one withdrawal had been asked for). Taken Kimi's simple option: `State::in_flight` is replaced by `State::all_home()` (Idle only). `Saved::held` is kept only when every coin is at home; while a batch is away in any state, the whole open position counts toward the loss pause, as before round 48. Test `only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory`: every non-idle state, both directions, settling with none, one or two withdrawals asked for, and hold.
