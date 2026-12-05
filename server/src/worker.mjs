@@ -84,7 +84,13 @@ export default {
     const cacheable = request.method === "GET" && Object.hasOwn(CACHED, url.pathname);
     if (cacheable) {
       const hit = await caches.default.match(request);
-      if (hit) return hit;
+      // A cached copy comes back with the zone's browser lifetime (4 hours), not ours: set ours again,
+      // or a browser could keep showing old listings (the no-JavaScript page reloads every minute).
+      if (hit) {
+        const fresh = new Response(hit.body, hit);
+        fresh.headers.set("cache-control", `public, max-age=${CACHED[url.pathname]}`);
+        return fresh;
+      }
     }
     try {
       const raw = request.headers.get("cf-connecting-ip") || "unknown";
