@@ -8,6 +8,7 @@
 //! - [`buyer`]: taking other people's listings, when they are worth it.
 //! - [`chain`]: block explorers, trusted only where a quorum agrees.
 //! - [`nonkyc`]: the exchange it prices from and refills on.
+//! - [`report`]: the scoreboard: what it holds in XBT, against what was put in.
 //! - [`seller`]: the seller's side of each swap, step by step (a port of `web/flow.mjs`).
 //! - [`store`]: its records, written so that a power cut never leaves half of one.
 
@@ -19,5 +20,6 @@ pub mod limits;
 pub mod nonkyc;
 pub mod price;
 pub mod rebalance;
+pub mod report;
 pub mod seller;
 pub mod store;

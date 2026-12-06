@@ -207,18 +207,44 @@ pub fn deals(records: &[crate::seller::Record], takes: &[Purchase]) -> (Vec<Deal
     (out, back)
 }
 
-/// XBT of the bot's deals whose swap is not over yet, (sold, bought): a sale still locked may be
-/// refunded, a purchase still under way may come back. The hedge on the exchange leaves these
-/// alone until they are done. Counted at the full amount, never less than `deals` counts them.
-pub fn unsettled(records: &[crate::seller::Record], takes: &[Purchase]) -> (u64, u64) {
+/// XBT of the bot's deals that `deals` already counts but whose swap is not yet locked both ways,
+/// (sold, bought): a sale whose own lock is signed but not yet seen on its chain (it may still be
+/// voided), a purchase the seller has not locked for (the payment may still come back). The hedge
+/// on the exchange leaves these alone, and takes a deal from the moment it is locked (Mike,
+/// 2026-12-06: "Hedge at lock". The first version waited until the swap was done, about 95
+/// minutes, in which the exchange's price moved 3.8% on average: as much as the bot's margin).
+/// A locked swap that is refunded after all leaves what the hedge bought as a purchase of the
+/// bot's own, to be sold again at no less than it cost. Counted at the full amount, never less
+/// than `deals` counts them.
+pub fn unlocked(records: &[crate::seller::Record], takes: &[Purchase]) -> (u64, u64) {
+    use crate::seller::Phase as S;
     let (mut sold, mut bought) = (0u64, 0u64);
-    for r in records.iter().filter(|r| r.lock_b_tx.is_some() && !r.phase.is_final()) {
+    for r in records.iter().filter(|r| r.lock_b_tx.is_some() && matches!(r.phase, S::Listed | S::Taken | S::Locking)) {
         if r.terms.chain_b == Coin::Xbt { sold += r.terms.amount_b + at(r.terms.fee_rate_b, price::VB_LOCK) } else { bought += r.terms.amount_a }
     }
-    for p in takes.iter().filter(|p| !p.phase.is_final()) {
+    for p in takes.iter().filter(|p| matches!(p.phase, Phase::Pay | Phase::Paid | Phase::Taken)) {
         if p.terms.chain_a == Coin::Xbt { sold += p.terms.amount_a + p.pay_fee } else { bought += p.terms.amount_b }
     }
     (sold, bought)
+}
+
+/// The bot's sales of XBT that tell of demand, as (when, sats of XBT), for `price::demand_markup`:
+/// each sale it locked its own coins for, by the time of that lock, and each listing of someone
+/// buying XBT that the bot took and the seller locked for, by the time of its payment. The lock's
+/// time is kept for good; the time a payment was first seen (`paid_at`) is not, it is consumed the
+/// moment the payment is read (review 68, Kimi: counted by it, a sale told of demand for a round
+/// or two and then of none). A sale that ends with the buyer not collecting (refunded, expired,
+/// cancelled, lost) is left out from then on, and a payment that never led to a lock is never in:
+/// paying without collecting must not keep the price up for others.
+pub fn demand_sales(records: &[crate::seller::Record], takes: &[Purchase]) -> Vec<(u64, u64)> {
+    use crate::seller::Phase as S;
+    let mut out: Vec<(u64, u64)> = records
+        .iter()
+        .filter(|r| r.terms.chain_b == Coin::Xbt && r.lock_b_tx.is_some() && !matches!(r.phase, S::Refunded | S::Expired | S::Cancelled | S::Lost))
+        .filter_map(|r| r.locked_at.map(|at| (at, r.terms.amount_b)))
+        .collect();
+    out.extend(takes.iter().filter(|p| p.terms.chain_a == Coin::Xbt && matches!(p.phase, Phase::Claiming | Phase::Done) && p.got != Some(0)).map(|p| (p.created, p.terms.amount_a)));
+    out
 }
 
 impl Purchase {

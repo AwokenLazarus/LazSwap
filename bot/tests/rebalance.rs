@@ -36,6 +36,8 @@ struct World {
     no_fill: Cell<bool>,
     /// Sells fill only at this price or lower (buyers sit at the bid); None: any price fills.
     sell_fills_at_most: Cell<Option<f64>>,
+    /// Buys fill only at this price or higher (sellers sit at the ask); None: any price fills.
+    buy_fills_at_least: Cell<Option<f64>>,
     /// NonKYC: a cancelled order is reported with `remainQuantity` 0, as if nothing remained.
     cancel_shows_nothing_left: Cell<bool>,
     no_withdraw: Cell<bool>,
@@ -66,6 +68,9 @@ impl World {
             let mut b = self.bal.borrow_mut();
             for o in self.orders.borrow_mut().iter_mut().filter(|o| !o.closed) {
                 if o.side == Side::Sell && self.sell_fills_at_most.get().is_some_and(|most| o.price > most) {
+                    continue;
+                }
+                if o.side == Side::Buy && self.buy_fills_at_least.get().is_some_and(|least| o.price < least) {
                     continue;
                 }
                 let btc = (o.xbt as f64 * o.price) as u64;
@@ -593,8 +598,8 @@ fn a_batch_that_traded_nothing_holds_the_next_for_six_hours_either_way() {
 #[test]
 fn only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory() {
     use lazswap_bot::rebalance::{Ask, Base, Batch, Dir, State};
-    let b = |dir: Dir| Batch { kind: Kind::Deposit, id: "b".into(), dir, sats: 300_000_000, xbt_value: 300_000_000, mid: 0.003, limit: 0.0, fee: 0, base: Base::default(), started: 1 };
-    let ask = |xbt: bool| Ask { xbt, sats: 1, at: 2, id: None, before: vec![], got: None };
+    let b = |dir: Dir| Batch { kind: Kind::Deposit, want_xbt: None, id: "b".into(), dir, sats: 300_000_000, xbt_value: 300_000_000, mid: 0.003, limit: 0.0, fee: 0, base: Base::default(), started: 1 };
+    let ask = |xbt: bool| Ask { xbt, sats: 1, at: 2, id: None, before: vec![], got: None, txid: None };
     let tx = bitcoin::Transaction { version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO, input: vec![], output: vec![] };
     assert!(State::Idle.all_home());
     for dir in [Dir::XbtToBtc, Dir::BtcToXbt] {
@@ -605,6 +610,22 @@ fn only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory() {
         assert!(!State::Settling { b: b(dir), at: 3, asks: vec![ask(true), ask(false)] }.all_home());
     }
     assert!(!State::Hold { why: "x".into(), at: 3, was: Box::new(State::Idle) }.all_home());
+    // The scoreboard reads a batch's withdrawals and their transactions, held or not (review 69).
+    let named = Ask { txid: Some("ab".into()), sats: 7, ..ask(true) };
+    let coming = State::Settling { b: b(Dir::BtcToXbt), at: 3, asks: vec![named, ask(false)] };
+    assert_eq!(coming.withdrawals(), vec![(true, 7, Some("ab"), false), (false, 1, None, false)]);
+    assert_eq!(State::Hold { why: "x".into(), at: 3, was: Box::new(coming) }.withdrawals().len(), 2);
+    assert!(State::Trading { b: b(Dir::BtcToXbt), at: 3, stage: 1, seq: 0, order: None, ending: false }.withdrawals().is_empty());
+    // One the chain showed paid before its transaction was kept (an older record) says so.
+    let legacy = State::Settling { b: b(Dir::BtcToXbt), at: 3, asks: vec![Ask { got: Some(5), ..ask(true) }] };
+    assert_eq!(legacy.withdrawals(), vec![(true, 1, None, true)]);
+    // And the payment on its way to the exchange, held or not; no other state has one.
+    let going = State::Depositing { b: b(Dir::XbtToBtc), tx: tx.clone() };
+    assert!(going.deposit().is_some() && legacy.deposit().is_none() && State::Idle.deposit().is_none());
+    assert!(State::Hold { why: "x".into(), at: 3, was: Box::new(going) }.deposit().is_some());
+    // A record written before the transaction was kept still reads.
+    let old: Ask = serde_json::from_str(r#"{"xbt":true,"sats":1,"at":2,"id":null,"before":[],"got":null}"#).unwrap();
+    assert_eq!(old.txid, None);
 }
 
 #[test]
@@ -824,9 +845,10 @@ fn a_finished_sale_is_bought_back_at_once_out_of_the_float_and_the_float_is_refi
     assert!(w.deposits.borrow().is_empty());
     let (side, price, xbt) = { let o = &w.orders.borrow()[0]; (o.side, o.price, o.xbt) };
     assert_eq!(side, Side::Buy);
-    // No further than the bot's own price for the sale (the cap), and for about 1 XBT.
-    assert!(price <= MID * 1.015 + 1e-12 && price > MID);
-    assert!(xbt > 95 * X / 100 && xbt <= X, "{xbt}");
+    // Its first order rests just inside the spread, under the mid, for exactly the XBT it set out
+    // to buy: at that price its coins would buy more.
+    assert!(price > MID * 0.997 && price < MID, "{price}");
+    assert_eq!(xbt, X);
     // While it trades, its amount is out of the float's books.
     assert!(float.borrow().btc < TARGET.1 - 250_000);
     let done = hedge_run(&w, &float, true);
@@ -1012,4 +1034,35 @@ fn while_a_batch_fetches_a_coin_no_listing_is_taken_to_rebalance_that_coin() {
         let s = State::Settling { b: Batch { kind, ..b.clone() }, at: 1, asks: Vec::new() };
         assert_eq!(s.need_less_incoming(short), short);
     }
+}
+
+#[test]
+fn a_hedge_rests_inside_the_spread_first_and_takes_at_its_limit_only_what_that_left() {
+    // Mike, 2026-12-06: "Resting order first".
+    let (w, float) = with_float(TARGET);
+    // Sellers sit at the ask: a bid under the mid is not filled.
+    w.buy_fills_at_least.set(Some(MID));
+    let (mut done, mut now) = (Vec::new(), 1_000);
+    for _ in 0..60 {
+        now += 60;
+        done.extend(hround(&w, &float, TARGET, if done.is_empty() { X } else { 0 }, 0, wallets(), true, now));
+        w.tick();
+        if done.iter().any(|d: &Done| d.b.kind == Kind::Hedge) { break; }
+    }
+    let hedge = done.iter().find(|d| d.b.kind == Kind::Hedge).expect("a hedge");
+    let orders = w.orders.borrow();
+    assert_eq!(orders.len(), 2, "{:?}", w.log.borrow());
+    // The resting order: under the mid, not filled, off the book after five minutes.
+    assert!(orders[0].price < MID && orders[0].closed && orders[0].filled == 0);
+    // Then the limit: the bot's own price for the sale, never past it, and filled.
+    assert!((orders[1].price - MID * 1.015).abs() < 1e-9, "{}", orders[1].price);
+    assert_eq!(orders[1].filled, orders[1].xbt);
+    assert!(orders[1].xbt <= X, "no more than it set out to buy");
+    let log = w.log.borrow().join("\n");
+    assert!(log.contains("stage 0") && log.contains("stage 3") && !log.contains("stage 1") && !log.contains("stage 2"), "{log}");
+    assert!(hedge.got_xbt > 98 * X / 100, "{hedge:?}");
+    // Six to eleven minutes in all at these one-minute rounds: five resting, then taken.
+    assert!(now - 1_000 <= 16 * 60 + 40 * 60, "{}", now - 1_000);
+    drop(orders);
+    assert_eq!(beyond(&w, &float).1, 0);
 }

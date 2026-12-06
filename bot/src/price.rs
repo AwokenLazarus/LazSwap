@@ -287,7 +287,9 @@ pub fn refill_keep(buying: bool, mid: f64, batch: u64, trade_fee: f64, assets: &
 /// The bot's fixed BTC float (Mike, 2026-12-05: "hold a fixed amount of SPM and the bot trades to
 /// maintain that fixed supply of SPM while increasing its supply of XBT"): it keeps this much BTC
 /// to trade both ways and holds everything else as XBT, so its profit is counted, and kept, in XBT.
-pub const BTC_FLOAT: u64 = 2_000_000;
+/// 0.01 BTC since 2026-12-06 (Mike: "Hold less SPM"; it was 0.02): the buy bids it backs had bought
+/// 0.5 XBT in all, the buy-backs now happen on the exchange, and BTC held is XBT not held.
+pub const BTC_FLOAT: u64 = 1_000_000;
 /// The float is at most this share of the bot's whole value.
 pub const FLOAT_MOST: f64 = 0.3;
 /// The float's band: between these multiples of it the BTC wallet is "at the float". Inside, no
@@ -580,4 +582,40 @@ pub fn worst_over(history: &mut Vec<(u64, u64)>, now: u64, fresh: &Quote, window
 /// after it counted only the smaller).
 pub fn new_listing_gives(ordinary: u64, chosen: Option<u64>) -> u64 {
     ordinary.max(chosen.unwrap_or(0))
+}
+
+/// Added to the sell margin per XBT sold lately, fading to nothing over `DEMAND_FADE` seconds.
+pub const DEMAND_PER_XBT: f64 = 0.005;
+pub const DEMAND_FADE: u64 = 6 * 3600;
+/// Added as the day's sales go from half of the day's cap to all of it.
+pub const DEMAND_BUSY: f64 = 0.02;
+/// The most demand adds, and the step it moves in (so a listing is not repriced for a hair).
+pub const DEMAND_MOST: f64 = 0.05;
+pub const DEMAND_STEP: f64 = 0.0025;
+
+/// What demand adds to the margin of the bot's XBT sell listings (Mike, 2026-12-06: "Demand-based
+/// sell price"). The listings sold out at about 6% over the market and reached the day's cap, so
+/// buyers would pay more; how much is found by asking. `sales`: the bot's own sales to buyers,
+/// (when the buyer paid, sats of XBT). Two parts: each XBT sold in the last six hours adds
+/// `DEMAND_PER_XBT`, less as it ages; and the nearer the day's sales are to `day_cap`, the more the
+/// little that is left costs. With no sales it is nothing, and the price is as it was. Never
+/// below the ordinary margin: demand only adds.
+pub fn demand_markup(now: u64, sales: &[(u64, u64)], day_cap: u64) -> f64 {
+    let age = |at: u64| now.saturating_sub(at);
+    let recent: f64 = sales.iter().filter(|s| s.0 <= now && age(s.0) < DEMAND_FADE).map(|s| s.1 as f64 / SATS as f64 * (1.0 - age(s.0) as f64 / DEMAND_FADE as f64)).sum();
+    let day: u64 = sales.iter().filter(|s| s.0 <= now && age(s.0) < 86_400).map(|s| s.1).sum();
+    let used = day as f64 / day_cap.max(1) as f64;
+    let busy = ((used - 0.5) / 0.5).clamp(0.0, 1.0) * DEMAND_BUSY;
+    let m = (recent * DEMAND_PER_XBT + busy).min(DEMAND_MOST);
+    // A hair under a step counts as the step (floating point), never over the most.
+    ((m / DEMAND_STEP + 1e-9).floor() * DEMAND_STEP).min(DEMAND_MOST)
+}
+
+/// Whether a sell listing the day's cap keeps off the board is kept off by the bot's own buy bids
+/// alone: with them gone, and with the sell listings already waiting counted, it would fit. Such a
+/// listing is waited for: the buy bids make room. One that would not fit even then waits for the
+/// day to roll on, and takes no bid off the board. All in sats of XBT; `others`: what is on the
+/// board besides this slot's own listing, the buy bids (`bids`) among it.
+pub fn sell_waits_for_bids(side: Side, size: u64, day_paid: u64, others: u64, bids: u64, waiting: u64, cap: u64) -> bool {
+    side == Side::SellXbt && bids > 0 && day_paid + others.saturating_sub(bids) + waiting + size <= cap
 }

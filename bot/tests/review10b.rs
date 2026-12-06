@@ -2,7 +2,7 @@
 //! the loss pause see, from the moment its coins leave the wallet.
 use bitcoin::hashes::Hash;
 use bitcoin::{absolute::LockTime, transaction::Version, Amount, ScriptBuf, Transaction, TxOut};
-use lazswap_bot::buyer::{deals, Phase as BP, Purchase};
+use lazswap_bot::buyer::{deals, demand_sales, unlocked, Phase as BP, Purchase};
 use lazswap_bot::price::{Level, SATS};
 use lazswap_bot::rebalance::{open_loss, undo, Cfg};
 use lazswap_bot::seller::{Phase, Record};
@@ -205,4 +205,155 @@ fn a_take_saved_before_the_rebalance_mark_counts_as_an_ordinary_take() {
     v["rebalance"] = serde_json::json!(true);
     let marked: Purchase = serde_json::from_value(v).unwrap();
     assert!(marked.rebalance);
+}
+
+#[test]
+fn a_deal_is_hedged_from_the_moment_it_is_locked_both_ways_and_not_before() {
+    // Mike, 2026-12-06: "Hedge at lock". What `deals` counts and the hedge still leaves alone:
+    // a sale whose lock is signed but not yet seen, a purchase the seller has not locked for.
+    let sale = 3 * X / 2 + 2000 * lazswap_bot::price::VB_LOCK / 1000;
+    assert_eq!(unlocked(&[listing(Phase::Locking, true)], &[]), (sale, 0));
+    for phase in [Phase::Locked, Phase::Done, Phase::Refunded, Phase::Lost] {
+        assert_eq!(unlocked(&[listing(phase, true)], &[]), (0, 0), "{phase:?}: locked, or over");
+    }
+    assert_eq!(unlocked(&[listing(Phase::Listed, false), listing(Phase::Taken, false)], &[]), (0, 0), "no lock yet: not a deal at all");
+    for phase in [BP::Pay, BP::Paid, BP::Taken] {
+        assert_eq!(unlocked(&[], &[take(phase)]), (0, 3 * X / 2), "{phase:?}");
+    }
+    for phase in [BP::Claiming, BP::Done, BP::Refunded, BP::Cancelling, BP::Lost] {
+        assert_eq!(unlocked(&[], &[take(phase)]), (0, 0), "{phase:?}");
+    }
+    // Never less than `deals` counts for them: the hedge sees none of a deal that is not locked.
+    let (d, _) = deals(&[listing(Phase::Locking, true)], &[take(BP::Paid)]);
+    let (sold, bought): (u64, u64) = (d.iter().filter(|x| x.1).map(|x| x.2).sum(), d.iter().filter(|x| !x.1).map(|x| x.2).sum());
+    let (us, ub) = unlocked(&[listing(Phase::Locking, true)], &[take(BP::Paid)]);
+    assert!(us >= sold && ub >= bought, "{us} {sold} {ub} {bought}");
+}
+
+#[test]
+fn a_sale_tells_of_demand_from_its_lock_through_the_reading_of_its_payment_and_not_once_it_failed() {
+    // Review 68 (Kimi): counted by `paid_at`, which is consumed when the payment is read, a sale
+    // added to the price for a round or two and then not at all.
+    use lazswap_bot::price::demand_markup;
+    let cap = 12 * X;
+    let mut r = listing(Phase::Locked, true);
+    r.paid_at = Some(900);
+    assert_eq!(demand_sales(std::slice::from_ref(&r), &[]), vec![(1_000, 3 * X / 2)]);
+    // The payment is read: `paid_at` is gone, the sale is not.
+    assert!(r.record_payment(bitcoin::Txid::all_zeros(), 950));
+    assert!(r.paid_at.is_none());
+    let sales = demand_sales(std::slice::from_ref(&r), &[]);
+    assert_eq!(sales, vec![(1_000, 3 * X / 2)]);
+    // 1.5 XBT sold: 0.75% at once, a step less with each hour and a half, nothing after six hours.
+    assert_eq!(demand_markup(1_000, &sales, cap), 0.0075);
+    assert_eq!(demand_markup(1_000 + 3 * 3600, &sales, cap), 0.0025);
+    assert_eq!(demand_markup(1_000 + 6 * 3600, &sales, cap), 0.0);
+    // Done, it still counts (the six hours run from its lock).
+    assert_eq!(demand_sales(&[listing(Phase::Done, true)], &[]).len(), 1);
+    // The buyer never collected, or the lock was voided: out, from then on.
+    for phase in [Phase::Refunded, Phase::Expired, Phase::Cancelled, Phase::Lost] {
+        assert!(demand_sales(&[listing(phase, true)], &[]).is_empty(), "{phase:?}");
+    }
+    // A payment that never led to a lock (the listing went back on the board) was never in.
+    let mut back = listing(Phase::Listed, false);
+    back.paid_at = Some(900);
+    back.back_on_board();
+    assert_eq!(back.payment_times(), vec![900], "it still counts toward the day's volume");
+    assert!(demand_sales(std::slice::from_ref(&back), &[]).is_empty());
+    // A purchase of XBT by the bot is no sale.
+    for phase in [BP::Paid, BP::Claiming, BP::Done] {
+        assert!(demand_sales(&[], &[take(phase)]).is_empty(), "{phase:?}");
+    }
+}
+
+// Review 69 (Kimi): the scoreboard counted coins twice between their arrival in the wallet and
+// the swap's last confirmation: once in the wallet's balance and once as still due.
+#[test]
+fn coins_already_in_the_wallet_are_not_also_counted_as_due_from_their_swap() {
+    use bitcoin::{OutPoint, ScriptBuf, Sequence, TxIn, Witness};
+    use lazswap_bot::report::{batch_left, due, expected};
+    let nowhere = |_: bool, _: &str| false;
+    let gone = |_: bool, _: &str, _: u32| false;
+    let at = |xbt: bool, t: &Transaction| { let id = t.compute_txid().to_string(); move |c: bool, x: &str| c == xbt && x == id };
+    let numbered = |n: u32| Transaction { lock_time: LockTime::from_consensus(n), ..tx() };
+    // A locked sale is to bring its price in BTC, and nothing of it has been seen.
+    let mut sale = listing(Phase::Locked, true);
+    let price = (0, sale.terms.amount_a);
+    assert_eq!(due(&expected(std::slice::from_ref(&sale), &[]), nowhere, gone), price);
+    // Its payout is sent and shows in the BTC wallet, blocks short of the end: not due any more.
+    let payout = numbered(5);
+    sale.payout_txid = Some(payout.compute_txid());
+    let e = expected(std::slice::from_ref(&sale), &[]);
+    assert_eq!(e[0].by, vec![(false, payout.compute_txid().to_string())]);
+    assert_eq!(due(&e, at(false, &payout), gone), (0, 0));
+    // The same transaction id on the XBT chain says nothing, and one not seen leaves it due.
+    assert_eq!(due(&e, at(true, &payout), gone), price);
+    assert_eq!(due(&e, nowhere, gone), price);
+    // The buyer never collects: the sale's own XBT comes back by its refund, on the XBT chain.
+    // Once that shows in the XBT wallet the price is not coming, and is not counted on top.
+    let mut unpaid = listing(Phase::Locked, true);
+    let refund = numbered(6);
+    unpaid.refund_tx = Some(refund.clone());
+    let e = expected(std::slice::from_ref(&unpaid), &[]);
+    assert_eq!(due(&e, nowhere, gone), price);
+    assert_eq!(due(&e, at(true, &refund), gone), (0, 0));
+    assert_eq!(due(&e, at(false, &refund), gone), price, "a refund is looked for on its own chain");
+    // A lock signed and not yet out of the wallet: the wallet still shows the coin it spends,
+    // so the XBT is counted there and the price is not added to it.
+    let coin = OutPoint { txid: numbered(9).compute_txid(), vout: 3 };
+    let mut signed = listing(Phase::Locking, false);
+    signed.lock_b_tx = Some(Transaction { input: vec![TxIn { previous_output: coin, script_sig: ScriptBuf::new(), sequence: Sequence::MAX, witness: Witness::new() }], ..tx() });
+    let e = expected(std::slice::from_ref(&signed), &[]);
+    assert_eq!(e[0].spends, vec![(true, coin.txid.to_string(), 3)]);
+    let shown = |xbt: bool, t: &str, v: u32| xbt && t == coin.txid.to_string() && v == 3;
+    assert_eq!(due(&e, nowhere, shown), (0, 0));
+    assert_eq!(due(&e, nowhere, |xbt: bool, t: &str, v: u32| !xbt && t == coin.txid.to_string() && v == 3), price, "the same coin on the other chain is another coin");
+    assert_eq!(due(&e, nowhere, gone), price);
+    // A sale that has ended is in the wallet or nowhere: never due.
+    sale.phase = Phase::Done;
+    assert!(expected(std::slice::from_ref(&sale), &[]).is_empty());
+
+    // A purchase collects its XBT: due until a claim of its is in the XBT wallet.
+    let mut p = take(BP::Claiming);
+    let xbt = (p.terms.amount_b, 0);
+    assert_eq!(due(&expected(&[], std::slice::from_ref(&p)), nowhere, gone), xbt);
+    let claim = numbered(7);
+    p.claims.push(claim.clone());
+    let e = expected(&[], std::slice::from_ref(&p));
+    assert_eq!(due(&e, at(true, &claim), gone), (0, 0));
+    assert_eq!(due(&e, nowhere, gone), xbt);
+    // One still waiting for its seller (not yet Cancelling) whose payment has already come
+    // back to the BTC wallet: the XBT is not coming, and is not counted on top of the BTC.
+    for phase in [BP::Pay, BP::Paid, BP::Taken] {
+        let w = take(phase);
+        let e = expected(&[], std::slice::from_ref(&w));
+        assert_eq!(due(&e, nowhere, gone), xbt, "{phase:?}");
+        assert_eq!(due(&e, at(false, &w.refund_tx), gone), (0, 0), "{phase:?}");
+        assert_eq!(due(&e, at(true, &w.refund_tx), gone), xbt, "{phase:?}");
+        let mut cancelled = take(phase);
+        cancelled.cancel_tx = Some(claim.clone());
+        assert_eq!(due(&expected(&[], std::slice::from_ref(&cancelled)), at(false, &claim), gone), (0, 0), "{phase:?}");
+    }
+    // One being cancelled gets its payment back: due in BTC until the return is in the wallet.
+    let mut c = take(BP::Cancelling);
+    assert_eq!(due(&expected(&[], std::slice::from_ref(&c)), nowhere, gone), (0, c.terms.amount_a));
+    c.returned = Some(claim.clone());
+    assert_eq!(due(&expected(&[], std::slice::from_ref(&c)), at(false, &claim), gone), (0, 0));
+    // A payment saved and not yet out of the BTC wallet: nothing is due on top of the wallet.
+    let mut unsent = take(BP::Pay);
+    unsent.pay_tx.input = vec![TxIn { previous_output: coin, script_sig: ScriptBuf::new(), sequence: Sequence::MAX, witness: Witness::new() }];
+    let e = expected(&[], std::slice::from_ref(&unsent));
+    assert_eq!(due(&e, nowhere, |xbt: bool, t: &str, v: u32| !xbt && t == coin.txid.to_string() && v == 3), (0, 0));
+    assert_eq!(due(&e, nowhere, gone), xbt);
+
+    // A batch of 3 XBT value coming home by two withdrawals: 2 XBT have arrived, the BTC
+    // (0.0031 BTC = 1 XBT at the batch's 0.0031) has not. One XBT is still away, not three.
+    let mid = 0.0031;
+    assert_eq!(batch_left(3 * X, mid, &[]), 3 * X);
+    assert_eq!(batch_left(3 * X, mid, &[(true, 2 * X, false), (false, 310_000, false)]), 3 * X);
+    assert_eq!(batch_left(3 * X, mid, &[(true, 2 * X, true), (false, 310_000, false)]), X);
+    let both = batch_left(3 * X, mid, &[(true, 2 * X, true), (false, 310_000, true)]);
+    assert!(both <= 1, "{both}");
+    // More home than it began with (a price that moved) is nothing away, not a negative.
+    assert_eq!(batch_left(X, mid, &[(true, 2 * X, true)]), 0);
 }

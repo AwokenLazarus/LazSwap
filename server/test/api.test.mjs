@@ -2097,3 +2097,46 @@ test("a later hold by someone else does not shorten the earlier holder's grace b
   assert.equal((await env.store.get("listing", id)).status, "cancelled");
   assert.ok(RESERVE_SECS > 0);
 });
+
+test("only the operator can mail the bot's daily report, and only a few a day", async () => {
+  const env = world();
+  env.operatorHash = await sha("p".repeat(40)); env.alertTo = "ops@example.org";
+  const report = (code, text = "TOTAL 30.1 XBT") => handle(env, "POST", "/api/operator/report", { text }, "a", null, code);
+  await assert.rejects(report("q".repeat(40)), (e) => e.status === 404);
+  await assert.rejects(report("p".repeat(40), ""), /text/);
+  await assert.rejects(report("p".repeat(40), "x".repeat(4001)), /text/);
+  for (let i = 0; i < 3; i++) await report("p".repeat(40));
+  await assert.rejects(report("p".repeat(40)), (e) => e.status === 429);
+  assert.equal(env.mails.length, 3);
+  assert.equal(env.mails[0].to, "ops@example.org");
+  assert.match(env.mails[0].subject, /daily report/);
+  // It does not use up the alerts.
+  await handle(env, "POST", "/api/operator/alert", { text: "x" }, "a", null, "p".repeat(40));
+  assert.equal(env.mails.length, 4);
+});
+
+test("a day's report is mailed once, however often the bot asks, and again only if the mail failed", async () => {
+  const env = world();
+  env.operatorHash = await sha("p".repeat(40)); env.alertTo = "ops@example.org";
+  const day = Math.floor(env.now() / 86400);
+  const report = (d, text = "TOTAL 30.1 XBT") => handle(env, "POST", "/api/operator/report", { text, day: d }, "a", null, "p".repeat(40));
+  // The answer to the first is lost on its way: the bot asks again, and no second mail goes out.
+  assert.deepEqual(await report(day), {});
+  assert.deepEqual(await report(day), { already: true });
+  assert.deepEqual(await report(day, "TOTAL 30.2 XBT"), { already: true });
+  assert.equal(env.mails.length, 1);
+  // A mail that fails gives the day back: the next try is mailed.
+  const mail = env.mail;
+  env.mail = async () => { throw new Error("smtp is down"); };
+  await assert.rejects(report(day + 1), /smtp is down/);
+  env.mail = mail;
+  assert.deepEqual(await report(day + 1), {});
+  assert.deepEqual(await report(day + 1), { already: true });
+  assert.equal(env.mails.length, 2);
+  // A day that is not near today's, or no whole number, is refused; none at all mails as before.
+  await assert.rejects(report(day + 2), /day/);
+  await assert.rejects(report(day - 2), /day/);
+  await assert.rejects(report(1.5), /day/);
+  await assert.rejects(report("x"), /day/);
+  assert.equal(env.mails.length, 2);
+});

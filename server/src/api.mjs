@@ -708,6 +708,24 @@ export async function handle(env, method, path, body, ip = "local", token = null
     await env.mail(env.alertTo, "The Lazarus bot needs attention", body.text);
     return {};
   }
+  // The bot's daily report: the same door, its own subject, a couple a day.
+  if (parts.length === 2 && parts[0] === "operator" && parts[1] === "report" && method === "POST") {
+    if (!(await isOperator(env, operator))) throw new HttpError(404, "not found");
+    if (typeof body?.text !== "string" || !body.text || body.text.length > 4000) throw bad("text");
+    // One mail for a UTC day: the bot sends the day, and asks again when it heard no answer.
+    // The day is claimed before the mail and given back if the mail fails (review 69, Kimi).
+    const day = body.day;
+    if (day != null && !(Number.isInteger(day) && Math.abs(day - Math.floor(env.now() / 86400)) <= 1)) throw bad("day");
+    if (day != null && !(await env.store.claim("report", String(day), "sent", { updated: env.now() }))) return { already: true };
+    try {
+      await limit(env, "report", 3, 86400);
+      await env.mail(env.alertTo, "The Lazarus bot: daily report", body.text);
+    } catch (e) {
+      if (day != null) await env.store.delete("report", String(day));
+      throw e;
+    }
+    return {};
+  }
   if (parts.length === 1 && parts[0] === "refunds" && method === "POST") return leaveRefund(env, body, ip);
   if (parts.length === 1 && parts[0] === "backup" && method === "POST") { await gate(env, operator); return mailBackup(env, body, ip); }
   if (parts[0] !== "listings") throw new HttpError(404, "not found");

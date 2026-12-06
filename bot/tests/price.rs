@@ -236,19 +236,19 @@ fn rebalance_cfg() -> lazswap_bot::rebalance::Cfg {
 fn the_loss_pause_counts_only_what_is_held_beyond_the_targets() {
     use lazswap_bot::limits::beyond_target;
     let mid = 0.003;
-    // Long BTC: the BTC above the 0.02 float counts once it is outside the float's band (over
-    // 0.03), where the rebalancer and the refill bid act too. 0.036 BTC is 0.016 over: 5.333 XBT.
+    // Long BTC: the BTC above the 0.01 float counts once it is outside the float's band (over
+    // 0.015), where the rebalancer and the refill bid act too. 0.036 BTC is 0.026 over: 8.667 XBT.
     let c = beyond_target(914_325_499, true, Some((24 * SATS, 3_600_000)), mid);
-    assert!(c.abs_diff(533_333_333) <= 1, "{c}");
-    // Inside the band (0.024), at the float or under it: none of it.
-    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 2_400_000)), mid), 0);
+    assert!(c.abs_diff(866_666_667) <= 1, "{c}");
+    // Inside the band (0.012), at the float or under it: none of it.
+    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 1_200_000)), mid), 0);
     assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, BTC_FLOAT)), mid), 0);
-    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 1_000_000)), mid), 0);
+    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 600_000)), mid), 0);
     // Never more than the position itself.
     assert_eq!(beyond_target(SATS, true, Some((5 * SATS, 4_500_000)), mid), SATS);
-    // Long XBT: XBT above its target (the total less the float) counts; 30 XBT and no BTC is 6.67 over.
+    // Long XBT: XBT above its target (the total less the float) counts; 30 XBT and no BTC is 3.33 over.
     let x = beyond_target(9 * SATS, false, Some((30 * SATS, 0)), mid);
-    assert!(x.abs_diff(666_666_667) <= 1, "{x}");
+    assert!(x.abs_diff(333_333_333) <= 1, "{x}");
     // Not yet read, or no price: all of it, as before.
     assert_eq!(beyond_target(9 * SATS, true, None, mid), 9 * SATS);
     assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 2_400_000)), 0.0), 9 * SATS);
@@ -257,10 +257,10 @@ fn the_loss_pause_counts_only_what_is_held_beyond_the_targets() {
 #[test]
 fn the_btc_float_and_the_xbt_rest_are_the_targets_with_their_floors() {
     let cfg = Config::default();
-    // 32 XBT of value at 0.003: BTC aims at the 0.02 float (6.67 XBT) and keeps 0.01; XBT aims at the rest.
+    // 32 XBT of value at 0.003: BTC aims at the 0.01 float (3.33 XBT) and keeps 0.005; XBT aims at the rest.
     let ((xt, xf), (bt, bf)) = targets(32.0 * SATS as f64, 0.003, &cfg);
     assert_eq!((bt, bf), (BTC_FLOAT, BTC_FLOAT / 2));
-    assert!(xt.abs_diff(32 * SATS - 666_666_667) <= 1);
+    assert!(xt.abs_diff(32 * SATS - 333_333_333) <= 1);
     assert_eq!(xf, (32.0 * SATS as f64 * cfg.absorb_floor) as u64);
     // Less than the float in all: BTC aims at three tenths of the whole, XBT at the rest.
     let ((xt, _), (bt, _)) = targets(5.0 * SATS as f64, 0.003, &cfg);
@@ -350,12 +350,13 @@ fn the_refill_bid_buys_back_near_the_market_and_always_for_less_than_the_xbt_was
 
 #[test]
 fn the_float_has_one_band_and_btc_beyond_it_is_bought_into_xbt_under_the_market() {
-    // Mike, 2026-12-05/06: a fixed 0.02 BTC float, everything else XBT; never at a loss.
+    // Mike, 2026-12-05/06: a fixed BTC float (0.01 since "Hold less SPM"), everything else XBT; never at a loss.
     use lazswap_bot::price::{float_excess, refill_quote, targets, BTC_FLOAT, FLOAT_MOST};
-    assert_eq!(float_excess(2_900_000, BTC_FLOAT), 0, "inside the band");
-    assert_eq!(float_excess(1_100_000, BTC_FLOAT), 0);
-    assert_eq!(float_excess(5_400_000, BTC_FLOAT), 3_400_000);
-    assert_eq!(float_excess(900_000, BTC_FLOAT), -1_100_000);
+    assert_eq!(BTC_FLOAT, 1_000_000);
+    assert_eq!(float_excess(1_450_000, BTC_FLOAT), 0, "inside the band");
+    assert_eq!(float_excess(550_000, BTC_FLOAT), 0);
+    assert_eq!(float_excess(5_400_000, BTC_FLOAT), 4_400_000);
+    assert_eq!(float_excess(400_000, BTC_FLOAT), -600_000);
     // No open sale: the market alone bounds the bid, 1% under it.
     let cfg = Config::default();
     let fees = Fees { btc: 2000, xbt: 2000 };
@@ -364,7 +365,7 @@ fn the_float_has_one_band_and_btc_beyond_it_is_bought_into_xbt_under_the_market(
     let per = q.amount_b as f64 / SATS as f64;
     assert!(per <= 0.0032 * 0.99 && per > 0.0032 * 0.98, "{per}");
     // Never below half the float: a bid that would take the wallet under it is not made.
-    let low = Stock { have: 1_200_000, target: BTC_FLOAT, committed: 0, floor: BTC_FLOAT / 2 };
+    let low = Stock { have: 700_000, target: BTC_FLOAT, committed: 0, floor: BTC_FLOAT / 2 };
     assert!(refill_quote(SATS, 0.0032, None, fees, low, &cfg).is_none());
     // A bot worth less than the float keeps most of itself in XBT all the same.
     let ((xbt_target, _), (btc_target, _)) = targets(5.0 * SATS as f64, 0.0033, &cfg);
@@ -383,4 +384,57 @@ fn a_new_listing_reserves_the_price_finally_chosen_when_it_gives_more() {
     assert_eq!(new_listing_gives(ordinary, Some(ordinary)), ordinary);
     assert_eq!(new_listing_gives(ordinary, None), ordinary);
     assert_eq!(new_listing_gives(ordinary, Some(290_000)), ordinary);
+}
+
+#[test]
+fn demand_adds_to_the_sell_margin_while_listings_sell_fast_and_fades_when_they_do_not() {
+    // Mike, 2026-12-06: "Demand-based sell price".
+    use lazswap_bot::price::{demand_markup, DEMAND_MOST, DEMAND_STEP};
+    let (now, cap, h) = (1_000_000u64, 12 * SATS, 3600u64);
+    // No sales, or none for a day: nothing added; the price is as it was.
+    assert_eq!(demand_markup(now, &[], cap), 0.0);
+    assert_eq!(demand_markup(now, &[(now - 25 * h, 3 * SATS)], cap), 0.0);
+    // One 1 XBT sale just now: half a percent; it fades to nothing over six hours.
+    assert_eq!(demand_markup(now, &[(now, SATS)], cap), 0.005);
+    assert_eq!(demand_markup(now, &[(now - 3 * h, SATS)], cap), 0.0025);
+    assert_eq!(demand_markup(now, &[(now - 6 * h, SATS)], cap), 0.0);
+    // A burst (5.5 XBT inside two hours, as on 2026-12-06): about 2%.
+    let burst = [(now - 2 * h, 2 * SATS), (now - h, 2 * SATS), (now - h / 2, 3 * SATS / 2)];
+    let m = demand_markup(now, &burst, cap);
+    assert!((0.0175..=0.0225).contains(&m), "{m}");
+    // The day's sales near the cap: the little that is left costs up to 2% more, from half the
+    // cap on, even with nothing sold in the last hours.
+    assert_eq!(demand_markup(now, &[(now - 10 * h, 6 * SATS)], cap), 0.0);
+    assert_eq!(demand_markup(now, &[(now - 10 * h, 9 * SATS)], cap), 0.01);
+    assert_eq!(demand_markup(now, &[(now - 10 * h, 12 * SATS)], cap), 0.02);
+    // Never more than the most, always a whole step, and a sale dated ahead of the clock counts for nothing.
+    let many: Vec<(u64, u64)> = (0..12).map(|i| (now - i * 600, SATS)).collect();
+    assert_eq!(demand_markup(now, &many, cap), DEMAND_MOST);
+    assert_eq!(demand_markup(now, &[(now + 10, 9 * SATS)], cap), 0.0);
+    for age in (0..7 * h).step_by(977) {
+        let m = demand_markup(now, &[(now - age, 3 * SATS), (now - age / 2, SATS / 2)], cap);
+        assert!(((m / DEMAND_STEP).round() * DEMAND_STEP - m).abs() < 1e-12 && (0.0..=DEMAND_MOST).contains(&m), "{m}");
+    }
+    // It raises a sell quote and nothing else: the same book, 2% more margin, a dearer listing.
+    let cfg = Config::default();
+    let dear = Config { spread: cfg.spread + 0.02, absorb_margin: cfg.absorb_margin + 0.02, ..cfg.clone() };
+    assert!(dear.spread > cfg.spread && dear.skew == cfg.skew && dear.max_impact == cfg.max_impact);
+}
+
+#[test]
+fn a_sell_listing_kept_out_by_the_bots_own_bids_alone_is_waited_for() {
+    // Mike, 2026-12-06: "Sell listings first on the cap". The day so far: 8 XBT paid; on the board
+    // a 0.5 XBT sell listing and buy bids of 0.5, 1 and 2 XBT; the cap is 12.
+    use lazswap_bot::price::sell_waits_for_bids;
+    let (cap, paid, bids) = (12 * SATS, 8 * SATS, 7 * SATS / 2);
+    let others = SATS / 2 + bids;
+    // A 1 XBT sell listing does not fit (8 + 4 + 1 > 12); without the bids it would: waited for.
+    assert!(sell_waits_for_bids(Side::SellXbt, SATS, paid, others, bids, 0, cap));
+    // With it waiting, the 1.5 XBT one fits too (8 + 0.5 + 1 + 1.5 = 11); the 2 XBT one would not
+    // fit even with every bid gone: it waits for the day to roll on, and takes no bid off.
+    assert!(sell_waits_for_bids(Side::SellXbt, 3 * SATS / 2, paid, others, bids, SATS, cap));
+    assert!(!sell_waits_for_bids(Side::SellXbt, 2 * SATS, paid, others, bids, 5 * SATS / 2, cap));
+    // No bids on the board: nothing to make room. A buy bid never waits this way.
+    assert!(!sell_waits_for_bids(Side::SellXbt, SATS, 11 * SATS + SATS / 2, SATS / 2, 0, 0, cap));
+    assert!(!sell_waits_for_bids(Side::BuyXbt, SATS, paid, others, bids, 0, cap));
 }
