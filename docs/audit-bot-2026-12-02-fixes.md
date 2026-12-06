@@ -850,3 +850,20 @@ Round 53's float (`1831a3d`, reverted in round 54) is back, changed to meet what
 | Server scaling | `store.count` (a `COUNT(*)`): the active-swap and unfunded checks no longer load documents. The Market view reads small `trade` records (amounts, direction, time) that the watchtower writes when a swap completes; swaps completed earlier are entered once (`backfillTrades`, flag `meta/trades-backfilled`) |
 
 Left as they are, by choice: a cap on unfunded listings per address prefix (the per-address listing limit and the bot's exemption already cover the case seen) and paging of the board (200 listings shown; today there are under ten).
+
+## Round 66 (2026-12-06): the first reviewer's catch-up on rounds 61 to 65
+
+The first reviewer was out of quota from round 61; rounds 61 to 65 went live on the second reviewer's GREEN (the owner's rule of 2026-12-06). Its catch-up passed round 61 and set four conditions on the rest. All four are fixed here.
+
+1. **A new slot reserved its ordinary quote, not the refill bid that replaced it** (rounds 62 to 64). The refill pays more SPM than the ordinary quote, so the slots after it and the takes counted too little as committed. The reservation is now made once the slot's price is settled, at the larger of the two (`price::new_listing_gives`).
+2. **The open position counted the exchange's batches, its price did not** (rounds 62 to 64). `position` now enters each batch as a deal at its own price (`rebalance::batch_deal`; `Rebalanced.btc`, or the batch's ledger entry for an older purchase), so the open amount and its price come from one list. When the deals do not cover the open amount, the refill buys back only the covered part and the float does not stand in for the rest. The reviewer's underflow in `open_price` does not occur: `xbt` never exceeds `open` and the loop ends when they are equal; a test now pins the partial case.
+   **The owner's decision, 2026-12-06 ("They are the float"):** the 7.1 XBT sold on the exchange from 30 November to 3 December, at about 0.00267, brought in the 0.02 SPM float the bot keeps. Those records (a sale without a recorded price) are left out of the position. Since round 63 the exchange only sells to undo the bot's own purchases, and those sales are recorded with their price.
+3. **A later hold by someone else shortened an earlier holder's grace** (round 62, server). The listing keeps `keep_until`, the latest end of an earlier holder's grace; it only moves later, and the seller cannot cancel before it.
+4. **A failed trade-record write left a completed swap out of the Market history for good** (round 65, server). The record is now written before the listing is closed; if the write fails the listing stays as it was and is tried again next run. The record is named by the listing and made once.
+
+Round 65's first condition (the losing swap's time) was already met by `626ec3e`.
+
+### Round 66b: the first reviewer's two conditions on round 66
+
+- **An open position with no priced deal undid "any amount".** `undo` gave its nothing-open answer whenever `open_price` found no deal, also with a position open (a batch whose price is unknown). It now gives size 0 then, on both sides.
+- **An exchange sale left its payment's mining fee out of its deal.** `Rebalanced.sold` is now all the XBT that left the wallet: sent, plus the payment's fee, less what came back (`rebalance::batch_sold`), as a swap's deal counts its lock fee.

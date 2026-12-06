@@ -973,15 +973,19 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
     }
     let mut absorb_drawn: HashMap<bool, u64> = HashMap::new();
     // What the refill bid may buy back: the XBT sold and still open, and what it was sold for.
-    let (sold_open, refill_sale) = match position(ctx) {
+    // `covered`: every XBT of the open amount has a sale of known price behind it. When some has
+    // not (a record is missing), nothing beyond the covered part is bought back: its price is
+    // unknown, and the float below does not stand in for it (review 62, Kimi).
+    let (sold_open, refill_sale, covered) = match position(ctx) {
         Ok((deals, net, _)) if net > 0 => {
             let sold: Vec<(u64, u64)> = deals.iter().filter(|d| d.1).map(|d| (d.2, d.3)).collect();
             match rebalance::open_price(&sold, net as u64) {
-                Some((xbt, btc)) if xbt > 0 => (xbt, Some(btc / xbt as f64)),
-                _ => (0, None),
+                Some((xbt, btc)) if xbt > 0 => (xbt, Some(btc / xbt as f64), xbt as i128 == net),
+                _ => (0, None, false),
             }
         }
-        _ => (0, None),
+        Ok(_) => (0, None, true),
+        Err(_) => (0, None, false),
     };
     // And the BTC held beyond the float (outside its band), as XBT at the mid: the bot keeps a
     // fixed BTC float and everything else as XBT, so that BTC is XBT to buy, whether or not an open
@@ -991,7 +995,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         let (_, (float, _)) = price::targets(total, b.mid, &cfg);
         (price::float_excess(held(&stock, Coin::Btc), float).max(0) as f64 / b.mid) as u64
     });
-    let mut refill_left = sold_open.max(over_float);
+    let mut refill_left = if covered { sold_open.max(over_float) } else { sold_open };
     for (slot_name, side, size) in ladder.clone() {
         let (cb, ca) = coin_of(side);
         // The deposit is the wallet of the coin given: never any other key. A slot's listing is
@@ -1060,10 +1064,9 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 *drawn += fresh.as_ref().map_or(size, |q| q.book_xbt);
             }
             // A new listing's draw on the giving wallet; a live one is already in `owed`.
-            if live.is_empty() {
-                // With its lock's mining fee, as `owed` counts it once it exists (review 15).
-                *absorb_drawn.get_mut(&(side == Side::SellXbt)).unwrap() += fresh.as_ref().map_or(if cb == Coin::Xbt { size } else { (size as f64 * b.mid) as u64 }, |q| q.amount_b) + ((if cb == Coin::Xbt { fees.xbt } else { fees.btc }) * price::VB_LOCK).div_ceil(1000);
-            }
+            // Counted once the slot's price is settled, below: the refill bid pays more than the
+            // ordinary quote it may replace (review 62, Kimi).
+            let fresh_gives = fresh.as_ref().map_or(if cb == Coin::Xbt { size } else { (size as f64 * b.mid) as u64 }, |q| q.amount_b);
             match fresh {
                 Ok(q) => {
                     let h = saved.history.entry(slot_name.clone()).or_default();
@@ -1104,6 +1107,12 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                         }
                     }
                 }
+            }
+            if live.is_empty() {
+                // With its lock's mining fee, as `owed` counts it once it exists (review 15). The
+                // larger of the ordinary quote and the price chosen: the slots after this one, and
+                // the takes, see all that this listing may pay.
+                *absorb_drawn.get_mut(&(side == Side::SellXbt)).unwrap() += price::new_listing_gives(fresh_gives, quote.as_ref().map(|q| q.amount_b)) + ((if cb == Coin::Xbt { fees.xbt } else { fees.btc }) * price::VB_LOCK).div_ceil(1000);
             }
         }
         // A side stopped by the open position's mark (above): no listing on it this round.
@@ -1493,13 +1502,28 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, cross: Option<f64>, 
 type Position = (Vec<buyer::Deal>, i128, (u64, u64));
 
 fn position(ctx: &Ctx) -> Result<Position, Error> {
-    let (deals, back) = buyer::deals(&ctx.bot.records()?, &ctx.bot.purchases()?);
+    let (mut deals, back) = buyer::deals(&ctx.bot.records()?, &ctx.bot.purchases()?);
     let mut net: i128 = deals.iter().map(|d| if d.1 { d.2 as i128 } else { -(d.2 as i128) }).sum();
+    // The batches on the exchange are deals too, each at its own price (rebalance::batch_deal). One
+    // whose price is not known still moves the open amount: that part then has no deal to answer
+    // for it, and whoever prices the position sees that it is not all covered.
     for k in ctx.store.keys("rebal-")? {
         if let Some(r) = ctx.store.get::<Rebalanced>(&k)? {
+            // The XBT sold on the exchange before the fixed float (30 November to 3 December 2026,
+            // about 7.1 XBT; the records without a price) built the BTC float the bot is meant to
+            // keep: they are no position to buy back (Mike, 2026-12-06: "They are the float").
+            // Since then the exchange only sells to undo the bot's own purchases, at their price.
+            if r.btc.is_none() && r.sold > 0 {
+                continue;
+            }
             net += r.sold as i128 - r.bought as i128;
+            let entry = if r.btc.is_none() { ctx.store.get::<Entry>(&format!("ledger-{k}"))?.map(|e| (-e.pnl_xbt, e.mid)) } else { None };
+            if let Some((sold, x, b)) = rebalance::batch_deal(r.sold, r.bought, r.btc, entry) {
+                deals.push((Some(if r.ended > 0 { r.ended } else { r.time }), sold, x, b));
+            }
         }
     }
+    deals.sort_by_key(|d| std::cmp::Reverse(d.0));
     Ok((deals, net, back))
 }
 
@@ -1523,6 +1547,10 @@ struct Rebalanced {
     bought: u64,
     #[serde(default)]
     sold: u64,
+    /// The BTC sats the sale brought in, or the purchase took, the payment's mining fee counted:
+    /// its price as a deal (review 62). Older records have none (see `rebalance::batch_deal`).
+    #[serde(default)]
+    btc: Option<u64>,
 }
 
 /// The rebalancer's hands: the wallet, the chains and the store.
@@ -1661,7 +1689,8 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
         ctx.store.put(&format!("rebal-{}", d.b.id), &Rebalanced { time: d.b.started, xbt: d.b.xbt_value, traded: Some(traded),
             share: Some(rebalance::traded_share(d.b.dir, d.b.sats, d.got_xbt, d.got_btc)), ended: t,
             bought: if d.b.dir == rebalance::Dir::BtcToXbt { d.got_xbt } else { 0 },
-            sold: if d.b.dir == rebalance::Dir::XbtToBtc && traded { d.b.sats.saturating_sub(d.got_xbt) } else { 0 } })?;
+            sold: if d.b.dir == rebalance::Dir::XbtToBtc { rebalance::batch_sold(d.b.sats, d.b.fee, d.got_xbt, traded) } else { 0 },
+            btc: traded.then(|| if d.b.dir == rebalance::Dir::XbtToBtc { d.got_btc } else { (d.b.sats + d.b.fee).saturating_sub(d.got_btc) }) })?;
         ctx.store.put(&format!("ledger-rebal-{}", d.b.id), &Entry { time: t, xbt: 0, pnl_xbt: -cost, mid: d.b.mid })?;
     }
     if let (rebalance::State::Hold { why, .. }, false) = (&next, was_held) {

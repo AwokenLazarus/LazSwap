@@ -573,3 +573,11 @@ pub fn worst_over(history: &mut Vec<(u64, u64)>, now: u64, fresh: &Quote, window
     }
     Some(q)
 }
+
+/// What a new listing is counted as giving from its wallet while the round's other listings and
+/// takes are priced: its ordinary quote, or the price finally chosen for it when that gives more
+/// (review 62, Kimi: the refill bid pays more than the ordinary quote it replaces, and the slots
+/// after it counted only the smaller).
+pub fn new_listing_gives(ordinary: u64, chosen: Option<u64>) -> u64 {
+    ordinary.max(chosen.unwrap_or(0))
+}

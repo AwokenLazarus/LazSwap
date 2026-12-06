@@ -682,3 +682,55 @@ fn with_a_btc_float_the_rebalancer_brings_btc_back_to_it() {
     assert_eq!(dir, Dir::XbtToBtc);
     assert!(sats >= SATS && sats <= ((1_600_000.0 / mid) as u64).max(SATS) + 1, "{sats}");
 }
+
+#[test]
+fn a_batch_on_the_exchange_is_a_deal_at_its_own_price_and_the_open_amount_is_priced_from_one_list() {
+    use lazswap_bot::rebalance::{batch_deal, open_price};
+    // Review 62 (Kimi, 2026-12-06). A recorded batch: what it brought in or took.
+    assert_eq!(batch_deal(100_000_000, 0, Some(300_000), None), Some((true, 100_000_000, 300_000)));
+    assert_eq!(batch_deal(0, 99_880_000, Some(340_000), Some((1, 0.5))), Some((false, 99_880_000, 340_000)));
+    // An older one, from its ledger entry: a sale brought (sold - cost) at the mid, a purchase took
+    // (bought + cost) at the mid.
+    assert_eq!(batch_deal(100_000_000, 0, None, Some((2_000_000, 0.003))), Some((true, 100_000_000, 294_000)));
+    assert_eq!(batch_deal(0, 100_000_000, None, Some((2_000_000, 0.003))), Some((false, 100_000_000, 306_000)));
+    // A cost above the sale (a batch that came home mostly untraded): a sale for nothing, never a negative.
+    assert_eq!(batch_deal(750_000, 0, None, Some((900_000, 0.003))), Some((true, 750_000, 0)));
+    // Nothing traded, or nothing known of its price: no deal.
+    assert_eq!(batch_deal(0, 0, Some(5), None), None);
+    assert_eq!(batch_deal(100_000_000, 0, None, None), None);
+    assert_eq!(batch_deal(100_000_000, 0, None, Some((0, f64::NAN))), None);
+
+    // A swap sale at 0.0035 fully bought back, then a sale on the exchange at 0.0030, newest first:
+    // the open 1 XBT is the exchange's, at its price, not the swap's.
+    let sales = [(100_000_000u64, 300_000u64), (100_000_000, 350_000)];
+    let (xbt, btc) = open_price(&sales, 100_000_000).unwrap();
+    assert_eq!((xbt, btc), (100_000_000, 300_000.0));
+    // More open than the deals account for: only what they cover is priced, and the caller sees
+    // that it is less than the open amount (no wrap, no panic).
+    let (xbt, btc) = open_price(&sales, 500_000_000).unwrap();
+    assert_eq!((xbt, btc), (200_000_000, 650_000.0));
+    assert!(open_price(&[], 100_000_000).is_none());
+}
+
+#[test]
+fn an_open_position_with_no_priced_deal_undoes_nothing_and_a_sale_counts_its_payment_fee() {
+    use lazswap_bot::price::Level;
+    use lazswap_bot::rebalance::{batch_deal, batch_sold, open_price};
+    // Review 66 (Kimi, 2026-12-06). Open, and no deal of known price: size 0 on either side.
+    let asks = [Level { price: MID * 1.001, qty: 10 * X }];
+    let bids = [Level { price: MID * 0.999, qty: 10 * X }];
+    assert_eq!(undo(MID, &[], X, &asks, true, 0.01, 0.03, &Cfg::default()).1, 0);
+    assert_eq!(undo(MID, &[], X, &bids, false, 0.01, 0.03, &Cfg::default()).1, 0);
+    // Nothing open: "any amount", which the caller turns into none on the exchange.
+    assert_eq!(undo(MID, &[], 0, &asks, true, 0.01, 0.03, &Cfg::default()).1, u64::MAX);
+    // A sale that traded in part: 1 XBT sent with a 2,000 sat fee, 0.4 came back, 0.0017 BTC came.
+    let sold = batch_sold(X, 2_000, 40_000_000, true);
+    assert_eq!(sold, 60_002_000, "the payment's fee is XBT given too");
+    assert_eq!(batch_sold(X, 2_000, 99_990_000, false), 0);
+    let (is_sale, x, b) = batch_deal(sold, 0, Some(170_000), None).unwrap();
+    assert!(is_sale);
+    // Its price as a deal is what came over all that left, fee included: a little lower, so a
+    // buy-back has the fee to recover too.
+    let (xbt, btc) = open_price(&[(x, b)], x).unwrap();
+    assert!(btc / (xbt as f64) < 170_000.0 / 60_000_000.0);
+}

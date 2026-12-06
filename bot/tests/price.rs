@@ -371,3 +371,16 @@ fn the_float_has_one_band_and_btc_beyond_it_is_bought_into_xbt_under_the_market(
     assert_eq!(btc_target, (5.0 * SATS as f64 * 0.0033 * FLOAT_MOST) as u64);
     assert!(xbt_target as f64 > 3.4 * SATS as f64);
 }
+
+#[test]
+fn a_new_listing_reserves_the_price_finally_chosen_when_it_gives_more() {
+    // Review 62 (Kimi, 2026-12-06): two buy slots; the first's refill bid pays more BTC than its
+    // ordinary quote, and the second must see all of it as committed.
+    use lazswap_bot::price::new_listing_gives;
+    let (ordinary, refill) = (300_000u64, 338_000u64);
+    assert_eq!(new_listing_gives(ordinary, Some(refill)), refill);
+    // The ordinary quote stands, or nothing was chosen (still warming up): the ordinary figure.
+    assert_eq!(new_listing_gives(ordinary, Some(ordinary)), ordinary);
+    assert_eq!(new_listing_gives(ordinary, None), ordinary);
+    assert_eq!(new_listing_gives(ordinary, Some(290_000)), ordinary);
+}

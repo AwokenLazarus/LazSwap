@@ -388,6 +388,39 @@ pub fn open_price(deals: &[(u64, u64)], open: u64) -> Option<(u64, f64)> {
     (xbt > 0).then_some((xbt, btc))
 }
 
+/// A finished batch as a deal of the bot's own (sold XBT?, XBT sats, BTC sats), so that the open
+/// position and its prices come from one list (review 62, Kimi: the batches moved the open amount
+/// while only the swaps gave its price, and a sale on the exchange was refilled at the price of
+/// some other sale). `btc` is what the batch records: the BTC it brought in (a sale) or took (a
+/// purchase), fees and all. A batch from before that was recorded is worked out from its ledger
+/// entry (its cost in sats of XBT, and the mid it was valued at): a sale brought `(sold - cost)`
+/// at the mid, less its payment's fee, which is not known and is left out (a little low, so the
+/// refill is the stricter for it); a purchase took `(bought + cost)` at the mid. None when
+/// nothing traded, or when neither is known: the open amount then has no price for that part and
+/// nothing is bought or sold against it.
+pub fn batch_deal(sold: u64, bought: u64, btc: Option<u64>, entry: Option<(i64, f64)>) -> Option<(bool, u64, u64)> {
+    let (is_sale, xbt) = if sold > 0 { (true, sold) } else { (false, bought) };
+    if xbt == 0 {
+        return None;
+    }
+    let btc = match (btc, entry) {
+        (Some(b), _) => b,
+        (None, Some((cost, mid))) if mid.is_finite() && mid > 0.0 => {
+            let x = if is_sale { xbt as f64 - cost as f64 } else { xbt as f64 + cost as f64 };
+            (x.max(0.0) * mid) as u64
+        }
+        _ => return None,
+    };
+    Some((is_sale, xbt, btc))
+}
+
+/// The XBT a finished sale on the exchange took from the wallet: what was sent with its payment's
+/// mining fee, less what came back unsold. The fee is part of what a buy-back must recover, as a
+/// swap's lock fee is part of its deal (review 66, Kimi). 0 for a batch that traded nothing.
+pub fn batch_sold(sats: u64, fee: u64, got_xbt: u64, traded: bool) -> u64 {
+    if traded { (sats + fee).saturating_sub(got_xbt) } else { 0 }
+}
+
 /// What the open position would lose if it were undone at `mid` now, in sats of XBT: XBT sold
 /// (`sold`) bought back dearer, or bought sold back cheaper. Zero when it would gain. This counts
 /// towards the loss pause (review 9b, B9-1).
@@ -409,7 +442,11 @@ pub fn open_loss(deals: &[(u64, u64)], open: u64, sold: bool, mid: f64) -> u64 {
 #[allow(clippy::too_many_arguments)]
 pub fn undo(mid: f64, deals: &[(u64, u64)], open: u64, levels: &[Level], buying: bool, keep: f64, band: f64, cfg: &Cfg) -> (f64, u64) {
     let near = if buying { mid * (1.0 + cfg.max_slip) } else { mid * (1.0 - cfg.max_slip) };
-    let Some((xbt, btc)) = open_price(deals, open) else { return (near, u64::MAX) };
+    let Some((xbt, btc)) = open_price(deals, open) else {
+        // A position open with no deal of known price behind it: nothing is undone, least of all
+        // at today's price (review 66, Kimi). Only with nothing open is the answer "any amount".
+        return (near, if open > 0 { 0 } else { u64::MAX });
+    };
     let target = btc / xbt as f64 * if buying { 1.0 - keep } else { 1.0 + keep };
     let edge = if buying { mid * (1.0 + band) } else { mid * (1.0 - band) };
     let (mut q, mut last) = (0f64, near);

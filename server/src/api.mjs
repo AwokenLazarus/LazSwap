@@ -325,7 +325,7 @@ async function cancel(env, id, token) {
   // Nor is a listing cancelled while its last holder may still take it: a buyer who paid and
   // whose hold ran out before the payment confirmed must not find the listing gone (first live
   // swap, 2026-12-04: the bot tried to reprice a held listing).
-  if (l.reserved_until && env.now() < l.reserved_until + graceOf(l)) throw new HttpError(409, "a buyer holds this listing, or held it moments ago");
+  if ((l.reserved_until && env.now() < l.reserved_until + graceOf(l)) || env.now() < (l.keep_until || 0)) throw new HttpError(409, "a buyer holds this listing, or held it moments ago");
   // Written only if the listing is still in the state it was read in: a hold that arrives
   // between the read and the write keeps the listing, and the seller is told to try again.
   await save(env, l, "cancelled", l.status);
@@ -363,6 +363,11 @@ async function reserve(env, id, body, ip) {
   if (t.n >= MAX_HOLDS_PER_TAKER) throw new HttpError(429, "you have held this listing as long as one buyer may");
   t.n++; t.last = now; h.n++;
   if (Object.keys(h.takers).length > 40) delete h.takers[Object.keys(h.takers)[0]];
+  // An earlier holder's grace outlives a hold by someone else (review 62, Kimi: a new hold made
+  // inside an earlier holder's long grace replaced it with its own short one, and the earlier
+  // buyer, who may take again once this hold runs out, could find the listing cancelled). The
+  // seller may not cancel before `keep_until`, which only ever moves later.
+  if (l.reserved_by && l.reserved_by !== who && l.reserved_until) l.keep_until = Math.max(l.keep_until || 0, l.reserved_until + graceOf(l));
   l.reserved_by = who;
   l.reserved_until = now + RESERVE_SECS;
   // The address's one place is taken before the listing is written, in one conditional write

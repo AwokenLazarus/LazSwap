@@ -2048,3 +2048,52 @@ test("a listing's proof signs its terms: posted under other terms it is refused,
   const { id } = await handle(env, "POST", "/api/listings", body, "t");
   assert.equal((await get(env, `/api/listings/${id}`)).proof_v, 2);
 });
+
+test("a completed swap whose trade record could not be written is tried again, and is not closed without it", async () => {
+  // Review 65 (Kimi, 2026-12-06): written after the listing was closed, one failed write left the
+  // swap out of the Market history for good.
+  const env = world();
+  const { id, seller } = await list(env);
+  const { taker, lockA, request } = await takeIt(env, id, seller.listing);
+  env.chains.btc.add(lockA.hex);
+  await post(env, `/api/listings/${id}/take`, request);
+  const visit = visitOf(seller, request.take, env.clock);
+  env.chains.xbt.add(visit.lock_b_tx.hex);
+  await post(env, `/api/listings/${id}/locked`, lockedBody(visit), SELLER_TOKEN);
+  const claim = swap({ op: "taker_claim", state: taker.state, locked: visit.locked, now: env.clock });
+  env.chains.xbt.add(claim.claim_b_tx.hex, { confirmations: 3 });
+  await watch(env);
+  confirm(env.chains.btc, swap({ op: "txid", tx: env.chains.btc.sent[0] }).txid, 2);
+  const claimDoc = env.store.claim.bind(env.store);
+  let failed = 0;
+  env.store.claim = async (kind, ...rest) => { if (kind === "trade" && !failed++) throw new Error("D1 is down"); return claimDoc(kind, ...rest); };
+  const report = await watch(env);
+  assert.equal(report.errors.length, 1);
+  assert.equal((await env.store.get("listing", id)).status, "locked", "still open: looked at again next run");
+  assert.equal(await env.store.get("trade", id), null);
+  await watch(env);
+  assert.equal((await env.store.get("listing", id)).outcome, "completed");
+  assert.ok(await env.store.get("trade", id));
+  assert.equal((await get(env, "/api/market")).swaps.length, 1);
+});
+
+test("a later hold by someone else does not shorten the earlier holder's grace before the seller may cancel", async () => {
+  // Review 62 (Kimi, 2026-12-06).
+  const { TAKE_GRACE, SHORT_GRACE, RESERVE_SECS } = await import("../src/api.mjs");
+  const env = world();
+  const { id } = await list(env, null, 21);
+  const hold = async (who, ip) => handle(env, "POST", `/api/listings/${id}/reserve`, { auth_hash: await sha(who) }, ip);
+  await hold("a", "1.1.1.1");
+  env.clock += 10 * 60;
+  const first = await hold("a", "1.1.1.1"); // extended: the long grace
+  const safe = first.reserved_until + TAKE_GRACE;
+  env.clock = first.reserved_until + 60; // the hold is over, its grace is not
+  const second = await hold("z", "3.3.3.3"); // a first hold: the short grace of its own
+  assert.ok(second.reserved_until + SHORT_GRACE < safe);
+  env.clock = second.reserved_until + SHORT_GRACE + 1;
+  await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409 && /holds this listing/.test(e.message), "the earlier buyer may still take");
+  env.clock = safe;
+  await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
+  assert.equal((await env.store.get("listing", id)).status, "cancelled");
+  assert.ok(RESERVE_SECS > 0);
+});

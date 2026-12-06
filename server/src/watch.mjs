@@ -99,10 +99,17 @@ export async function watch(env) {
     // one of the active places for good. By then both refund times are a week past and every
     // signed transaction has been sent many times over.
     if (!result && now > l.swap.refund_a_time + STALE_AFTER) { l.outcome = "ended unresolved"; result = "expired"; }
+    // A completed swap leaves its small record for the Market view (see api.mjs recordTrade). It is
+    // written before the listing is closed (review 65, Kimi: written after, one failed write left
+    // the swap out of the history for good, since a closed listing is not looked at again). The
+    // record is named by the listing and made once, so a run that fails here, or loses the write
+    // below, repeats it harmlessly: the listing stays as it was and is looked at again.
+    if (result === "done" && l.outcome === "completed") {
+      l.updated = now;
+      if (!(await guard(`trade ${l.id}`, async () => { await recordTrade(env, l); return true; }))) continue;
+    }
     if (result === "done") report.done++;
-    const wrote = await put(l, result || was, was);
-    // A completed swap leaves its small record for the Market view (see api.mjs recordTrade).
-    if (wrote && result === "done" && l.outcome === "completed") await guard(`trade ${l.id}`, () => recordTrade(env, l));
+    await put(l, result || was, was);
   }
 
   // Taken listings end when the seller has let the taker's lock run out. The taker's refund is
