@@ -31,6 +31,10 @@ export class MemoryStore {
     return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status))
       .sort((a, b) => b.updated - a.updated).slice(0, limit).map((d) => structuredClone(d));
   }
+  // How many documents of a kind have one of these statuses: no document is read.
+  async count(kind, statuses) {
+    return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status)).length;
+  }
   // The documents touched longest ago first: how the watchtower takes its turn through them.
   async oldest(kind, statuses, limit) {
     return [...this.docs.values()].filter((d) => d.kind === kind && statuses.includes(d.status)).sort((a, b) => a.updated - b.updated).slice(0, limit).map((d) => structuredClone(d));
@@ -82,6 +86,11 @@ export class D1Store {
     const roomArgs = cap ? [cap.kind, ...cap.statuses, cap.max] : [];
     const r = await this.db.prepare(`INSERT INTO docs (kind, id, status, updated, body) SELECT ?, ?, ?, ?, ? WHERE ${room} ON CONFLICT (kind, id) DO NOTHING`).bind(kind, id, status, doc.updated, body, ...roomArgs).run();
     return (r.meta?.changes ?? 0) > 0;
+  }
+  async count(kind, statuses) {
+    const marks = statuses.map(() => "?").join(",");
+    const row = await this.db.prepare(`SELECT COUNT(*) AS n FROM docs WHERE kind = ? AND status IN (${marks})`).bind(kind, ...statuses).first();
+    return Number(row?.n ?? 0);
   }
   async list(kind, statuses, limit = 200) {
     const marks = statuses.map(() => "?").join(",");

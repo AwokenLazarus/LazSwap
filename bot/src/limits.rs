@@ -79,16 +79,18 @@ pub fn allowed(xbt: u64, trades: &[Trade], stock: u64, since: u64, incidents: &[
 }
 
 /// How much of an open position counts toward the loss pause (Mike, 2026-12-05): only what the bot
-/// holds beyond its target of half the total value in each coin. Up to half in each coin is the
-/// inventory a market maker is meant to hold, and a price move on it is not a trading loss; beyond
-/// it the bot is betting, and that counts. `open` XBT sold (`sold`, so the bot is long BTC) or
-/// bought; `held` (XBT sats, BTC sats) as last read, or `None` before the first read (all counts).
+/// holds beyond its target in the coin it is long (`price::targets`: BTC the fixed float, XBT the
+/// rest). The target is the inventory the bot is meant to hold, and a price move on it is not a
+/// trading loss; beyond it the bot is betting, and that counts. `open` XBT sold (`sold`, so the bot
+/// is long BTC) or bought; `held` (XBT sats, BTC sats) as last read, or `None` (all counts).
 pub fn beyond_target(open: u64, sold: bool, held: Option<(u64, u64)>, mid: f64) -> u64 {
     let Some((xbt, btc)) = held else { return open };
     if !(mid.is_finite() && mid > 0.0) {
         return open;
     }
     let total = xbt as f64 + btc as f64 / mid;
-    let long = if sold { btc as f64 / mid } else { xbt as f64 };
-    open.min((long - total / 2.0).max(0.0) as u64)
+    let ((xbt_target, _), (btc_target, _)) = crate::price::targets(total, mid, &crate::price::Config::default());
+    // Long BTC: only outside the float's band, where the rebalancer and the refill bid act too.
+    let beyond = if sold { crate::price::float_excess(btc, btc_target).max(0) as f64 / mid } else { xbt as f64 - xbt_target as f64 };
+    open.min(beyond.max(0.0) as u64)
 }

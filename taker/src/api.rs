@@ -82,9 +82,10 @@ fn new_listing(req: &Value, terms: protocol2::Terms, seed: &[u8; 32], refund_b: 
     let seller = protocol2::Seller::new(terms.clone(), derive(seed, "ks"), script(req, "recv_a")?, refund_b.clone()).map_err(err)?;
     let deposit_script = sign::p2wpkh_script(&sign::pubkey(&deposit_key).map_err(err)?);
     let listing = seller.listing().map_err(err)?;
-    let (deposit_pubkey, deposit_proof) = protocol2::prove_listing(&listing, &deposit_key).map_err(err)?;
+    // The proof signs the terms too (its second form): good for this price only.
+    let (deposit_pubkey, deposit_proof) = protocol2::prove_listing_terms(&listing, &deposit_key, &terms).map_err(err)?;
     let state = SellerState { seller, deposit_key, chain_b: terms.chain_b, amount_b: terms.amount_b, fee_rate_b: terms.fee_rate_b, refund_b };
-    Ok(json!({"state": save(&state)?, "listing": listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "deposit_script": hex::encode(deposit_script.as_bytes()),
+    Ok(json!({"state": save(&state)?, "listing": listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "proof_v": 2, "deposit_script": hex::encode(deposit_script.as_bytes()),
         "deposit_address": address_of(&deposit_script, network(req)?)?, "deposit_sats": wallet::deposit_for(terms.amount_b, terms.fee_rate_b)}))
 }
 
@@ -229,7 +230,14 @@ fn dispatch2(op: &str, req: &Value) -> Option<Reply> {
             }
             // A listing's proof that its poster holds the deposit key.
             "listing_check" => {
-                let spk = protocol2::check_listing(&field(req, "listing")?, &fixed(req, "deposit_pubkey")?, &bytes(req, "deposit_proof")?).map_err(err)?;
+                // With `terms`: the second form, which signs them. Without: the first, for listings
+                // made before it.
+                let (listing, pubkey, proof) = (field(req, "listing")?, fixed(req, "deposit_pubkey")?, bytes(req, "deposit_proof")?);
+                let spk = match req.get("terms").filter(|t| !t.is_null()) {
+                    Some(_) => protocol2::check_listing_terms(&listing, &pubkey, &proof, &field(req, "terms")?),
+                    None => protocol2::check_listing(&listing, &pubkey, &proof),
+                }
+                .map_err(err)?;
                 Ok(json!({"deposit_script": hex::encode(spk.as_bytes())}))
             }
             // The public checks of a take and of a seller's visit, as the server runs them.

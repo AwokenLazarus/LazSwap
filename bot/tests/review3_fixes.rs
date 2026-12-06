@@ -79,3 +79,20 @@ fn a_lock_is_booked_at_the_market_of_its_moment_or_the_worst_since() {
     // Unknown lock time: the worst over every sample and now.
     assert_eq!(commit_mid(None, &samples, 0.0027, pnl), 0.0029);
 }
+
+#[test]
+fn a_sale_the_bot_was_never_paid_for_is_booked_as_all_it_gave() {
+    // Deep review, 2026-12-05 (the owner's pick, 2026-12-06): the buyer collected and took its own
+    // payment back; the record ends `Lost` and the ledger shows the whole of it.
+    use lazswap_bot::ledger::{end_pnl, End};
+    use lazswap_bot::seller::Phase;
+    use lazswap_taker::sign::Chain as Coin;
+    assert!(Phase::Lost.is_final());
+    let mid = 0.0033;
+    // Sold 1 XBT for 0.00346 BTC: booked at the lock as a gain of about 0.048 XBT less the lock fee.
+    let (amount_a, amount_b, lock_fee) = (346_000u64, 100_000_000i64, 400i64);
+    let commit = (amount_a as f64 / mid).round() as i64 - amount_b - lock_fee;
+    let end = end_pnl(commit, End::Lost { amount_a }, Coin::Btc, Coin::Xbt, mid);
+    // Booking and end together: everything given, and its fee, gone.
+    assert_eq!(commit + end, -amount_b - lock_fee);
+}

@@ -50,7 +50,7 @@ const SELLER_TOKEN = "s".repeat(40), TAKER_TOKEN = "t".repeat(40);
 // With `fund` the deposit is on chain and the watchtower has seen it: the listing is on the board.
 async function list(env, email = "seller@example.org", seed = 21, fund = true) {
   const seller = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-  const { id } = await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN), email });
+  const { id } = await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN), email });
   if (fund) {
     env.chains.xbt.coins.set(seller.deposit_address, [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats, confirmed: true }]);
     await watch(env);
@@ -69,7 +69,7 @@ async function takeIt(env, id, listing, seed = 22) {
 // A listing request with a deposit of its own (seed): one deposit backs one live listing.
 const listingBody = async (seed, t = terms) => {
   const s = swap({ op: "seller_new", terms: t, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-  return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, proof_v: s.proof_v, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
 };
 const visitOf = (seller, take, now) => swap({ op: "seller_lock", state: seller.state, take, utxos: [{ txid: "dd".repeat(32), vout: 1, value: seller.deposit_sats }], now });
 const lockedBody = (visit) => ({ locked: visit.locked, finisher: visit.finisher, refund_b_tx: visit.refund_b_tx.hex });
@@ -285,7 +285,7 @@ test("while LazSwap is not open only the operator starts anything; a lister must
   env.open = false;
   env.operatorHash = await sha("p".repeat(40));
   const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
-  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   const asOp = (path, body) => handle(env, "POST", path, body, "x", null, "p".repeat(40));
   await assert.rejects(handle(env, "POST", "/api/listings", good, "x"), (e) => e.status === 403);
   await assert.rejects(handle(env, "POST", "/api/listings", good, "x", null, "q".repeat(40)), (e) => e.status === 403);
@@ -304,11 +304,11 @@ test("while LazSwap is not open only the operator starts anything; a lister must
   env.open = true;
   const other = swap({ op: "seller_new", terms, seed: key(33), recv_a: addr(1).script, refund_b: addr(2).script });
   await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_pubkey: other.deposit_pubkey }, "y"), /listing/);
-  await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_proof: other.deposit_proof }, "y"), /listing/);
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...good, deposit_proof: other.deposit_proof, proof_v: other.proof_v }, "y"), /listing/);
   // The first listing's proof, posted again now that it has ended, is refused: a swap key lists once.
   await assert.rejects(handle(env, "POST", "/api/listings", good, "y"), (e) => e.status === 409 && /already backs listing/.test(e.message));
   const fresh = swap({ op: "seller_new", terms, seed: key(34), recv_a: addr(1).script, refund_b: addr(2).script });
-  const made = await handle(env, "POST", "/api/listings", { ...good, listing: fresh.listing, deposit_pubkey: fresh.deposit_pubkey, deposit_proof: fresh.deposit_proof, deposit_script: other.deposit_script }, "y");
+  const made = await handle(env, "POST", "/api/listings", { ...good, listing: fresh.listing, deposit_pubkey: fresh.deposit_pubkey, deposit_proof: fresh.deposit_proof, proof_v: fresh.proof_v, deposit_script: other.deposit_script }, "y");
   assert.equal((await get(env, `/api/listings/${made.id}`)).deposit_script, fresh.deposit_script, "the address is derived from the key, not taken from the request");
 });
 
@@ -374,7 +374,7 @@ test("takes and seller visits that do not check out never touch a listing", asyn
 test("bad requests are turned away", async () => {
   const env = world();
   const { id, seller } = await list(env, null);
-  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   const refuse = (change, pattern) => assert.rejects(handle(env, "POST", "/api/listings", { ...good, ...change }, "1.2.3.4"), pattern);
   await refuse({ terms: { ...terms, chain_b: "btc" } }, /pair/);
   await refuse({ terms: { ...terms, amount_a: 100 } }, /terms/);
@@ -432,7 +432,7 @@ test("listings nobody funds stay off the board, are few, and do not last", async
   const real = await list(env, null, 21);
   const post1 = async (n) => {
     const seller = swap({ op: "seller_new", terms, seed: (40_000 + n).toString(16).padStart(64, "0"), recv_a: addr(1).script, refund_b: addr(2).script });
-    return handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) }, `ip${n}`, null);
+    return handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) }, `ip${n}`, null);
   };
   for (let n = 0; n < MAX_UNFUNDED; n++) await post1(n);
   await assert.rejects(post1(MAX_UNFUNDED), (e) => e.status === 429 && /waiting for their deposit/.test(e.message));
@@ -707,7 +707,7 @@ test("holds: who may hold, how often, and when a hold ends", async () => {
 test("what a request must look like: hex, tokens, terms, paths", async () => {
   const env = world();
   const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
-  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   let n = 0;
   const refused = async (change, why) => assert.rejects(handle(env, "POST", "/api/listings", change(structuredClone(good)), ip(n++)), (e) => e.status === 400 && why.test(e.message), why.source);
   await refused((g) => { g.auth_hash = g.auth_hash.slice(2); return g; }, /auth_hash: 32 bytes/);
@@ -738,7 +738,7 @@ test("what a request must look like: hex, tokens, terms, paths", async () => {
   assert.equal(kept.status, "unfunded");
   // Both pairs are accepted.
   const other = swap({ op: "seller_new", terms: { ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 30_000 }, seed: key(22), recv_a: addr(1).script, refund_b: addr(2).script });
-  await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 30_000 }, listing: other.listing, deposit_pubkey: other.deposit_pubkey, deposit_proof: other.deposit_proof, deposit_sats: other.deposit_sats }, ip(n++));
+  await handle(env, "POST", "/api/listings", { ...good, terms: { ...terms, chain_a: "xbt", chain_b: "btc", amount_a: 9_000_000, amount_b: 30_000 }, listing: other.listing, deposit_pubkey: other.deposit_pubkey, deposit_proof: other.deposit_proof, proof_v: other.proof_v, deposit_sats: other.deposit_sats }, ip(n++));
 
   // A token is 32 to 128 characters; anything else is nobody.
   const id = made.id;
@@ -748,7 +748,7 @@ test("what a request must look like: hex, tokens, terms, paths", async () => {
   const long = "L".repeat(128), short = "S".repeat(32);
   for (const [token, seed] of [[long, 23], [short, 24]]) {
     const s = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-    const { id: mine } = await handle(env, "POST", "/api/listings", { ...good, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(token) }, ip(n++));
+    const { id: mine } = await handle(env, "POST", "/api/listings", { ...good, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, proof_v: s.proof_v, deposit_sats: s.deposit_sats, auth_hash: await sha(token) }, ip(n++));
     assert.deepEqual(await handle(env, "POST", `/api/listings/${mine}/cancel`, {}, "t", token), {});
   }
 
@@ -794,7 +794,7 @@ test("the board, the health report and the rate limits", async () => {
   await assert.rejects(handle(env2, "GET", "/api/listings", null, "reader"), (e) => e.status === 429);
   await handle(env2, "GET", "/api/listings", null, "another");
   const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
-  const body = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const body = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   for (let i = 0; i < 10; i++) await handle(env2, "POST", "/api/listings", await listingBody(220 + i), "lister");
   await assert.rejects(handle(env2, "POST", "/api/listings", await listingBody(230), "lister"), (e) => e.status === 429);
   for (let i = 0; i < 20; i++) await handle(env2, "POST", "/api/listings/000000000000000000/take", {}, "taker").catch((e) => assert.equal(e.status, 404));
@@ -1028,7 +1028,7 @@ test("a refund is kept only for a confirmed payment on a chain that can be read"
 test("misshapen requests are refused as bad requests, whatever their shape", async () => {
   const env = world();
   const seller = swap({ op: "seller_new", terms, seed: key(21), recv_a: addr(1).script, refund_b: addr(2).script });
-  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const good = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   let n = 0;
   const bad400 = async (body, why) => assert.rejects(handle(env, "POST", "/api/listings", body, `shape-${n++}`), (e) => { assert.equal(e instanceof HttpError && e.status, 400, `${why}: ${e.message}`); return true; });
   // Things that are not strings where hex is wanted. (A list of hex digits has a length too.)
@@ -1054,7 +1054,7 @@ test("misshapen requests are refused as bad requests, whatever their shape", asy
   const view = await get(env, `/api/listings/${exact.id}`);
   assert.equal(view.price, terms.amount_a / terms.amount_b);
   // Unfunded, it also says when it ends if nothing arrives (2026-12-05); nothing else is added.
-  assert.deepEqual(Object.keys(view).sort(), ["bot", "created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "status", "terms", "unfunded_ends", "updated"]);
+  assert.deepEqual(Object.keys(view).sort(), ["bot", "created", "deposit_proof", "deposit_pubkey", "deposit_sats", "deposit_script", "expires", "funded", "id", "listing", "price", "proof_v", "status", "terms", "unfunded_ends", "updated"]);
   assert.equal(view.unfunded_ends, view.created + 2 * 3600);
   assert.equal(view.expires - view.created, 30 * 24 * 3600);
 
@@ -1320,7 +1320,7 @@ test("while LazSwap is a beta a listing carries at most 0.03 SPM and 10 XBT", as
   env.now = () => env.clock;
   const try_ = async (t) => {
     const seller = swap({ op: "seller_new", terms: t, seed: key(41), recv_a: addr(1).script, refund_b: addr(2).script });
-    return post(env, "/api/listings", { terms: t, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) });
+    return post(env, "/api/listings", { terms: t, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) });
   };
   assert.ok((await try_({ ...terms, amount_a: 3_000_000, amount_b: 1_000_000_000 })).id, "exactly at both caps");
   await assert.rejects(try_({ ...terms, amount_a: 3_000_001 }), (e) => e.status === 400 && /0.03 SPM/.test(e.message));
@@ -1381,7 +1381,7 @@ test("one deposit backs one live listing at a time, even when two are made at on
   // fresh swap key, which takes the deposit's own key to sign (the page's resize does this).
   await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN);
   await assert.rejects(make("10.0.0.3"), (e) => e.status === 409 && /already backs listing/.test(e.message));
-  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, terms: { ...body.terms, amount_a: body.terms.amount_a + 1 }, auth_hash: await sha("thief") }, "10.0.0.5"), (e) => e.status === 409, "nor under other terms and another token");
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, terms: { ...body.terms, amount_a: body.terms.amount_a + 1 }, auth_hash: await sha("thief") }, "10.0.0.5"), (e) => e.status === 400 || e.status === 409, "nor under other terms and another token");
 });
 
 test("with as many swaps in flight as the watchtower is asked to carry, new holds and takes wait", async () => {
@@ -1492,7 +1492,7 @@ test("the operator's rights hold only for the pinned wallets: several listings o
     // The bot's wallet backs each listing under a fresh swap key (the same deposit key).
     const base = swap({ op: "seller_new", terms: { ...t, amount_b: 9_900_000 }, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
     const s = seed === 181 ? swap({ op: "seller_relist", state: base.state, terms: t, seed: (70_000 + n).toString(16).padStart(64, "0"), recv_a: addr(1).script }) : swap({ op: "seller_new", terms: t, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-    return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN + n), script: s.deposit_script };
+    return { terms: t, listing: s.listing, deposit_pubkey: s.deposit_pubkey, deposit_proof: s.deposit_proof, proof_v: s.proof_v, deposit_sats: s.deposit_sats, auth_hash: await sha(SELLER_TOKEN + n), script: s.deposit_script };
   };
   // Not pinned: the code gives nothing, neither several listings nor more than ten an hour.
   await handle(env, "POST", "/api/listings", await bodyFor(0), "u", null, OP);
@@ -1630,9 +1630,10 @@ test("the board labels the Lazarus bot's own listings and leaves every other lis
   const bot = swap({ op: "seller_new", terms, seed: key(31), recv_a: addr(1).script, refund_b: addr(2).script });
   env.operatorDeposits = [swap({ op: "address", address: bot.deposit_address, network: "main" }).script];
   env.operatorHash = await sha("p".repeat(40));
-  const botBody = { terms, listing: bot.listing, deposit_pubkey: bot.deposit_pubkey, deposit_proof: bot.deposit_proof, deposit_sats: bot.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  const botBody = { terms, listing: bot.listing, deposit_pubkey: bot.deposit_pubkey, deposit_proof: bot.deposit_proof, proof_v: bot.proof_v, deposit_sats: bot.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
   // Its proof, copied from the board, lists nothing without the bot's own code (deep review, 2026-12-05).
-  await assert.rejects(handle(env, "POST", "/api/listings", { ...botBody, terms: { ...terms, amount_a: terms.amount_a + 1 }, auth_hash: await sha("thief") }, "z"), (e) => e.status === 403);
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...botBody, terms: { ...terms, amount_a: terms.amount_a + 1 }, auth_hash: await sha("thief") }, "z"), (e) => e.status === 400 || e.status === 403); // the proof signs its terms: other terms fail it outright
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...botBody, auth_hash: await sha("thief") }, "z"), (e) => e.status === 403, "the same terms, without the bot's code");
   const { id: mine } = await handle(env, "POST", "/api/listings", botBody, "b", null, "p".repeat(40));
   env.chains.xbt.coins.set(bot.deposit_address, [{ txid: "ee".repeat(32), vout: 0, value: bot.deposit_sats, confirmed: true }]);
   await watch(env);
@@ -1654,6 +1655,12 @@ test("the market view shows price history and finished swaps as amounts and time
   const { id: back } = await list(env, null, 22);
   const l2 = await env.store.get("listing", back);
   await env.store.put("listing", back, "done", { ...l2, status: "done", outcome: "seller refunded", updated: 6000 }, [l2.status]);
+  // The Market view reads small trade records; swaps completed before those existed are entered
+  // once by the watchtower (deep review, 2026-12-05).
+  assert.equal((await get(env, "/api/market")).swaps.length, 0);
+  await env.store.delete("meta", "trades-backfilled"); // as on the first run after this change
+  await watch(env);
+  assert.deepEqual(Object.keys(await env.store.get("trade", id)).sort(), ["btc", "id", "kind", "sold", "status", "updated", "xbt"], "amounts and a time, nothing else");
   const m = await get(env, "/api/market");
   assert.deepEqual(m.prices.hours, [[1000, 0.0027], [4600, 0.0028]], "bad points are left out");
   assert.equal(m.swaps.length, 1);
@@ -1687,7 +1694,7 @@ test("a listing whose deposit is already confirmed goes on the board when it is 
   const env = world();
   const make = (seed) => {
     const seller = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-    return { seller, post: async () => (await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) })).id };
+    return { seller, post: async () => (await handle(env, "POST", "/api/listings", { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) })).id };
   };
   // Funded and confirmed before it is listed: open at once, no watchtower run.
   const a = make(51);
@@ -2025,4 +2032,19 @@ test("the grace after a hold: short if it could have been extended and was not, 
   assert.equal(graceOf(await env.store.get("listing", two.id)), TAKE_GRACE);
   // A listing held before the grace was recorded keeps the long one.
   assert.equal(graceOf({}), TAKE_GRACE);
+});
+
+test("a listing's proof signs its terms: posted under other terms it is refused, and the board says which form it is", async () => {
+  // Deep review, 2026-12-05 (the owner's pick, 2026-12-06).
+  const env = world();
+  const seller = swap({ op: "seller_new", terms, seed: key(93), recv_a: addr(1).script, refund_b: addr(2).script });
+  assert.equal(seller.proof_v, 2);
+  const body = { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: 2, deposit_sats: seller.deposit_sats, auth_hash: await sha(SELLER_TOKEN) };
+  for (const t of [{ ...terms, amount_a: terms.amount_a - 1000 }, { ...terms, amount_b: terms.amount_b + 1000 }, { ...terms, fee_rate_b: terms.fee_rate_b + 1 }]) {
+    await assert.rejects(handle(env, "POST", "/api/listings", { ...body, terms: t, deposit_sats: seller.deposit_sats + 2000 }, "t"), (e) => e.status === 400 && /^listing: /.test(e.message));
+  }
+  // Called a first-form proof, it is not one either.
+  await assert.rejects(handle(env, "POST", "/api/listings", { ...body, proof_v: 1 }, "t"), (e) => e.status === 400 && /^listing: /.test(e.message));
+  const { id } = await handle(env, "POST", "/api/listings", body, "t");
+  assert.equal((await get(env, `/api/listings/${id}`)).proof_v, 2);
 });

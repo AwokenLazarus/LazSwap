@@ -805,3 +805,48 @@ Round 60 at `5dd8a42`: both GREEN. Round 61 (the replay check) at `a782858`: the
 |---|---|
 | "Lots of XBT being taken from bot, do we have good plan to re-up while maintaining profit?" The bot had sold 3 XBT in a day at an average 0.003516 BTC/XBT with the market at 0.003208; the exchange's book held under 0.5 XBT near the market, and the bot's own bids stood about 5% under it, where nobody sells | **The refill bid.** `price::refill_quote`: for XBT sold and still open (`position`: net sold, and `rebalance::open_price` for what it was sold for), a buy slot bids 1% under the safer mid (`REFILL_UNDER_MID`) and never above 2% under the average price of those sales (`REFILL_UNDER_SALE`), if the BTC wallet can absorb it. Watched over the same 15-minute window as any quote, in its own record (`<slot>-refill`). It replaces the slot's ordinary quote only when it gives the seller more; slots are served in ladder order until the XBT sold is covered. Every XBT bought this way costs less than it was sold for: the round trip ends with more XBT |
 | The grace after a hold: 15 minutes | Server: `SHORT_GRACE` (15 min) after a hold that could have been extended and was not; `TAKE_GRACE` (45 min) after one that was extended, or that could not be because the listing's end was too near (its buyer may have paid). It sets how soon the seller may cancel and how soon the holder's address may hold another listing. What the last holder may do after the listing's own end is unchanged |
+## A fixed BTC float; everything else in XBT (Mike, 2026-12-05)
+
+Mike: "XBT bitcoin is the more valuable asset we need to hinge profitability questions around. maybe we should hold a fixed amount of SPM and the bot trades to maintain that fixed supply of SPM while increasing its supply of XBT?" Float chosen: 0.02 BTC (≈ 6 XBT at the day's price).
+
+| Part | Change |
+|---|---|
+| Targets | `price::BTC_FLOAT` 2,000,000 sats; `price::targets(total_xbt, mid, cfg)`: BTC aims at the float (never more than the whole) with a floor of half of it; XBT aims at the rest with a floor of `absorb_floor` (35%) of the total. No price: no targets. |
+| Pricing | `listing_quote`'s two `Stock`s (all coins and confirmed coins) take their target and floor from `targets`. `Stock.floor` is new: the least a wallet keeps after an absorbed swap; 0 keeps the old rule (`absorb_floor` of twice `target`), so every other caller and test is unchanged. |
+| Takes | `room` keeps each coin's floor (XBT 35% of the total, BTC half the float); `need` (rebalance takes) is the shortfall from each coin's target. |
+| Rebalancer | `rebalance::Cfg.btc_float` (default `None`: the share rule, as before); the live bot sets `Some(BTC_FLOAT)`. `plan` buys XBT with the BTC over the float when BTC is above 1.5× it, and sells XBT for the shortfall when BTC is under half of it; batch size, daily cap, free coins and the first-batch trial as before. |
+| Loss pause | `limits::beyond_target` counts what is held beyond the coin's target from `targets` (BTC over the float when long BTC; XBT over its target when long XBT). |
+| Tests | `the_btc_float_and_the_xbt_rest_are_the_targets_with_their_floors`; `the_loss_pause_counts_only_what_is_held_beyond_the_targets` (replaces the half-based test); `with_a_btc_float_the_rebalancer_brings_btc_back_to_it`. |
+
+Expected on deploy: the bot holds ~0.0488 BTC, 0.029 over the float. The rebalancer (after the board, `BoardFirst`) buys XBT with the excess in batches; rebalance takes of listings that sell XBT for BTC qualify (the bot is short of XBT against its target); its own buy listings stay priced at its usual margin.
+
+## Round 63: the fixed BTC float, under the owner's rule (Mike, 2026-12-06)
+
+Round 53's float (`1831a3d`, reverted in round 54) is back, changed to meet what both reviewers found in it and what the owner has decided since: "wait for price, take sellers' XBT listings if their margins are good ... find a way to not lose money on this", and "the prime goal of the bot is to earn more XBT".
+
+| Point | How it stands now |
+|---|---|
+| Targets | `price::targets`: BTC aims at the float (0.02), never more than `FLOAT_MOST` (30%) of the whole; XBT at the rest. Floors as in round 53 |
+| One band (review 53, second finding) | `price::float_excess(btc, float)`: zero between `FLOAT_BAND` (0.5 and 1.5 times the float), the difference outside it. `rebalance::plan` and `limits::beyond_target` both use it: the loss pause counts nothing where the rebalancer rests |
+| The exchange only undoes the bot's own deals, at no loss | In `rebalance_round`, `buy_most` is 0 with no XBT sold and open, `sell_most` 0 with none bought and open: no batch at the market's price for BTC that no sale accounts for. With a position open, `undo` is as before: only levels within the deals' own price |
+| "The batch never starts while the asks are above the sales" (review 53, first finding) | The owner's choice: it waits |
+| How BTC beyond the float becomes XBT | The refill bid (round 62) now covers the larger of the XBT sold and open and the BTC beyond the float's band (as XBT at the mid): 1% under the safer mid, and while a sale is open never above 2% under its price. Rebalancing takes of others' XBT listings, as before, when they beat the market and the cross price by 1% |
+| Comments that still said "half the total" | Corrected |
+
+## Round 64 (the owner's picks, 2026-12-06)
+
+| Asked | Change |
+|---|---|
+| "Stop selling only": the mark on the open position should not pause the whole bot | The open position's loss if undone now is no longer added to the day's losses. Past the limit (with the booked losses) it sets `side_stopped`: no new listing on the side that would add to the position (sells while XBT is sold and open), and a live one on that side comes off; the other side, the refill bid and the takes go on. Booked losses still pause the whole bot |
+| Seller-side loss booking | `seller::Phase::Lost` (final): in `Locked`, a claim seen, no payout in a block, and the buyer's own refund of lock A buried. `ledger::End::Lost { amount_a }`: what was owed never came. `buyer::deals` leaves the record out. `Error::Stop` raises the alert |
+| A tool for replayed coins | An alert (once a day for the same coins) when confirmed coins in the BTC wallet are also unspent on XBT and so left unused. `swapbot sweep-twins`: sweeps the XBT copies at the BTC wallet's address to the XBT wallet, signed the XBT way (not valid on the other chain), with the BTC wallet's key |
+| A larger buy slot | Not code: `ladder.json` on the bot's host gained a 2 XBT buy slot |
+
+## Round 65 (the owner's picks, 2026-12-06): a proof that signs the terms; server scaling
+
+| Asked | Change |
+|---|---|
+| A listing proof that signs the price | Engine: `prove_listing_terms` / `check_listing_terms`. The message is "LazSwap/listing/v2", the swap key, the receive script (with its length), the deposit key, both chains, both amounts and both fee rates. `seller_new` and `seller_relist` make it and say `proof_v: 2`; `listing_check` with `terms` checks it, without `terms` checks the first form. Server: `proof_v` posted with a listing picks the check, is kept and is shown. Page: a listing shown with `proof_v: 2` is checked against the very terms being taken; a proof of one form never passes as the other. Bot: makes the second form, and checks board listings by the form they show. Listings made before keep the first form until they end; a seller's new page signs only the second, so no first-form proof of its key exists to downgrade to. The once-only rule for a swap key stays. New wasm `689425d9…` |
+| Server scaling | `store.count` (a `COUNT(*)`): the active-swap and unfunded checks no longer load documents. The Market view reads small `trade` records (amounts, direction, time) that the watchtower writes when a swap completes; swaps completed earlier are entered once (`backfillTrades`, flag `meta/trades-backfilled`) |
+
+Left as they are, by choice: a cap on unfunded listings per address prefix (the per-address listing limit and the bot's exemption already cover the case seen) and paging of the board (200 listings shown; today there are under ten).

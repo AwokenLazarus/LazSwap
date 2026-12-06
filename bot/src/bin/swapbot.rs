@@ -428,6 +428,40 @@ fn main() {
                 Err(e) => eprintln!("{e}"),
             }
         }
+        // Coins at the BTC wallet's address that are also unspent on the XBT chain (they come from
+        // before the split, or from a payment someone copied there). The bot never spends such a
+        // coin on Bitcoin by itself: what it signs there could be copied onto XBT. This moves the
+        // XBT copies to the XBT wallet, signed the XBT way, which Bitcoin does not accept; after
+        // it the Bitcoin coins have no twin and are used again (deep review, 2026-12-05: a
+        // counterparty could freeze the bot's small BTC float this way, with only a log line).
+        Some("sweep-twins") => {
+            let _one = only_one();
+            let xbt = ctx.bot.chain(Coin::Xbt);
+            let twins: Coins = match xbt.utxos(&ctx.wallet_address(Coin::Btc)) {
+                Ok(us) => us.into_iter().filter(|u| u.confirmed && u.value >= wallet::DUST).collect(),
+                Err(e) => return eprintln!("the XBT chain cannot be read: {e}"),
+            };
+            if twins.is_empty() {
+                return println!("no coin at the BTC wallet's address is unspent on the XBT chain");
+            }
+            let total: u64 = twins.iter().map(|u| u.value).sum();
+            let dest = match ctx.bot.script(&ctx.wallet_address(Coin::Xbt)) {
+                Ok(d) => d,
+                Err(e) => return eprintln!("{e}"),
+            };
+            let rate = match xbt.fee_rate_own() {
+                Ok(r) => (r * 5 / 4).max(1000),
+                Err(e) => return eprintln!("no XBT fee rate: {e}"),
+            };
+            // The BTC wallet's key, on the XBT chain: the same address holds the copies there.
+            match wallet::sweep(Coin::Xbt, &ctx.key(Coin::Btc), &pick(&twins, u64::MAX, 20), dest, rate) {
+                Ok(tx) => {
+                    let sent = xbt.broadcast(&tx);
+                    println!("{} of {} coin(s) ({} sats of XBT at the address in all), to the XBT wallet: {} ({} explorers took it{})", twins.len().min(20), twins.len(), total, tx.compute_txid(), sent.accepted, sent.errors.first().map(|e| format!("; {e}")).unwrap_or_default());
+                }
+                Err(e) => eprintln!("cannot sweep: {e:?}"),
+            }
+        }
         Some("run") => {
             if operator.is_none() {
                 log("warning: no operator code in SWAPBOT_DIR/operator; re-listing is limited to 10 an hour");
@@ -443,7 +477,7 @@ fn main() {
                 std::thread::sleep(Duration::from_secs(LOOP_SECS));
             }
         }
-        _ => eprintln!("swapbot address | status | run [--dry] | send <xbt|btc> <address> <sats|all>"),
+        _ => eprintln!("swapbot address | status | run [--dry] | send <xbt|btc> <address> <sats|all> | sweep-twins"),
     }
 }
 
@@ -700,23 +734,30 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 }
             };
             let endk = format!("ledger-{}-end", r.id);
-            if !matches!(r.phase, Phase::Done | Phase::Refunded | Phase::Expired) || ctx.store.get::<Entry>(&endk)?.is_some() {
+            if !matches!(r.phase, Phase::Done | Phase::Refunded | Phase::Expired | Phase::Lost) || ctx.store.get::<Entry>(&endk)?.is_some() {
                 continue;
             }
             // The real fee of the transaction that ended it.
             let end = match r.phase {
                 Phase::Done => r.payout_txid.and_then(|id| ctx.bot.chain(ca).tx(&id).ok().flatten()).and_then(|s| ledger::tx_fee(r.terms.amount_a, &s.tx)).map(|f| End::Done { payout_fee: f }),
                 Phase::Refunded => r.refund_tx.as_ref().and_then(|tx| ledger::tx_fee(r.terms.amount_b, tx)).map(|f| End::Refunded { lock_fee, refund_fee: f }),
+                Phase::Lost => Some(End::Lost { amount_a: r.terms.amount_a }),
                 _ => r.void_confirmed.or_else(|| r.void_candidates().into_iter().find(|id| ctx.bot.chain(cb).tx(id).ok().flatten().is_some_and(|s| s.confirmations >= 2))).and_then(|id| if r.void_tx.as_ref().is_some_and(|v| v.compute_txid() == id) { r.void_tx.clone() } else { ctx.bot.chain(cb).tx(&id).ok().flatten().map(|s| s.tx) }).and_then(|tx| ledger::tx_fee(lock_in, &tx)).map(|f| End::Voided { void_fee: f }),
             };
             let Some(end) = end else {
                 log(format!("ledger {}: the {:?} transaction cannot be read yet; booking later", r.id, r.phase));
                 continue;
             };
-            let pnl = ledger::end_pnl(commit.pnl_xbt, end, ca, cb, b.mid);
+            // A lost sale (review 64): what was owed is taken back at the mid its booking counted it
+            // at, so the two entries together are exactly what was given and its lock's fee; and
+            // it is dated now, when it became known (a buyer's refund comes a day or two after the
+            // lock), so that the day's loss pause sees it.
+            let lost = r.phase == Phase::Lost;
+            let (end_mid, end_time) = if lost { (commit.mid, t) } else { (b.mid, commit.time) };
+            let pnl = ledger::end_pnl(commit.pnl_xbt, end, ca, cb, end_mid);
             log(format!("ledger {}: ended {:?}, {:+} sats of XBT", r.id, end, pnl));
             if !ctx.dry {
-                ctx.store.put(&endk, &Entry { time: commit.time, xbt: 0, pnl_xbt: pnl, mid: b.mid })?;
+                ctx.store.put(&endk, &Entry { time: end_time, xbt: 0, pnl_xbt: pnl, mid: end_mid })?;
             }
         }
     }
@@ -747,25 +788,38 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
     }
     // One trade per swap for the limits: its volume, and its net result so far.
     let mut by_swap: HashMap<String, limits::Trade> = HashMap::new();
+    let mut last_row: HashMap<String, u64> = HashMap::new();
     for k in ctx.store.keys("ledger-")? {
         if let Some(e) = ctx.store.get::<Entry>(&k)? {
             let id = k.trim_start_matches("ledger-").trim_end_matches("-end").to_string();
-            let tr = by_swap.entry(id).or_insert(limits::Trade { time: e.time, xbt: 0, pnl_xbt: 0 });
+            let tr = by_swap.entry(id.clone()).or_insert(limits::Trade { time: e.time, xbt: 0, pnl_xbt: 0 });
             tr.xbt += e.xbt;
             tr.pnl_xbt += e.pnl_xbt;
             tr.time = tr.time.min(e.time);
+            let last = last_row.entry(id).or_insert(e.time);
+            *last = (*last).max(e.time);
+        }
+    }
+    // A swap that ended in a loss counts at the time the loss became known, its latest row, not at
+    // its lock (review 65: a sale lost when the buyer's refund came, a day or two after the lock,
+    // fell outside the day the pause looks back over). Its volume stays with it; a swap that
+    // gained keeps its first time, as before.
+    for (id, tr) in by_swap.iter_mut() {
+        if tr.pnl_xbt < 0 {
+            tr.time = last_row.get(id).copied().unwrap_or(tr.time).max(tr.time);
         }
     }
     let lim = limits::Limits::default();
-    let mut trades: Vec<limits::Trade> = by_swap.into_values().collect();
+    let trades: Vec<limits::Trade> = by_swap.into_values().collect();
     // What the open position would lose if undone now counts too: a market that has moved past the
     // bot's sales is a loss before any refill books it (review 9b, B9-1).
+    let mut side_stopped: Option<Side> = None;
     if let Some((b, _)) = &book {
         let (deals, net, _) = position(ctx)?;
         let side = |sold: bool| deals.iter().filter(|d| d.1 == sold).map(|d| (d.2, d.3)).collect::<Vec<_>>();
         let sold = net > 0;
-        // Only what the bot holds beyond its target, half the total value in each coin, counts
-        // (Mike, 2026-12-05): up to half in each coin is the inventory a market maker is meant to
+        // Only what the bot holds beyond its targets counts (price::targets: the fixed BTC float,
+        // outside its band, and the rest in XBT): that is the inventory a market maker is meant to
         // hold, and a price move on it is not a trading loss. Before the first read, all of it.
         let held = saved.held.filter(|_| t.saturating_sub(saved.held_at) <= HELD_FRESH);
         let counted = limits::beyond_target(net.unsigned_abs() as u64, sold, held, b.mid);
@@ -774,7 +828,17 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             if gap * 4 > lim.loss_per_day {
                 log(format!("the open position ({} XBT {}) would lose {} XBT if undone now", coins(net.unsigned_abs() as u64), if sold { "sold" } else { "bought" }, coins(gap)));
             }
-            trades.push(limits::Trade { time: t, xbt: 0, pnl_xbt: -(gap as i64) });
+            // Not a booked loss, and under the no-loss rule never taken: it does not pause the bot
+            // (Mike, 2026-12-06: "stop selling only"). Past the limit it stops new listings on
+            // the side that would add to the position, so the bot gives up no more of that coin
+            // into the move; its other side, the refill bid and the takes, which undo the
+            // position, go on. Losses the ledger has booked still pause the whole bot, below.
+            let mut marked = trades.clone();
+            marked.push(limits::Trade { time: t, xbt: 0, pnl_xbt: -(gap as i64) });
+            if matches!(limits::allowed(0, &marked, u64::MAX, saved.started, &[], t, &lim), limits::Verdict::Pause(_)) {
+                side_stopped = Some(if sold { Side::SellXbt } else { Side::BuyXbt });
+                log(format!("the open position's loss if undone now ({} XBT) is past the day's limit: no new {} listings until it eases", coins(gap), if sold { "sell" } else { "buy" }));
+            }
         }
     }
     if let limits::Verdict::Pause(why) = limits::allowed(0, &trades, u64::MAX, saved.started, &[], t, &lim) {
@@ -848,6 +912,10 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 let (free, twinned): (Coins, Coins) = us.into_iter().filter(|u| u.confirmed && !taken_coins.contains(&(u.txid, u.vout))).partition(twin_free);
                 if c == Coin::Btc && twins.is_some() && !twinned.is_empty() {
                     log(format!("{} BTC coin(s) also unspent on the XBT chain are left alone (replay)", twinned.len()));
+                    // A person is told, once a day for the same coins: they are out of use until
+                    // their XBT copies are moved (`swapbot sweep-twins`).
+                    let sats: u64 = twinned.iter().map(|u| u.value).sum();
+                    alert(ctx, &format!("{} coin(s) in the bot's BTC wallet, {} sats, are also unspent on the XBT chain and are not being used (a payment made from them could be copied there). To free them: swapbot sweep-twins", twinned.len(), sats));
                 }
                 spare.insert(name(c), free);
                 read.insert(name(c), all);
@@ -905,7 +973,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
     }
     let mut absorb_drawn: HashMap<bool, u64> = HashMap::new();
     // What the refill bid may buy back: the XBT sold and still open, and what it was sold for.
-    let (mut refill_left, refill_sale) = match position(ctx) {
+    let (sold_open, refill_sale) = match position(ctx) {
         Ok((deals, net, _)) if net > 0 => {
             let sold: Vec<(u64, u64)> = deals.iter().filter(|d| d.1).map(|d| (d.2, d.3)).collect();
             match rebalance::open_price(&sold, net as u64) {
@@ -915,6 +983,15 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         }
         _ => (0, None),
     };
+    // And the BTC held beyond the float (outside its band), as XBT at the mid: the bot keeps a
+    // fixed BTC float and everything else as XBT, so that BTC is XBT to buy, whether or not an open
+    // sale accounts for it. While a sale is open its price still bounds every refill.
+    let over_float = book.as_ref().map_or(0, |(b, _)| {
+        let total = held(&stock, Coin::Xbt) as f64 + held(&stock, Coin::Btc) as f64 / b.mid;
+        let (_, (float, _)) = price::targets(total, b.mid, &cfg);
+        (price::float_excess(held(&stock, Coin::Btc), float).max(0) as f64 / b.mid) as u64
+    });
+    let mut refill_left = sold_open.max(over_float);
     for (slot_name, side, size) in ladder.clone() {
         let (cb, ca) = coin_of(side);
         // The deposit is the wallet of the coin given: never any other key. A slot's listing is
@@ -936,10 +1013,11 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         let mut quote: Option<Quote> = None;
         let mut why_not = stop_why.clone();
         if let (None, Some((b, assets)), Some(fees)) = (&stop_why, &book, fees) {
-            // Each wallet aims at half the total value (the rebalancer's target): quotes lean
-            // when a side is below it.
+            // Each wallet aims at its target (the rebalancer's): BTC the fixed float, XBT the rest
+            // (Mike, 2026-12-05). Quotes lean when a side is below it.
             let total_xbt = held(&stock, Coin::Xbt) as f64 + held(&stock, Coin::Btc) as f64 / b.mid;
-            let target = if cb == Coin::Xbt { (total_xbt / 2.0) as u64 } else { (total_xbt / 2.0 * b.mid) as u64 };
+            let ((xt, xf), (bt, bf)) = price::targets(total_xbt, b.mid, &cfg);
+            let (target, floor) = if cb == Coin::Xbt { (xt, xf) } else { (bt, bf) };
             // The listings of one side draw on the same exchange book: this one is priced off
             // what the ones before it in the ladder leave, and is not listed if that is not
             // enough within the band (what is listed is what the exchange can actually take).
@@ -971,8 +1049,9 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             let own = live.first().map_or(0, |r| buyer::listing_owes(r, &there));
             let committed = owed_of(&owed, cb).saturating_sub(own) + *absorb_drawn.entry(side == Side::SellXbt).or_insert(0u64);
             let firm_total = held(&firm, Coin::Xbt) as f64 + held(&firm, Coin::Btc) as f64 / b.mid;
-            let firm_target = if cb == Coin::Xbt { (firm_total / 2.0) as u64 } else { (firm_total / 2.0 * b.mid) as u64 };
-            let fresh = price::listing_quote_at(side, size, &left, safer_mid, assets, fees, Stock { have: held(&stock, cb), target, committed }, Stock { have: held(&firm, cb), target: firm_target, committed }, &cfg);
+            let ((fxt, fxf), (fbt, fbf)) = price::targets(firm_total, b.mid, &cfg);
+            let (firm_target, firm_floor) = if cb == Coin::Xbt { (fxt, fxf) } else { (fbt, fbf) };
+            let fresh = price::listing_quote_at(side, size, &left, safer_mid, assets, fees, Stock { have: held(&stock, cb), target, committed, floor }, Stock { have: held(&firm, cb), target: firm_target, committed, floor: firm_floor }, &cfg);
             // All that undoing it would take from the book, fees included (none if absorbed). A
             // live listing keeps at least its whole size counted, whatever its fresh quote: it may
             // have been listed off the book (review 14, R14-3).
@@ -1010,8 +1089,9 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             // record of its own, and the wallet must be able to absorb it. Beyond the XBT sold,
             // and whenever this cannot be priced, the slot's ordinary quote stands.
             if side == Side::BuyXbt && refill_left >= size {
-                if let Some(sale) = refill_sale {
-                    let firm_stock = Stock { have: held(&firm, cb), target: firm_target, committed };
+                {
+                    let sale = refill_sale;
+                    let firm_stock = Stock { have: held(&firm, cb), target: firm_target, committed, floor: firm_floor };
                     if let Some(mut rq) = price::refill_quote(size, safer_mid, sale, fees, firm_stock, &cfg) {
                         rq.mid = b.mid;
                         let h = saved.history.entry(format!("{slot_name}-refill")).or_default();
@@ -1025,6 +1105,11 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                     }
                 }
             }
+        }
+        // A side stopped by the open position's mark (above): no listing on it this round.
+        if side_stopped == Some(side) && quote.is_some() {
+            quote = None;
+            why_not = Some("the open position would lose more than the day's limit if undone now: no new listing on this side".into());
         }
         // Limits: the loss pause, the per-swap cap and stock share (limits.rs), and the day's
         // volume counted ahead.
@@ -1173,19 +1258,21 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             // What each wallet can still give and keep 35% of the total value, after everything
             // owed and the new listings of this round (review 14, R14-1).
             let total_xbt = held(&firm, Coin::Xbt) as f64 + held(&firm, Coin::Btc) as f64 / b.mid;
-            let floor = price::Config::default().absorb_floor;
+            // Each wallet keeps its floor (price::targets): XBT 35% of the total, BTC half the float.
+            let ((_, xbt_floor), (_, btc_floor)) = price::targets(total_xbt, b.mid, &price::Config::default());
             let room = |c: Coin, out: u64| {
-                let whole = if c == Coin::Xbt { total_xbt } else { total_xbt * b.mid };
-                (held(&firm, c).saturating_sub(owed_of(&owed, c)).saturating_sub(out) as f64 - whole * floor).max(0.0) as u64
+                let keep = if c == Coin::Xbt { xbt_floor } else { btc_floor };
+                held(&firm, c).saturating_sub(owed_of(&owed, c)).saturating_sub(out).saturating_sub(keep)
             };
             let room = (room(Coin::Xbt, absorb_drawn.get(&true).copied().unwrap_or(0)), room(Coin::Btc, absorb_drawn.get(&false).copied().unwrap_or(0)));
-            // How far each wallet is under half the total value, coins on their way back from the
-            // exchange counted as home (as the rebalancer counts them). Unknown: no rebalance takes.
+            // How far each wallet is under its target (BTC the fixed float, XBT the rest), coins on
+            // their way back from the exchange counted as home (as the rebalancer counts them).
+            // Unknown: no rebalance takes.
             let need = match position(ctx) {
                 Ok((_, _, back)) => {
                     let (x, btc) = (held(&firm, Coin::Xbt) + back.0, held(&firm, Coin::Btc) + back.1);
-                    let half = (x as f64 + btc as f64 / b.mid) / 2.0;
-                    ((half - x as f64).max(0.0) as u64, ((half * b.mid) - btc as f64).max(0.0) as u64)
+                    let ((xt, _), (bt, _)) = price::targets(x as f64 + btc as f64 / b.mid, b.mid, &price::Config::default());
+                    (xt.saturating_sub(x), bt.saturating_sub(btc))
                 }
                 Err(_) => (0, 0),
             };
@@ -1325,7 +1412,7 @@ fn take_one(ctx: &Ctx, takes: &[Purchase], b: &price::Book, cross: Option<f64>, 
         let xbt = if terms.chain_b == Coin::Xbt { terms.amount_b } else { terms.amount_a };
         // Would rebalance the bot, whatever stops it being taken this round (coins unconfirmed,
         // the 35% room, a limit): the rebalancer waits for it before using the exchange.
-        // A rebalance: it brings in the coin the bot is short of, ends nearer even than it started
+        // A rebalance: it brings in the coin the bot is short of, ends nearer its targets than it started
         // (less than twice the shortfall), and is still clearly better than the market (Mike,
         // 2026-12-05).
         let short_of = if terms.chain_b == Coin::Xbt { need.0 } else { need.1 };
@@ -1532,6 +1619,13 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
         let keep = |buying: bool| price::refill_keep(buying, b.mid, rc.min_batch, rc.trade_fee, assets, f, 0.0025).ok();
         let (cap, buy_most) = rebalance::undo(b.mid, &side(true), open_sold, &b.asks, true, keep(true)?, band, &rc);
         let (floor, sell_most) = rebalance::undo(b.mid, &side(false), open_bought, &b.bids, false, keep(false)?, band, &rc);
+        // On the exchange the bot only ever undoes its own deals, at no loss (Mike, 2026-12-06:
+        // "wait for price ... find a way to not lose money on this"; its goal is more XBT). With
+        // nothing open on a side there is nothing to undo, and no batch at the market's price:
+        // BTC beyond the float that no sale accounts for is turned into XBT by the refill bid on
+        // the board, under the market, or waits.
+        let buy_most = if open_sold == 0 { 0 } else { buy_most };
+        let sell_most = if open_bought == 0 { 0 } else { sell_most };
         let (bid, ask) = (b.bids.first()?.price, b.asks.first()?.price);
         let takes = b.bids.iter().filter(|l| l.price >= floor).map(|l| l.qty).sum();
         let gives = b.asks.iter().filter(|l| l.price <= cap).map(|l| l.qty).sum();
@@ -1546,7 +1640,8 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
         }
     }
     let was_held = matches!(state, rebalance::State::Hold { .. });
-    let mut cfg = rebalance::Cfg::default();
+    // The fixed BTC float (Mike, 2026-12-05): everything else is held as XBT.
+    let mut cfg = rebalance::Cfg { btc_float: Some(price::BTC_FLOAT), ..rebalance::Cfg::default() };
     for k in ctx.store.keys("rebal-")? {
         if let Some(r) = ctx.store.get::<Rebalanced>(&k)? {
             // Only a real trade lifts the trial: at least half of a trial batch (review 10b).

@@ -52,6 +52,10 @@ pub struct Cfg {
     pub target: f64,
     /// Rebalance when either wallet's share falls below this.
     pub low: f64,
+    /// A fixed BTC float instead of a share (Mike, 2026-12-05): BTC is brought back to it when it
+    /// is above 1.5 times it (buying XBT) or below half of it (selling XBT); `target` and `low` are
+    /// then unused. `None`: the share rule.
+    pub btc_float: Option<u64>,
     /// A batch moves at least and at most this much, in sats of XBT value. Small batches are
     /// eaten by the withdrawal fees; the pricing counts those fees against `min_batch`.
     pub min_batch: u64,
@@ -88,6 +92,7 @@ impl Default for Cfg {
         Cfg {
             target: 0.5,
             low: 0.35,
+            btc_float: None,
             min_batch: SATS,
             max_batch: 3 * SATS,
             per_day: 9 * SATS,
@@ -146,7 +151,14 @@ pub fn plan(w: Wallets, mid: f64, done_today: u64, cfg: &Cfg) -> Option<(Dir, u6
         return None;
     }
     let share_xbt = w.xbt as f64 / total;
-    let (dir, excess_xbt_value) = if share_xbt > 1.0 - cfg.low {
+    let (dir, excess_xbt_value) = if let Some(float) = cfg.btc_float {
+        // The float: the excess BTC bought into XBT, the shortfall sold out of XBT, in XBT value.
+        match crate::price::float_excess(w.btc, float) {
+            e if e > 0 => (Dir::BtcToXbt, e as f64 / mid),
+            e if e < 0 => (Dir::XbtToBtc, (-e) as f64 / mid),
+            _ => return None,
+        }
+    } else if share_xbt > 1.0 - cfg.low {
         (Dir::XbtToBtc, w.xbt as f64 - cfg.target * total)
     } else if share_xbt < cfg.low {
         (Dir::BtcToXbt, btc_as_xbt - (1.0 - cfg.target) * total)
@@ -254,7 +266,7 @@ pub enum State {
 impl State {
     /// Wallet coins a payment to the exchange spends: nothing else may use them.
     /// Whether all the bot's coins are in its wallets (no batch away at the exchange). The loss
-    /// pause counts only inventory beyond half in each coin when they are; while a batch is away
+    /// pause counts only inventory beyond each coin's target when they are; while a batch is away
     /// in any state, what it holds where cannot be counted exactly (an unconfirmed withdrawal is
     /// already in the wallet, coins can still be at the exchange, an order may be part filled), so
     /// the whole open position counts (reviews 48, 49, 50).

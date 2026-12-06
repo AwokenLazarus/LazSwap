@@ -42,7 +42,7 @@ fn spoofed_full_size_bids_make_the_bot_overpay_and_the_unhedged_refill_loses() {
     rows.extend(honest.bids.iter().map(|l| (l.price, l.qty as f64 / SATS as f64)));
     let spoofed = book(&rows);
     let cfg = Config::default();
-    let stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0 };
+    let stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0, floor: 0 };
     let before = quote(Side::BuyXbt, 2 * SATS, &honest, &assets(), FEES, stock, &cfg).unwrap();
     let after = quote(Side::BuyXbt, 2 * SATS, &spoofed, &assets(), FEES, stock, &cfg).unwrap();
     let own_fees = (FEES.btc * 350).div_ceil(1000);
@@ -75,7 +75,7 @@ fn h2_fix_a_spoof_that_is_not_kept_up_for_the_whole_window_never_reaches_a_listi
     rows.extend(honest.bids.iter().map(|l| (l.price, l.qty as f64 / SATS as f64)));
     let spoofed = book(&rows);
     let cfg = Config::default();
-    let stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0 };
+    let stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0, floor: 0 };
     let q = |b: &Book| quote(Side::BuyXbt, 2 * SATS, b, &assets(), FEES, stock, &cfg).unwrap();
     let (h, s) = (q(&honest), q(&spoofed));
     assert!(s.amount_b > h.amount_b);
@@ -112,7 +112,7 @@ fn m4_fix_a_small_payment_takes_only_the_coins_it_needs() {
 fn rounds_off_the_minute_still_finish_warming_up() {
     // Launch, 2026-12-03: rounds came every 93 s and the 15-minute warm-up never ended.
     let honest = book(&[(0.00278774, 0.0953), (0.00278010, 0.1281), (0.00276000, 0.3218), (0.00274049, 1.4718), (0.00272000, 4.0)]);
-    let stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0 };
+    let stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0, floor: 0 };
     let h = quote(Side::BuyXbt, 2 * SATS, &honest, &assets(), FEES, stock, &Config::default()).unwrap();
     let mut hist = Vec::new();
     let mut first = None;

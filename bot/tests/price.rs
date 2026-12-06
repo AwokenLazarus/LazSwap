@@ -19,7 +19,7 @@ fn assets() -> Assets {
     Assets { btc: asset("0.00005"), xbt: asset("0.0054") }
 }
 const FEES: Fees = Fees { btc: 4000, xbt: 2000 };
-const FULL: Stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0 };
+const FULL: Stock = Stock { have: 20 * SATS, target: 10 * SATS, committed: 0, floor: 0 };
 fn cfg() -> Config {
     Config::default()
 }
@@ -103,7 +103,7 @@ fn low_stock_makes_the_side_it_gives_dearer() {
     assert_eq!(skew(0, 10, &c), c.skew);
     let b = deep();
     let plenty = quote(Side::SellXbt, SATS, &b, &assets(), FEES, FULL, &c).unwrap();
-    let low = quote(Side::SellXbt, SATS, &b, &assets(), FEES, Stock { have: 2 * SATS, target: 10 * SATS, committed: 0 }, &c).unwrap();
+    let low = quote(Side::SellXbt, SATS, &b, &assets(), FEES, Stock { have: 2 * SATS, target: 10 * SATS, committed: 0, floor: 0 }, &c).unwrap();
     assert!(low.amount_a > plenty.amount_a);
 }
 
@@ -141,8 +141,8 @@ fn thin_asks() -> Book {
 /// Even wallets: 3 XBT and 3 XBT of BTC, seen from the side that gives.
 fn even(side: Side, mid: f64) -> Stock {
     match side {
-        Side::SellXbt => Stock { have: 3 * SATS, target: 3 * SATS, committed: 0 },
-        Side::BuyXbt => Stock { have: (3.0 * SATS as f64 * mid) as u64, target: (3.0 * SATS as f64 * mid) as u64, committed: 0 },
+        Side::SellXbt => Stock { have: 3 * SATS, target: 3 * SATS, committed: 0, floor: 0 },
+        Side::BuyXbt => Stock { have: (3.0 * SATS as f64 * mid) as u64, target: (3.0 * SATS as f64 * mid) as u64, committed: 0, floor: 0 },
     }
 }
 
@@ -166,7 +166,7 @@ fn a_swap_that_would_need_a_refill_is_not_absorbed() {
     let b = thin_bids();
     // The BTC side at 40% of the total: giving 0.5 XBT of BTC would leave it under 35%.
     let total = (6.0 * SATS as f64 * b.mid) as u64;
-    let low = Stock { have: total * 40 / 100, target: total / 2, committed: 0 };
+    let low = Stock { have: total * 40 / 100, target: total / 2, committed: 0, floor: 0 };
     assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, low, &cfg()).is_none());
     assert!(listing_quote(Side::BuyXbt, SATS / 2, &b, &assets(), FEES, low, low, &cfg()).is_err(), "the book rule stays");
     // Listings before it on the same side count. Even wallets of 3 and 3: the 35% floor leaves
@@ -176,7 +176,7 @@ fn a_swap_that_would_need_a_refill_is_not_absorbed() {
     assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, Stock { committed: first.amount_b, ..s }, &cfg()).is_none());
     assert!(absorbed(Side::BuyXbt, SATS / 3, b.mid, FEES, Stock { committed: first.amount_b, ..s }, &cfg()).is_some(), "0.33 more still fits");
     // The buyer's own check passes no target: never absorbed.
-    assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, Stock { have: 1, target: 0, committed: 0 }, &cfg()).is_none());
+    assert!(absorbed(Side::BuyXbt, SATS / 2, b.mid, FEES, Stock { have: 1, target: 0, committed: 0, floor: 0 }, &cfg()).is_none());
 }
 
 #[test]
@@ -233,22 +233,40 @@ fn rebalance_cfg() -> lazswap_bot::rebalance::Cfg {
 }
 
 #[test]
-fn the_loss_pause_counts_only_what_is_held_beyond_half_in_each_coin() {
+fn the_loss_pause_counts_only_what_is_held_beyond_the_targets() {
     use lazswap_bot::limits::beyond_target;
     let mid = 0.003;
-    // 2026-12-05: 9.14 XBT sold, but the bot holds 24 XBT and 0.024 BTC (8 XBT of value): it is
-    // short of its BTC target, so none of the open position counts.
-    assert_eq!(beyond_target(914_325_499, true, Some((24 * SATS, 2_400_000)), mid), 0);
-    // Long BTC beyond half: only the excess counts, never more than the position.
-    let held = Some((5 * SATS, 4_500_000)); // 5 XBT and 15 XBT of BTC: 20 in all, 5 over half
-    assert!(beyond_target(9 * SATS, true, held, mid).abs_diff(5 * SATS) <= 1, "the excess, not the position");
-    assert_eq!(beyond_target(3 * SATS, true, held, mid), 3 * SATS);
-    // Bought XBT: the XBT side beyond half counts (15 XBT and 5 XBT of BTC: 5 over half).
-    assert_eq!(beyond_target(4 * SATS, false, Some((15 * SATS, 1_500_000)), mid), 4 * SATS);
-    assert!(beyond_target(9 * SATS, false, Some((15 * SATS, 1_500_000)), mid).abs_diff(5 * SATS) <= 1);
+    // Long BTC: the BTC above the 0.02 float counts once it is outside the float's band (over
+    // 0.03), where the rebalancer and the refill bid act too. 0.036 BTC is 0.016 over: 5.333 XBT.
+    let c = beyond_target(914_325_499, true, Some((24 * SATS, 3_600_000)), mid);
+    assert!(c.abs_diff(533_333_333) <= 1, "{c}");
+    // Inside the band (0.024), at the float or under it: none of it.
+    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 2_400_000)), mid), 0);
+    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, BTC_FLOAT)), mid), 0);
+    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 1_000_000)), mid), 0);
+    // Never more than the position itself.
+    assert_eq!(beyond_target(SATS, true, Some((5 * SATS, 4_500_000)), mid), SATS);
+    // Long XBT: XBT above its target (the total less the float) counts; 30 XBT and no BTC is 6.67 over.
+    let x = beyond_target(9 * SATS, false, Some((30 * SATS, 0)), mid);
+    assert!(x.abs_diff(666_666_667) <= 1, "{x}");
     // Not yet read, or no price: all of it, as before.
     assert_eq!(beyond_target(9 * SATS, true, None, mid), 9 * SATS);
-    assert_eq!(beyond_target(9 * SATS, true, held, 0.0), 9 * SATS);
+    assert_eq!(beyond_target(9 * SATS, true, Some((24 * SATS, 2_400_000)), 0.0), 9 * SATS);
+}
+
+#[test]
+fn the_btc_float_and_the_xbt_rest_are_the_targets_with_their_floors() {
+    let cfg = Config::default();
+    // 32 XBT of value at 0.003: BTC aims at the 0.02 float (6.67 XBT) and keeps 0.01; XBT aims at the rest.
+    let ((xt, xf), (bt, bf)) = targets(32.0 * SATS as f64, 0.003, &cfg);
+    assert_eq!((bt, bf), (BTC_FLOAT, BTC_FLOAT / 2));
+    assert!(xt.abs_diff(32 * SATS - 666_666_667) <= 1);
+    assert_eq!(xf, (32.0 * SATS as f64 * cfg.absorb_floor) as u64);
+    // Less than the float in all: BTC aims at three tenths of the whole, XBT at the rest.
+    let ((xt, _), (bt, _)) = targets(5.0 * SATS as f64, 0.003, &cfg);
+    assert_eq!((xt, bt), (350_000_000, 450_000));
+    // No price: no targets.
+    assert_eq!(targets(32.0 * SATS as f64, 0.0, &cfg), ((0, 0), (0, 0)));
 }
 
 #[test]
@@ -266,7 +284,7 @@ fn a_slot_without_a_quote_keeps_its_price_record_and_lists_at_once_when_the_coin
         t += 90;
     }
     // The coins are back: an absorbed quote, and no new wait.
-    let stock = Stock { have: 10 * SATS, target: 10 * SATS, committed: 0 };
+    let stock = Stock { have: 10 * SATS, target: 10 * SATS, committed: 0, floor: 0 };
     let q = absorbed(Side::SellXbt, size, mid, fees, stock, &cfg).unwrap();
     let listed = worst_over(&mut h, t, &q, window, window).expect("the window was watched throughout");
     // Never cheaper for the taker than the real quote: the samples carry the full skew.
@@ -274,7 +292,7 @@ fn a_slot_without_a_quote_keeps_its_price_record_and_lists_at_once_when_the_coin
     assert!((listed.amount_a as f64) <= q.amount_a as f64 * (1.0 + cfg.skew + 0.001));
     // Buying: the sample is the least the bot would give.
     let s = watch_sample(Side::BuyXbt, size, mid, fees, &cfg).unwrap();
-    let qb = absorbed(Side::BuyXbt, size, mid, fees, Stock { have: 10_000_000, target: 3_000_000, committed: 0 }, &cfg).unwrap();
+    let qb = absorbed(Side::BuyXbt, size, mid, fees, Stock { have: 10_000_000, target: 3_000_000, committed: 0, floor: 0 }, &cfg).unwrap();
     assert!(s <= qb.amount_b);
     // A real gap (no price at all for over five minutes) still starts the window again.
     let mut g = vec![(1_000_000u64, 1u64)];
@@ -299,7 +317,7 @@ fn the_safer_mid_prices_the_absorbed_quote_only_and_the_book_quote_keeps_its_own
         // The book-backed quote is not touched by it: the same answer (here: none, the book is
         // thin) whatever the safer mid, because its band is measured from the book's own mid.
         assert!(quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), &cfg()).is_err());
-        let none = Stock { have: 0, target: 1, committed: 0 };
+        let none = Stock { have: 0, target: 1, committed: 0, floor: 0 };
         assert!(listing_quote_at(side, SATS / 2, &b, safer, &assets(), FEES, even(side, b.mid), none, &cfg()).is_err(), "{side:?}: not absorbed, and the book alone still cannot");
     }
 }
@@ -310,22 +328,46 @@ fn the_refill_bid_buys_back_near_the_market_and_always_for_less_than_the_xbt_was
     use lazswap_bot::price::refill_quote;
     let cfg = Config::default();
     let fees = Fees { btc: 2000, xbt: 2000 };
-    let firm = Stock { have: 5_000_000, target: 2_500_000, committed: 0 };
+    let firm = Stock { have: 5_000_000, target: 2_500_000, committed: 0, floor: 0 };
     let size = SATS;
     // The live case: sold at 0.003516, the market at 0.003208.
-    let q = refill_quote(size, 0.003208, 0.003516, fees, firm, &cfg).unwrap();
+    let q = refill_quote(size, 0.003208, Some(0.003516), fees, firm, &cfg).unwrap();
     let paid_per_xbt = q.amount_b as f64 / size as f64;
     assert!(paid_per_xbt <= 0.003208 * 0.99, "at least 1% under the market: {paid_per_xbt}");
     assert!(paid_per_xbt > 0.003208 * 0.98, "and near it, not at the full margin");
     // The SPM received for one XBT buys back more than one XBT.
     assert!(0.003516 / paid_per_xbt > 1.09);
     // The market above the sales: bound by the sales, never by the market. Still a gain in XBT.
-    let q = refill_quote(size, 0.0040, 0.003516, fees, firm, &cfg).unwrap();
+    let q = refill_quote(size, 0.0040, Some(0.003516), fees, firm, &cfg).unwrap();
     assert!(q.amount_b as f64 / size as f64 <= 0.003516 * 0.98);
     // Better for a seller than the ordinary absorbed bid at the same mid, which keeps 4%.
     let ordinary = absorbed(Side::BuyXbt, size, 0.003208, fees, firm, &cfg).unwrap();
-    assert!(refill_quote(size, 0.003208, 0.003516, fees, firm, &cfg).unwrap().amount_b > ordinary.amount_b);
+    assert!(refill_quote(size, 0.003208, Some(0.003516), fees, firm, &cfg).unwrap().amount_b > ordinary.amount_b);
     // No sale price, or a BTC wallet that cannot absorb it: no refill bid.
-    assert!(refill_quote(size, 0.003208, 0.0, fees, firm, &cfg).is_none());
-    assert!(refill_quote(size, 0.003208, 0.003516, fees, Stock { have: 100_000, target: 2_500_000, committed: 0 }, &cfg).is_none());
+    assert!(refill_quote(size, 0.003208, Some(0.0), fees, firm, &cfg).is_none());
+    assert!(refill_quote(size, 0.003208, Some(0.003516), fees, Stock { have: 100_000, target: 2_500_000, committed: 0, floor: 0 }, &cfg).is_none());
+}
+
+#[test]
+fn the_float_has_one_band_and_btc_beyond_it_is_bought_into_xbt_under_the_market() {
+    // Mike, 2026-12-05/06: a fixed 0.02 BTC float, everything else XBT; never at a loss.
+    use lazswap_bot::price::{float_excess, refill_quote, targets, BTC_FLOAT, FLOAT_MOST};
+    assert_eq!(float_excess(2_900_000, BTC_FLOAT), 0, "inside the band");
+    assert_eq!(float_excess(1_100_000, BTC_FLOAT), 0);
+    assert_eq!(float_excess(5_400_000, BTC_FLOAT), 3_400_000);
+    assert_eq!(float_excess(900_000, BTC_FLOAT), -1_100_000);
+    // No open sale: the market alone bounds the bid, 1% under it.
+    let cfg = Config::default();
+    let fees = Fees { btc: 2000, xbt: 2000 };
+    let firm = Stock { have: 5_400_000, target: BTC_FLOAT, committed: 0, floor: BTC_FLOAT / 2 };
+    let q = refill_quote(SATS, 0.0032, None, fees, firm, &cfg).unwrap();
+    let per = q.amount_b as f64 / SATS as f64;
+    assert!(per <= 0.0032 * 0.99 && per > 0.0032 * 0.98, "{per}");
+    // Never below half the float: a bid that would take the wallet under it is not made.
+    let low = Stock { have: 1_200_000, target: BTC_FLOAT, committed: 0, floor: BTC_FLOAT / 2 };
+    assert!(refill_quote(SATS, 0.0032, None, fees, low, &cfg).is_none());
+    // A bot worth less than the float keeps most of itself in XBT all the same.
+    let ((xbt_target, _), (btc_target, _)) = targets(5.0 * SATS as f64, 0.0033, &cfg);
+    assert_eq!(btc_target, (5.0 * SATS as f64 * 0.0033 * FLOAT_MOST) as u64);
+    assert!(xbt_target as f64 > 3.4 * SATS as f64);
 }

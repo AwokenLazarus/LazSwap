@@ -142,11 +142,14 @@ pub enum Phase {
     Refunded,
     Cancelled,
     Expired,
+    /// The buyer collected the bot's coins and took its own payment back as well: the end, and a
+    /// loss in the ledger (deep review, 2026-12-05: such a record stayed `Locked` for good).
+    Lost,
 }
 
 impl Phase {
     pub fn is_final(self) -> bool {
-        matches!(self, Phase::Done | Phase::Refunded | Phase::Cancelled | Phase::Expired)
+        matches!(self, Phase::Done | Phase::Refunded | Phase::Cancelled | Phase::Expired | Phase::Lost)
     }
 }
 
@@ -471,7 +474,7 @@ impl<'a> Bot<'a> {
         self.check_fees(&terms).map_err(Error::Retry)?;
         let seller = Seller::new(terms.clone(), random32(), self.script(receive).map_err(Error::Stop)?, self.script(refund).map_err(Error::Stop)?).map_err(|e| Error::Stop(format!("{e:?}")))?;
         let listing = seller.listing().map_err(|e| Error::Stop(format!("{e:?}")))?;
-        let (deposit_pubkey, deposit_proof) = protocol2::prove_listing(&listing, &deposit_key).map_err(|e| Error::Stop(format!("{e:?}")))?;
+        let (deposit_pubkey, deposit_proof) = protocol2::prove_listing_terms(&listing, &deposit_key, &terms).map_err(|e| Error::Stop(format!("{e:?}")))?;
         let deposit_script = sign::p2wpkh_script(&deposit_pubkey);
         let deposit_sats = wallet::deposit_for(amount_b, terms.fee_rate_b);
         let token = hex::encode(random32());
@@ -533,7 +536,7 @@ impl<'a> Bot<'a> {
             }
             Ok(())
         };
-        let mut body = json!({"terms": rec.terms, "listing": rec.listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "deposit_sats": deposit_sats, "auth_hash": sha256hex(&rec.token)});
+        let mut body = json!({"terms": rec.terms, "listing": rec.listing, "deposit_pubkey": hex::encode(deposit_pubkey), "deposit_proof": hex::encode(deposit_proof), "proof_v": 2, "deposit_sats": deposit_sats, "auth_hash": sha256hex(&rec.token)});
         if let Some(t) = ttl {
             body["ttl"] = json!(t);
         }
@@ -917,6 +920,21 @@ impl<'a> Bot<'a> {
                 rec.payout_txid = Some(paid.txid);
                 if paid.confirmations >= SETTLED {
                     return self.note(rec, Some(Phase::Done), "Done: the bot has been paid.");
+                }
+                // No payout in a block. If the buyer's own refund of its payment is buried, the
+                // payout never can be: the buyer has both coins. The end, booked as a loss, and a
+                // person is told.
+                if paid.confirmations == 0 {
+                    if let Some(seen) = rec.lock_a_txid.and_then(|id| a.tx(&id).ok().flatten()) {
+                        let spk = f.lock_a_script.to_p2wsh();
+                        if let Some(vout) = seen.tx.output.iter().position(|o| o.script_pubkey == spk) {
+                            let lock_a = Lock { tx: seen.tx.clone(), vout: vout as u32, address: self.address(&spk)?, script: f.lock_a_script.clone(), kt: f.kt, ks: f.ks, owner: f.kt };
+                            if a.lock_spends(&lock_a).refund.is_some_and(|r| r.confirmations >= SETTLED) {
+                                self.note(rec, Some(Phase::Lost), "Lost: the buyer collected the bot's coins and took its own payment back.")?;
+                                return Err(Error::Stop(format!("listing {}: the buyer collected {} sats of {:?} and refunded its own payment; nothing was paid. Booked as a loss", rec.id, rec.terms.amount_b, rec.terms.chain_b)));
+                            }
+                        }
+                    }
                 }
                 return self.note(rec, None, format!("The buyer has collected; the bot's payment is on its way ({} of {SETTLED} confirmations).", paid.confirmations));
             }

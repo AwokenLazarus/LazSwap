@@ -2264,3 +2264,17 @@ test("the void spends only the lock's own coins: with the lock confirmed and wro
   assert.equal(s.phase, "locked");
   assert.match(s.note, /refund/i);
 });
+
+test("a board that shows other terms than the seller signed is refused before anything is paid", async () => {
+  // Deep review, 2026-12-05 (the owner's pick, 2026-12-06): the listing's proof signs its terms.
+  const w = world();
+  const x = await start(w, "xbt");
+  assert.equal(x.listing.proof_v, 2);
+  const cheaper = { ...x.listing, terms: { ...x.listing.terms, amount_a: x.listing.terms.amount_a - 5_000 } };
+  await assert.rejects(x.taker.take(cheaper, { receive: x.takerGets, refund: x.takerRefund }), /signature on these terms|listing/);
+  // Nor does calling it a first-form proof help: it is not one.
+  await assert.rejects(x.taker.take({ ...cheaper, proof_v: 1 }, { receive: x.takerGets, refund: x.takerRefund }), /signature|listing/);
+  // As signed, it is taken.
+  const t = await x.taker.take(x.listing, { receive: x.takerGets, refund: x.takerRefund });
+  assert.equal(t.phase, "pay");
+});

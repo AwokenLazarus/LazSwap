@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 pub const LOCK_SECS: u32 = 24 * 3600;
 /// What a listing must be better than the exchange by, over every cost.
 pub const TAKE_MARGIN: f64 = 0.02;
-/// A listing that moves the bot's wallets toward even (Mike, 2026-12-05: "take listings to re-up
+/// A listing that moves the bot's wallets toward their targets (Mike, 2026-12-05: "take listings to re-up
 /// … to rebalance wallets, so long as trade is good") must beat the market by this much after the
 /// swap's own mining fees: it replaces a batch on the exchange, so no exchange cost is counted.
 pub const REBALANCE_MARGIN: f64 = 0.01;
@@ -88,7 +88,7 @@ pub struct Purchase {
     /// The transaction that brought the payment back (refund or cancel), once buried.
     #[serde(default)]
     pub returned: Option<Transaction>,
-    /// Taken to bring the wallets back toward even (it brought in the coin the bot was short of):
+    /// Taken to bring the wallets back toward their targets (it brought in the coin the bot was short of):
     /// it does not count toward the day's volume caps (Mike, 2026-12-05). Its gain or loss counts.
     #[serde(default)]
     pub rebalance: bool,
@@ -170,7 +170,7 @@ pub fn owed(records: &[crate::seller::Record], pending: &[crate::seller::Record]
 pub fn deals(records: &[crate::seller::Record], takes: &[Purchase]) -> (Vec<Deal>, (u64, u64)) {
     use crate::seller::Phase as S;
     let mut out = Vec::new();
-    for r in records.iter().filter(|r| r.lock_b_tx.is_some() && !matches!(r.phase, S::Refunded | S::Expired | S::Cancelled)) {
+    for r in records.iter().filter(|r| r.lock_b_tx.is_some() && !matches!(r.phase, S::Refunded | S::Expired | S::Cancelled | S::Lost)) {
         let sold = r.terms.chain_b == Coin::Xbt;
         // Net of every mining fee, both coins (reviews 14 and 15, R14-2): what left the giving
         // wallet with its lock's fee, and what arrives less the payout's at the guard rung (3x),
@@ -254,7 +254,7 @@ fn claim_fees(t: &Terms, fees: Fees) -> Fees {
 
 /// Whether a listing is good enough to take as a rebalance: after the bot's lock fee and the payout's
 /// fee at the guard rung, it is at least `REBALANCE_MARGIN` better than the worst mid of the watch
-/// window. (Whether it moves the wallets toward even is the caller's to check.)
+/// window. (Whether it moves the wallets toward their targets is the caller's to check.)
 pub fn rebalances(t: &Terms, fees: Fees, mids: &[(u64, f64)], now: u64) -> Result<(), String> {
     rebalances_against(t, fees, mids, now, None)
 }
@@ -288,7 +288,7 @@ pub fn worth(t: &Terms, book: &Book, assets: &Assets, fees: Fees, mids: &[(u64, 
     let (low, high) = watched_range(mids, now)?;
     let fees = claim_fees(t, fees);
     let cfg = Config { spread: TAKE_MARGIN, ..Config::default() };
-    let even = Stock { have: 1, target: 0, committed: 0 };
+    let even = Stock { have: 1, target: 0, committed: 0, floor: 0 };
     let no = |e: price::NoQuote| e.to_string();
     match t.chain_b {
         // The bot pays BTC for XBT: no more than it would give for that XBT itself.
@@ -348,7 +348,9 @@ impl Bot<'_> {
         // listing, and the coins are there, confirmed.
         let bytes = |k: &str| l[k].as_str().and_then(|s| hex::decode(s).ok()).ok_or_else(|| retry(format!("no {k}")));
         let pubkey: [u8; 33] = bytes("deposit_pubkey")?.try_into().map_err(|_| retry("deposit_pubkey".into()))?;
-        let seller = protocol2::check_listing(&listing, &pubkey, &bytes("deposit_proof")?).map_err(|e| retry(format!("{e:?}")))?;
+        // A listing whose proof signs its terms (the second form) is checked against the very
+        // terms being taken; older listings by the first form.
+        let seller = if l["proof_v"] == 2 { protocol2::check_listing_terms(&listing, &pubkey, &bytes("deposit_proof")?, &terms) } else { protocol2::check_listing(&listing, &pubkey, &bytes("deposit_proof")?) }.map_err(|e| retry(format!("{e:?}")))?;
         let asked = l["deposit_sats"].as_u64().unwrap_or(0);
         let there: u64 = self.chain(terms.chain_b).utxos(&self.address(&seller)?)?.iter().filter(|u| u.confirmed).map(|u| u.value).sum();
         if asked < terms.amount_b || there < asked {

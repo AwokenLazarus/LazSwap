@@ -35,7 +35,7 @@ fn a_listing_made_again_keeps_its_deposit_takes_a_fresh_swap_key_and_locks_from_
     assert_ne!(again["listing"]["ks"], first["listing"]["ks"]);
     assert_eq!(again["deposit_sats"].as_u64().unwrap(), have, "the coins already there fund it exactly");
     // Its proof stands: the deposit key signed this listing.
-    let checked = ok(json!({"op": "listing_check", "listing": again["listing"], "deposit_pubkey": again["deposit_pubkey"], "deposit_proof": again["deposit_proof"]}));
+    let checked = ok(json!({"op": "listing_check", "listing": again["listing"], "deposit_pubkey": again["deposit_pubkey"], "deposit_proof": again["deposit_proof"], "terms": smaller}));
     assert_eq!(checked["deposit_script"], again["deposit_script"]);
     // A whole take against it: the seller locks from the one coin that arrived, with change to
     // the earlier listing's refund address.

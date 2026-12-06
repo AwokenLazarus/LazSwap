@@ -55,7 +55,8 @@ export const MAX_ACTIVE = 25;
 const ACTIVE = { kind: "listing", statuses: ["taken", "locked", "abandoned"], max: MAX_ACTIVE };
 const BUSY = "LazSwap is busy with other swaps right now; try again in a little while";
 async function capacity(env) {
-  if ((await env.store.list("listing", ACTIVE.statuses, MAX_ACTIVE)).length >= MAX_ACTIVE) throw new HttpError(503, BUSY);
+  // Counted, not read: these checks run on every hold and take (deep review, 2026-12-05).
+  if ((await env.store.count("listing", ACTIVE.statuses)) >= MAX_ACTIVE) throw new HttpError(503, BUSY);
 }
 // Refunds people leave with the watchtower on their own (/api/refunds) are bounded too.
 export const MAX_PENDING_REFUNDS = 100;
@@ -108,7 +109,7 @@ export const unfundedEnds = (l) => Math.min(
 
 function publicListing(l) {
   const { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price } = l;
-  return { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats, funded, price };
+  return { id, status, created, updated, expires, terms, listing, deposit_script, deposit_pubkey, deposit_proof, proof_v: l.proof_v === 2 ? 2 : 1, deposit_sats, funded, price };
 }
 
 function checkTerms(env, terms) {
@@ -143,6 +144,19 @@ export function ipKey(raw) {
   if (groups.length !== 8 || groups.some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return raw;
   const full = groups.map((g) => g.toLowerCase().padStart(4, "0"));
   return `${full[0]}:${full[1]}:${full[2]}:${full[3].slice(0, 2)}`;
+}
+
+// One completed swap, as the Market view shows it: amounts and a time, no ids of anyone's coins.
+export async function recordTrade(env, l) {
+  const t = l.terms;
+  const xbt = t.chain_b === "xbt" ? t.amount_b : t.amount_a, btc = t.chain_b === "xbt" ? t.amount_a : t.amount_b;
+  await env.store.claim("trade", l.id, "done", { updated: l.updated, xbt, btc, sold: t.chain_b === "xbt" });
+}
+// Once: the swaps completed before trade records were written.
+export async function backfillTrades(env) {
+  if (await env.store.get("meta", "trades-backfilled")) return;
+  for (const l of await env.store.list("listing", ["done"], 2000)) if (l.outcome === "completed") await recordTrade(env, l);
+  await env.store.put("meta", "trades-backfilled", "done", { updated: env.now() });
 }
 
 // Every mail to a visitor's address goes through here (deep review, 2026-12-05): a listing or a
@@ -188,7 +202,10 @@ async function createListing(env, body, ip, operator = null) {
   // The deposit address is the one whose key signed this listing: nobody can list another's coins.
   const deposit_pubkey = hex(body.deposit_pubkey, 33, "deposit_pubkey"), deposit_proof = hexUpTo(body.deposit_proof, 80, "deposit_proof");
   let deposit_script;
-  try { deposit_script = env.swap({ op: "listing_check", listing, deposit_pubkey, deposit_proof }).deposit_script; } catch (e) { throw bad(`listing: ${e.message}`); }
+  // The proof's second form signs the terms as well (deep review, 2026-12-05): checked against
+  // the terms posted, kept with the listing, and shown, so a buyer's page checks the same.
+  const proof_v = body.proof_v === 2 ? 2 : 1;
+  try { deposit_script = env.swap({ op: "listing_check", listing, deposit_pubkey, deposit_proof, terms: proof_v === 2 ? terms : undefined }).deposit_script; } catch (e) { throw bad(`listing: ${e.message}`); }
   // The bot's rights hold only for the two wallets pinned in the Worker's settings, and the proof
   // above needs the wallet's key: the operator's code alone, leaked, gives nothing (review 7, R7-1).
   const botWallet = op && (env.operatorDeposits || []).includes(deposit_script);
@@ -199,7 +216,7 @@ async function createListing(env, body, ip, operator = null) {
   const now = env.now();
   // The bot's pinned wallets are not held to this count: their listings open at once, and a crowd
   // of empty listings must not keep the bot's off the board (deep review, 2026-12-05).
-  if (!botWallet && (await env.store.list("listing", ["unfunded"], MAX_UNFUNDED)).length >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
+  if (!botWallet && (await env.store.count("listing", ["unfunded"])) >= MAX_UNFUNDED) throw new HttpError(429, "too many listings are waiting for their deposit right now: try again later");
   const ttl = body.ttl == null ? LISTING_TTL : body.ttl;
   if (!Number.isSafeInteger(ttl) || ttl < MIN_TTL || ttl > LISTING_TTL) throw bad("ttl");
   // The bot names its listing itself and saves that before asking, so that a lost answer or a
@@ -244,7 +261,7 @@ async function createListing(env, body, ip, operator = null) {
     if (place.other) throw new HttpError(409, `this deposit already backs listing ${place.other}`);
     if (!place.ok) throw new HttpError(409, "this deposit is being listed by another request, try again");
   }
-  const doc = { created: now, updated: now, expires: now + ttl, terms, listing, deposit_script, deposit_pubkey, deposit_proof, deposit_sats: body.deposit_sats, funded: false,
+  const doc = { created: now, updated: now, expires: now + ttl, terms, listing, deposit_script, deposit_pubkey, deposit_proof, proof_v, deposit_sats: body.deposit_sats, funded: false,
     price: terms.amount_a / terms.amount_b, auth, swap: null };
   // The swap key is this listing's for good: one atomic claim, so two posts of one proof cannot both pass.
   const keyed = usedKey
@@ -669,13 +686,13 @@ export async function handle(env, method, path, body, ip = "local", token = null
       if (c) prices = { hours: c.hours.filter(ok), quarters: c.quarters.filter(ok), source: c.source };
     } catch { prices = null; }
     // Completed swaps only: one whose seller was refunded is "done" too, and was no trade (deep review).
-    const swaps = (await env.store.list("listing", ["done"], 2000)).filter((l) => l.outcome === "completed").map((l) => {
-      const t = l.terms;
-      const xbt = t.chain_b === "xbt" ? t.amount_b : t.amount_a;
-      const btc = t.chain_b === "xbt" ? t.amount_a : t.amount_b;
-      // `sold`: the listing sold XBT (its taker bought XBT with BTC).
-      return { at: l.updated, xbt, btc, sold: t.chain_b === "xbt" };
-    }).filter((s) => s.xbt > 0 && s.btc > 0).reverse();
+    // From small `trade` records the watchtower writes when a swap completes (amounts and a time,
+    // nothing else): the whole swap documents, megabytes of them, are no longer read for three
+    // numbers each (deep review, 2026-12-05). Swaps completed before those records existed are
+    // read the old way, once, by `backfillTrades` at the watchtower's next run.
+    const swaps = (await env.store.list("trade", ["done"], 2000))
+      .map((r) => ({ at: r.updated, xbt: r.xbt, btc: r.btc, sold: r.sold === true }))
+      .filter((s) => s.xbt > 0 && s.btc > 0).reverse();
     return { at: env.now(), prices, swaps };
   }
   // The bot asks for a person: mailed to LazSwap's own address, a few a day.

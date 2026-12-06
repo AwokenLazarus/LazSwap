@@ -147,7 +147,7 @@ export class Flow {
     await this.checkFees(terms);
     const seed = randomHex(32), token = randomHex(32);
     const made = this.swap({ op: "seller_new", terms, seed, recv_a: this.script(receive), refund_b: this.script(refund), network: this.network });
-    const { id } = await this.api("POST", "/api/listings", { terms, listing: made.listing, deposit_pubkey: made.deposit_pubkey, deposit_proof: made.deposit_proof, deposit_sats: made.deposit_sats,
+    const { id } = await this.api("POST", "/api/listings", { terms, listing: made.listing, deposit_pubkey: made.deposit_pubkey, deposit_proof: made.deposit_proof, proof_v: made.proof_v, deposit_sats: made.deposit_sats,
       auth_hash: await sha256hex(token), email: email || undefined });
     // The server names the listing; the name is not trusted to be new (deep review, 2026-12-05):
     // one this browser already holds would have its keys written over.
@@ -226,7 +226,7 @@ export class Flow {
       }
       let id;
       try {
-        ({ id } = await this.api("POST", "/api/listings", { terms: r.terms, listing: r.made.listing, deposit_pubkey: r.made.deposit_pubkey, deposit_proof: r.made.deposit_proof, deposit_sats: r.made.deposit_sats,
+        ({ id } = await this.api("POST", "/api/listings", { terms: r.terms, listing: r.made.listing, deposit_pubkey: r.made.deposit_pubkey, deposit_proof: r.made.deposit_proof, proof_v: r.made.proof_v, deposit_sats: r.made.deposit_sats,
           auth_hash: await sha256hex(r.token), email: rec.email }));
       } catch (e) {
         // Posted before, its answer lost: the deposit already backs our new listing (its swap key).
@@ -512,7 +512,9 @@ export class Flow {
     await this.checkFees(terms);
     // The board's word is checked here: the deposit address is the one whose key signed the
     // listing, and the coins are there, confirmed.
-    const proven = this.swap({ op: "listing_check", listing: listing.listing, deposit_pubkey: listing.deposit_pubkey, deposit_proof: listing.deposit_proof }).deposit_script;
+    // A proof of the second form signs the terms too: checked against the very terms being taken,
+    // so the board cannot show amounts the seller never offered (deep review, 2026-12-05).
+    const proven = this.swap({ op: "listing_check", listing: listing.listing, deposit_pubkey: listing.deposit_pubkey, deposit_proof: listing.deposit_proof, terms: listing.proof_v === 2 ? terms : undefined }).deposit_script;
     const funded = depositCoins(await this.chains[terms.chain_b].utxos(this.address(proven)), listing.deposit_sats, terms.fee_rate_b).ok;
     if (!funded || listing.deposit_sats < terms.amount_b) throw new Error("this listing is not funded");
     const [receiveScript, refundScript, now] = [this.script(receive), this.script(refund), await this.now()];

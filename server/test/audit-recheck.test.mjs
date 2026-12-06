@@ -35,7 +35,7 @@ function world() {
 
 async function listing(seed = 21) {
   const seller = swap({ op: "seller_new", terms, seed: key(seed), recv_a: addr(1).script, refund_b: addr(2).script });
-  return { seller, body: { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, deposit_sats: seller.deposit_sats, auth_hash: await sha("s".repeat(40)), email: "seller@example.org" } };
+  return { seller, body: { terms, listing: seller.listing, deposit_pubkey: seller.deposit_pubkey, deposit_proof: seller.deposit_proof, proof_v: seller.proof_v, deposit_sats: seller.deposit_sats, auth_hash: await sha("s".repeat(40)), email: "seller@example.org" } };
 }
 
 async function create(env, body, ip) {

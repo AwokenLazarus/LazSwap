@@ -37,6 +37,8 @@ pub enum End {
     Refunded { lock_fee: u64, refund_fee: u64 },
     /// The lock never confirmed: its coins were swept back at this fee.
     Voided { void_fee: u64 },
+    /// The buyer collected and the bot was never paid: what it was owed (`amount_a`) never came.
+    Lost { amount_a: u64 },
 }
 
 /// The end entry, so that booking + end is the swap's whole result.
@@ -48,6 +50,9 @@ pub fn end_pnl(commit: i64, end: End, chain_a: Coin, chain_b: Coin, mid: f64) ->
         End::Refunded { lock_fee, refund_fee } => -commit - f(chain_b, lock_fee) - f(chain_b, refund_fee),
         // net = -(sweep fee): the lock never cost anything.
         End::Voided { void_fee } => -commit - f(chain_b, void_fee),
+        // The booking counted what was owed as received; it never came. What was given, and its
+        // lock's fee, stay in the booking: the net is all of that, lost.
+        End::Lost { amount_a } => -f(chain_a, amount_a),
     }
 }
 

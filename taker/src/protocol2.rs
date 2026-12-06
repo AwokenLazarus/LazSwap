@@ -807,6 +807,45 @@ fn listing_proof_hash(listing: &Listing, deposit_pubkey: &[u8; 33]) -> [u8; 32] 
     sha256::Hash::from_engine(engine).to_byte_array()
 }
 
+/// The second form of the proof's message (deep review, 2026-12-05): the same, and the listing's
+/// terms as well, so that a proof is good for one price only. With the first form a proof copied
+/// from the board could be posted under other terms, and a server could show a buyer amounts the
+/// seller never offered. A listing that carries a service fee has no such proof.
+fn listing_proof_hash_v2(listing: &Listing, deposit_pubkey: &[u8; 33], terms: &Terms) -> Result<[u8; 32], Error> {
+    use bitcoin::hashes::{sha256, Hash, HashEngine};
+    if terms.service_fee.is_some() {
+        return Err(Error::Refused("a listing with a service fee has no proof of its terms"));
+    }
+    let chain = |c: Chain| [if c == Chain::Btc { 0u8 } else { 1u8 }];
+    let mut engine = sha256::Hash::engine();
+    engine.input(b"LazSwap/listing/v2");
+    engine.input(&listing.ks);
+    engine.input(&(listing.recv_a.len() as u32).to_le_bytes());
+    engine.input(listing.recv_a.as_bytes());
+    engine.input(deposit_pubkey);
+    engine.input(&chain(terms.chain_a));
+    engine.input(&chain(terms.chain_b));
+    for n in [terms.amount_a, terms.amount_b, terms.fee_rate_a, terms.fee_rate_b] {
+        engine.input(&n.to_le_bytes());
+    }
+    Ok(sha256::Hash::from_engine(engine).to_byte_array())
+}
+
+/// [`prove_listing`] over the terms too (the second form).
+pub fn prove_listing_terms(listing: &Listing, deposit_key: &[u8; 32], terms: &Terms) -> Result<([u8; 33], Vec<u8>), Error> {
+    let pubkey = sign::pubkey(deposit_key)?;
+    Ok((pubkey, Chain::Btc.sign(deposit_key, &listing_proof_hash_v2(listing, &pubkey, terms)?)?))
+}
+
+/// Checks [`prove_listing_terms`]'s proof: the deposit key signed this listing at these terms.
+/// Returns the deposit address's output script.
+pub fn check_listing_terms(listing: &Listing, deposit_pubkey: &[u8; 33], proof: &[u8], terms: &Terms) -> Result<ScriptBuf, Error> {
+    sign::check_pubkey(&listing.ks).map_err(|_| Error::Refused("the seller's key"))?;
+    pay_to(&listing.recv_a, "the seller's address")?;
+    Chain::Btc.verify(deposit_pubkey, &listing_proof_hash_v2(listing, deposit_pubkey, terms)?, proof).map_err(|_| Error::Refused("the deposit key's signature on these terms"))?;
+    Ok(sign::p2wpkh_script(deposit_pubkey))
+}
+
 /// The deposit key's signature over a listing: proof that whoever posted the listing holds the
 /// key of the address it calls its deposit. Without it a listing could point at anyone's coins.
 pub fn prove_listing(listing: &Listing, deposit_key: &[u8; 32]) -> Result<([u8; 33], Vec<u8>), Error> {

@@ -88,8 +88,9 @@ fn a_swap_through_the_json_function() {
     assert_ne!(ladder[1]["txid"], ladder[0]["txid"]);
 
     // The public checks, as the server runs them, and the judging of spends by signature.
-    let proof = ok(log, json!({"op": "listing_check", "listing": seller["listing"], "deposit_pubkey": seller["deposit_pubkey"], "deposit_proof": seller["deposit_proof"]}));
+    let proof = ok(log, json!({"op": "listing_check", "listing": seller["listing"], "deposit_pubkey": seller["deposit_pubkey"], "deposit_proof": seller["deposit_proof"], "terms": terms2}));
     assert_eq!(proof["deposit_script"], seller["deposit_script"]);
+    assert_eq!(seller["proof_v"], 2, "the proof signs the terms");
     let checked = ok(log, json!({"op": "take_check", "terms": terms2, "listing": seller["listing"], "take": take["take"], "now": NOW + 600}));
     assert_eq!(checked["lock_a_script"], taker["lock_a_script"]);
     let locked = ok(log, json!({"op": "locked_check", "terms": terms2, "listing": seller["listing"], "take": take["take"], "locked": visit["locked"], "finisher": visit["finisher"], "refund_b_tx": visit["refund_b_tx"]["hex"]}));

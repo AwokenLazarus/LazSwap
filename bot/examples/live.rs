@@ -22,7 +22,7 @@ fn main() {
     for side in [Side::SellXbt, Side::BuyXbt] {
         for x in [0.25, 0.5, 1.0, 2.0] {
             let size = (x * 1e8) as u64;
-            match quote(side, size, &book, &assets, fees, Stock { have: 9 * SATS, target: 9 * SATS, committed: 0 }, &cfg) {
+            match quote(side, size, &book, &assets, fees, Stock { have: 9 * SATS, target: 9 * SATS, committed: 0, floor: 0 }, &cfg) {
                 Ok(q) => println!("{side:?} {x} XBT: {:.8} ({:+.2}% vs mid)", q.price, (q.price / book.mid - 1.0) * 100.0),
                 Err(e) => println!("{side:?} {x} XBT: no quote: {e}"),
             }

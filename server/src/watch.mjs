@@ -11,7 +11,7 @@
 // ignored. When the chain cannot be read it tries again next minute; a refund that is due is
 // sent whether or not the explorers agree that the lock is still there, since publishing it
 // can do no harm.
-import { keepRefund, takerMail, unfundedEnds, notifyShort, TAKE_GRACE } from "./api.mjs";
+import { keepRefund, takerMail, unfundedEnds, notifyShort, TAKE_GRACE, recordTrade, backfillTrades } from "./api.mjs";
 import { lockSpends, payOut, depositCoins } from "../../web/chain.mjs";
 
 // How many documents of each kind one run looks at, least recently looked at first.
@@ -89,6 +89,7 @@ export async function watch(env) {
   // ... and still the copy that was read (its `rev`): a hold, a take or a reject made meanwhile wins.
   const put = (l, status, from) => { const rev = l.rev || 0; l.rev = rev + 1; l.updated = now; l.status = status; return env.store.put("listing", l.id, status, l, [from], null, rev); };
 
+  await guard("trades", () => backfillTrades(env));
   for (const l of await env.store.oldest("listing", ["locked", "abandoned"], PER_RUN)) {
     report.locked++;
     const was = l.status;
@@ -99,7 +100,9 @@ export async function watch(env) {
     // signed transaction has been sent many times over.
     if (!result && now > l.swap.refund_a_time + STALE_AFTER) { l.outcome = "ended unresolved"; result = "expired"; }
     if (result === "done") report.done++;
-    await put(l, result || was, was);
+    const wrote = await put(l, result || was, was);
+    // A completed swap leaves its small record for the Market view (see api.mjs recordTrade).
+    if (wrote && result === "done" && l.outcome === "completed") await guard(`trade ${l.id}`, () => recordTrade(env, l));
   }
 
   // Taken listings end when the seller has let the taker's lock run out. The taker's refund is

@@ -663,3 +663,22 @@ fn an_order_does_not_rest_on_the_book_while_the_batch_is_on_hold() {
     assert!(matches!(*w.disk.borrow(), State::Hold { .. }), "{:?}", w.disk.borrow());
     assert!(w.orders.borrow().iter().all(|o| o.closed), "cancelled on the way to hold");
 }
+
+#[test]
+fn with_a_btc_float_the_rebalancer_brings_btc_back_to_it() {
+    use lazswap_bot::rebalance::{plan, Cfg, Dir, Wallets};
+    let cfg = Cfg { btc_float: Some(2_000_000), first_xbt_to_btc: false, first_btc_to_xbt: false, ..Cfg::default() };
+    let w = |xbt: u64, btc: u64| Wallets { xbt, xbt_free: xbt, btc, btc_free: btc };
+    let mid = 0.003;
+    // 0.0488 BTC, well over 1.5x the float: buy XBT with the excess, a batch at most.
+    let (dir, sats) = plan(w(14 * SATS, 4_880_000), mid, 0, &cfg).unwrap();
+    assert_eq!(dir, Dir::BtcToXbt);
+    assert!(sats > 0 && sats <= 2_880_000, "{sats}");
+    // Within half to 1.5x the float: nothing, whatever the XBT side holds.
+    assert!(plan(w(30 * SATS, 2_900_000), mid, 0, &cfg).is_none());
+    assert!(plan(w(30 * SATS, 1_100_000), mid, 0, &cfg).is_none());
+    // Under half the float: sell XBT for the shortfall.
+    let (dir, sats) = plan(w(30 * SATS, 400_000), mid, 0, &cfg).unwrap();
+    assert_eq!(dir, Dir::XbtToBtc);
+    assert!(sats >= SATS && sats <= ((1_600_000.0 / mid) as u64).max(SATS) + 1, "{sats}");
+}

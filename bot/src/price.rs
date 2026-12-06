@@ -250,11 +250,14 @@ pub struct Fees {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Stock {
     pub have: u64,
-    /// Half the total value of both wallets, in this coin's sats. 0: nothing is absorbed.
+    /// This coin's target (price::targets): the fixed float for BTC, the rest for XBT. 0: nothing is absorbed.
     pub target: u64,
     /// What the listings on this side priced before this one could take from `have` if all were
     /// taken: they are counted before this one is absorbed.
     pub committed: u64,
+    /// The least this coin's wallet keeps after a swap is absorbed. 0: `absorb_floor` of twice
+    /// `target` (35% of the total when the target is half), as before the fixed float.
+    pub floor: u64,
 }
 
 /// What a refill batch costs, as a share of its value, at the smallest batch (`batch` XBT sats,
@@ -281,6 +284,44 @@ pub fn refill_keep(buying: bool, mid: f64, batch: u64, trade_fee: f64, assets: &
 /// rebalancing batch is needed to undo it, and the price is the mid with `absorb_margin` (and the
 /// stock skew) over the swap's own mining fees. None when the swap would need a refill (Mike,
 /// 2026-12-03: "we should offer both directions"; the book rule stays for those).
+/// The bot's fixed BTC float (Mike, 2026-12-05: "hold a fixed amount of SPM and the bot trades to
+/// maintain that fixed supply of SPM while increasing its supply of XBT"): it keeps this much BTC
+/// to trade both ways and holds everything else as XBT, so its profit is counted, and kept, in XBT.
+pub const BTC_FLOAT: u64 = 2_000_000;
+/// The float is at most this share of the bot's whole value.
+pub const FLOAT_MOST: f64 = 0.3;
+/// The float's band: between these multiples of it the BTC wallet is "at the float". Inside, no
+/// batch on the exchange starts and nothing counts as held beyond target (one rule for both:
+/// review 53 found the rebalancer resting where the loss guard was still counting).
+pub const FLOAT_BAND: (f64, f64) = (0.5, 1.5);
+
+/// How far the BTC wallet is from the float, in BTC sats: positive above the band (BTC to turn
+/// into XBT), negative below it (BTC short), zero inside it.
+pub fn float_excess(btc: u64, float: u64) -> i128 {
+    let (lo, hi) = (float as f64 * FLOAT_BAND.0, float as f64 * FLOAT_BAND.1);
+    if (btc as f64) > hi || (btc as f64) < lo { btc as i128 - float as i128 } else { 0 }
+}
+
+/// Each coin's target and floor, from the total value of both wallets in XBT sats and the mid:
+/// `((xbt target, xbt floor), (btc target, btc floor))`. BTC aims at the float (never more than
+/// the whole), and keeps at least half of it; XBT aims at the rest, and keeps at least
+/// `absorb_floor` of the total. With no price, nothing (no target: nothing is absorbed).
+pub fn targets(total_xbt: f64, mid: f64, cfg: &Config) -> ((u64, u64), (u64, u64)) {
+    if !(mid.is_finite() && mid > 0.0 && total_xbt.is_finite() && total_xbt > 0.0) {
+        return ((0, 0), (0, 0));
+    }
+    // Never more than FLOAT_MOST of the whole: a small bot, or a low XBT price, must not turn the
+    // float into nearly everything and leave no XBT to sell (deep review, 2026-12-05).
+    let btc = (BTC_FLOAT as f64).min(total_xbt * mid * FLOAT_MOST);
+    let xbt = (total_xbt - btc / mid).max(0.0);
+    ((xbt as u64, (total_xbt * cfg.absorb_floor) as u64), (btc as u64, (btc / 2.0) as u64))
+}
+
+/// The least a wallet keeps after an absorbed swap: the stock's own floor when it has one.
+fn floor_of(stock: Stock, total: f64, cfg: &Config) -> f64 {
+    if stock.floor > 0 { stock.floor as f64 } else { total * cfg.absorb_floor }
+}
+
 pub fn absorbed(side: Side, size: u64, mid: f64, fees: Fees, stock: Stock, cfg: &Config) -> Option<Quote> {
     if stock.target == 0 || size == 0 || !(mid.is_finite() && mid > 0.0) {
         return None;
@@ -292,7 +333,7 @@ pub fn absorbed(side: Side, size: u64, mid: f64, fees: Fees, stock: Stock, cfg: 
         Side::SellXbt => {
             let out = size + vb(fees.xbt, VB_LOCK);
             let left = stock.have.checked_sub(stock.committed)?.checked_sub(out)?;
-            if (left as f64) < total * cfg.absorb_floor {
+            if (left as f64) < floor_of(stock, total, cfg) {
                 return None;
             }
             // Worth `out` XBT at the mid, plus the BTC payout it collects, with the margin.
@@ -309,7 +350,7 @@ pub fn absorbed(side: Side, size: u64, mid: f64, fees: Fees, stock: Stock, cfg: 
             }
             let give = give as u64;
             let left = stock.have.checked_sub(stock.committed)?.checked_sub(give + vb(fees.btc, VB_LOCK))?;
-            if (left as f64) < total * cfg.absorb_floor {
+            if (left as f64) < floor_of(stock, total, cfg) {
                 return None;
             }
             Some(Quote { side, amount_a: size, amount_b: give, book_xbt: 0, refill_btc: net(1).floor() as u64, price: give as f64 / size as f64, mid })
@@ -448,11 +489,13 @@ pub const REFILL_UNDER_SALE: f64 = 0.02;
 /// undoes. Each XBT bought at it costs less than it was sold for, after the swap's own mining
 /// fees, so the round trip ends with more XBT. None unless the BTC wallet can absorb it (as
 /// [`absorbed`]) and the price is real.
-pub fn refill_quote(size: u64, mid: f64, sale: f64, fees: Fees, firm: Stock, cfg: &Config) -> Option<Quote> {
-    if !(sale.is_finite() && sale > 0.0) {
-        return None;
-    }
-    let target = (mid * (1.0 - REFILL_UNDER_MID)).min(sale * (1.0 - REFILL_UNDER_SALE));
+pub fn refill_quote(size: u64, mid: f64, sale: Option<f64>, fees: Fees, firm: Stock, cfg: &Config) -> Option<Quote> {
+    // `sale` None: BTC beyond the float that no open sale accounts for; the market alone bounds it.
+    let target = match sale {
+        Some(s) if s.is_finite() && s > 0.0 => (mid * (1.0 - REFILL_UNDER_MID)).min(s * (1.0 - REFILL_UNDER_SALE)),
+        Some(_) => return None,
+        None => mid * (1.0 - REFILL_UNDER_MID),
+    };
     let plain = Config { absorb_margin: 0.0, skew: 0.0, ..cfg.clone() };
     absorbed(Side::BuyXbt, size, target, fees, firm, &plain)
 }
