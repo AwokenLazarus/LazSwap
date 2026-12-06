@@ -794,3 +794,14 @@ A buyer paying SPM was told "your payment was made from coins that also exist on
 | The page (`web/flow.mjs`, phase `pay`) and the server (`take`) asked only whether the payment's parent transactions existed on XBT. That is true of every coin from before the split, moved or not | `replayable(there, txid, hex)` in `web/chain.mjs`, used by both: a payment can be copied if it is already on the other chain, or if every coin it spends exists there and has not been spent there in a buried block. `Chain.spentFor(txid, vout, depth = 6)`: any explorer may name the spender; the spender is read by quorum, must be `depth` blocks deep, and its bytes must spend that output. Unspent, spent only in a mempool or shallowly, or unknown: still treated as copyable. The other chain unreadable is still no answer |
 
 Checked against the live XBT explorers with the buyer's payment: copyable = false, so it would now be taken.
+
+### Reviews 60, 60c and 61 (deployed as v0.2.18-beta and v0.2.19-beta)
+
+Round 60 at `5dd8a42`: both GREEN. Round 61 (the replay check) at `a782858`: the second reviewer GREEN; the first ran out of quota before its verdict (its notes found the rule sound), and Mike chose to deploy on the one GREEN, the other review to follow.
+
+## Round 62 (Mike, 2026-12-06)
+
+| Asked | Change |
+|---|---|
+| "Lots of XBT being taken from bot, do we have good plan to re-up while maintaining profit?" The bot had sold 3 XBT in a day at an average 0.003516 BTC/XBT with the market at 0.003208; the exchange's book held under 0.5 XBT near the market, and the bot's own bids stood about 5% under it, where nobody sells | **The refill bid.** `price::refill_quote`: for XBT sold and still open (`position`: net sold, and `rebalance::open_price` for what it was sold for), a buy slot bids 1% under the safer mid (`REFILL_UNDER_MID`) and never above 2% under the average price of those sales (`REFILL_UNDER_SALE`), if the BTC wallet can absorb it. Watched over the same 15-minute window as any quote, in its own record (`<slot>-refill`). It replaces the slot's ordinary quote only when it gives the seller more; slots are served in ladder order until the XBT sold is covered. Every XBT bought this way costs less than it was sold for: the round trip ends with more XBT |
+| The grace after a hold: 15 minutes | Server: `SHORT_GRACE` (15 min) after a hold that could have been extended and was not; `TAKE_GRACE` (45 min) after one that was extended, or that could not be because the listing's end was too near (its buyer may have paid). It sets how soon the seller may cancel and how soon the holder's address may hold another listing. What the last holder may do after the listing's own end is unchanged |

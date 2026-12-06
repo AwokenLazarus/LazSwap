@@ -1083,12 +1083,15 @@ test("holds and cancellations at their exact seconds", async () => {
   const held = await reserveAs(env, id, a);
   // The seller may cancel only once the hold, and the 45 minutes its holder may still take it
   // in, have run out (first live swap, 2026-12-04): not one second before.
-  const { TAKE_GRACE } = await import("../src/api.mjs");
+  // A hold never extended, on a listing with life left, has the short grace (Mike, 2026-12-06).
+  const { TAKE_GRACE, SHORT_GRACE, graceOf } = await import("../src/api.mjs");
+  assert.equal(graceOf(await env.store.get("listing", id)), SHORT_GRACE);
+  assert.ok(SHORT_GRACE < TAKE_GRACE);
   env.clock = held.reserved_until - 1;
   await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409);
-  env.clock = held.reserved_until + TAKE_GRACE - 1;
+  env.clock = held.reserved_until + SHORT_GRACE - 1;
   await assert.rejects(post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), (e) => e.status === 409);
-  env.clock = held.reserved_until + TAKE_GRACE;
+  env.clock = held.reserved_until + SHORT_GRACE;
   assert.deepEqual(await post(env, `/api/listings/${id}/cancel`, {}, SELLER_TOKEN), {});
   // A take from someone else is let in from that same second.
   const env2 = world();
@@ -2001,4 +2004,25 @@ test("a hold tried again and refused keeps the address's place for the first hol
   await hold(one.id, "z", "3.3.3.3"); // someone else holds it now
   await assert.rejects(hold(one.id, "a", "1.1.1.1"), (e) => e.status === 409);
   await assert.rejects(hold(two.id, "a2", "1.1.1.1"), (e) => e.status === 429, "still within the first hold's grace");
+});
+
+test("the grace after a hold: short if it could have been extended and was not, long if it was extended or could not be", async () => {
+  // Mike, 2026-12-06.
+  const { TAKE_GRACE, SHORT_GRACE, RESERVE_SECS, graceOf } = await import("../src/api.mjs");
+  const env = world();
+  const { id } = await list(env, null, 21);
+  const hold = async (i, who, ip) => handle(env, "POST", `/api/listings/${i}/reserve`, { auth_hash: await sha(who) }, ip);
+  await hold(id, "a", "1.1.1.1");
+  assert.equal(graceOf(await env.store.get("listing", id)), SHORT_GRACE);
+  env.clock += 10 * 60;
+  await hold(id, "a", "1.1.1.1"); // extended: a payment is confirming
+  assert.equal(graceOf(await env.store.get("listing", id)), TAKE_GRACE);
+  // A listing too near its end for its hold to be extended: the long grace from the first hold.
+  const two = await list(env, null, 22);
+  const l = await env.store.get("listing", two.id);
+  await env.store.put("listing", two.id, l.status, { ...l, expires: env.clock + RESERVE_SECS + 5 * 60 });
+  await hold(two.id, "b", "2.2.2.2");
+  assert.equal(graceOf(await env.store.get("listing", two.id)), TAKE_GRACE);
+  // A listing held before the grace was recorded keeps the long one.
+  assert.equal(graceOf({}), TAKE_GRACE);
 });

@@ -28,6 +28,16 @@ export const MIN_TTL = 30 * 60;
 // The most live listings the operator's bot may back with one wallet (see createListing).
 export const MAX_OPERATOR_LISTINGS = 8;
 export const TAKE_GRACE = 45 * 60;
+// After a hold that could have been extended and was not, the grace before the seller may cancel
+// (and before the holder's address may hold another listing) is short (Mike, 2026-12-06): a
+// buyer's page extends its hold once it has seen the payment, so such a hold left to run out is
+// most likely one nobody paid for. A hold that was extended keeps the long grace (its payment may
+// need an hour or more to confirm), and so does one that could not be extended because the
+// listing's own end was too near: its buyer may well have paid. What the last holder may still do
+// after the listing's END is unchanged: that is always TAKE_GRACE.
+export const SHORT_GRACE = 15 * 60;
+// A listing's grace after its hold: set with each hold; older listings keep the long one.
+export const graceOf = (l) => (Number.isSafeInteger(l.grace) ? l.grace : TAKE_GRACE);
 const HEX = /^[0-9a-f]*$/;
 // Listings that are over: their deposit may back a new listing.
 const ENDED = ["cancelled", "expired", "done"];
@@ -298,7 +308,7 @@ async function cancel(env, id, token) {
   // Nor is a listing cancelled while its last holder may still take it: a buyer who paid and
   // whose hold ran out before the payment confirmed must not find the listing gone (first live
   // swap, 2026-12-04: the bot tried to reprice a held listing).
-  if (l.reserved_until && env.now() < l.reserved_until + TAKE_GRACE) throw new HttpError(409, "a buyer holds this listing, or held it moments ago");
+  if (l.reserved_until && env.now() < l.reserved_until + graceOf(l)) throw new HttpError(409, "a buyer holds this listing, or held it moments ago");
   // Written only if the listing is still in the state it was read in: a hold that arrives
   // between the read and the write keeps the listing, and the seller is told to try again.
   await save(env, l, "cancelled", l.status);
@@ -344,7 +354,9 @@ async function reserve(env, id, body, ip) {
   // and the grace after it (review 57c: with the place freed at the hold's end, one address still
   // had a second listing its seller could not reprice). A take frees it at once (see `take`), so
   // only a hold left unpaid makes its address wait.
-  const until = now + RESERVE_SECS + TAKE_GRACE;
+  const extendable = l.expires - (now + RESERVE_SECS) >= RESERVE_SECS;
+  l.grace = t.n < 2 && extendable ? SHORT_GRACE : TAKE_GRACE;
+  const until = now + RESERVE_SECS + l.grace;
   const other = await env.store.get("holder", ip);
   const busy = () => new HttpError(429, "you are holding another listing, or held one without paying in the last hour: pay for that one, or try later");
   if (other && other.status !== id && other.until > now) throw busy();

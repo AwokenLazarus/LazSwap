@@ -303,3 +303,29 @@ fn the_safer_mid_prices_the_absorbed_quote_only_and_the_book_quote_keeps_its_own
         assert!(listing_quote_at(side, SATS / 2, &b, safer, &assets(), FEES, even(side, b.mid), none, &cfg()).is_err(), "{side:?}: not absorbed, and the book alone still cannot");
     }
 }
+
+#[test]
+fn the_refill_bid_buys_back_near_the_market_and_always_for_less_than_the_xbt_was_sold_for() {
+    // Mike, 2026-12-06: "re-up while maintaining profit"; the bot's prime goal is more XBT.
+    use lazswap_bot::price::refill_quote;
+    let cfg = Config::default();
+    let fees = Fees { btc: 2000, xbt: 2000 };
+    let firm = Stock { have: 5_000_000, target: 2_500_000, committed: 0 };
+    let size = SATS;
+    // The live case: sold at 0.003516, the market at 0.003208.
+    let q = refill_quote(size, 0.003208, 0.003516, fees, firm, &cfg).unwrap();
+    let paid_per_xbt = q.amount_b as f64 / size as f64;
+    assert!(paid_per_xbt <= 0.003208 * 0.99, "at least 1% under the market: {paid_per_xbt}");
+    assert!(paid_per_xbt > 0.003208 * 0.98, "and near it, not at the full margin");
+    // The SPM received for one XBT buys back more than one XBT.
+    assert!(0.003516 / paid_per_xbt > 1.09);
+    // The market above the sales: bound by the sales, never by the market. Still a gain in XBT.
+    let q = refill_quote(size, 0.0040, 0.003516, fees, firm, &cfg).unwrap();
+    assert!(q.amount_b as f64 / size as f64 <= 0.003516 * 0.98);
+    // Better for a seller than the ordinary absorbed bid at the same mid, which keeps 4%.
+    let ordinary = absorbed(Side::BuyXbt, size, 0.003208, fees, firm, &cfg).unwrap();
+    assert!(refill_quote(size, 0.003208, 0.003516, fees, firm, &cfg).unwrap().amount_b > ordinary.amount_b);
+    // No sale price, or a BTC wallet that cannot absorb it: no refill bid.
+    assert!(refill_quote(size, 0.003208, 0.0, fees, firm, &cfg).is_none());
+    assert!(refill_quote(size, 0.003208, 0.003516, fees, Stock { have: 100_000, target: 2_500_000, committed: 0 }, &cfg).is_none());
+}

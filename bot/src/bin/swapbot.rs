@@ -904,6 +904,17 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         *book_drawn.entry(sells).or_insert(0) += n;
     }
     let mut absorb_drawn: HashMap<bool, u64> = HashMap::new();
+    // What the refill bid may buy back: the XBT sold and still open, and what it was sold for.
+    let (mut refill_left, refill_sale) = match position(ctx) {
+        Ok((deals, net, _)) if net > 0 => {
+            let sold: Vec<(u64, u64)> = deals.iter().filter(|d| d.1).map(|d| (d.2, d.3)).collect();
+            match rebalance::open_price(&sold, net as u64) {
+                Some((xbt, btc)) if xbt > 0 => (xbt, Some(btc / xbt as f64)),
+                _ => (0, None),
+            }
+        }
+        _ => (0, None),
+    };
     for (slot_name, side, size) in ladder.clone() {
         let (cb, ca) = coin_of(side);
         // The deposit is the wallet of the coin given: never any other key. A slot's listing is
@@ -988,6 +999,30 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                         price::keep_watching(saved.history.entry(slot_name.clone()).or_default(), t, s, WINDOW);
                     }
                     why_not = Some(format!("no quote: {e}"))
+                }
+            }
+            // The refill bid (Mike, 2026-12-06: "lots of XBT being taken from bot ... re-up while
+            // maintaining profit"). For XBT the bot has sold and not yet bought back, a buy slot
+            // bids near the market instead of at the full margin under it: 1% under the safer mid
+            // (price::REFILL_UNDER_MID), and never above 2% under the average price of those
+            // very sales, so every XBT bought this way costs less SPM than it was sold for and the
+            // round trip ends with more XBT. It is watched over the same window as any quote, in a
+            // record of its own, and the wallet must be able to absorb it. Beyond the XBT sold,
+            // and whenever this cannot be priced, the slot's ordinary quote stands.
+            if side == Side::BuyXbt && refill_left >= size {
+                if let Some(sale) = refill_sale {
+                    let firm_stock = Stock { have: held(&firm, cb), target: firm_target, committed };
+                    if let Some(mut rq) = price::refill_quote(size, safer_mid, sale, fees, firm_stock, &cfg) {
+                        rq.mid = b.mid;
+                        let h = saved.history.entry(format!("{slot_name}-refill")).or_default();
+                        if let Some(w) = price::worst_over(h, t, &rq, WINDOW, WARMUP) {
+                            if quote.as_ref().is_none_or(|q| w.amount_b > q.amount_b) {
+                                quote = Some(w);
+                                why_not = None;
+                                refill_left -= size;
+                            }
+                        }
+                    }
                 }
             }
         }

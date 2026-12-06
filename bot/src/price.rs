@@ -439,6 +439,24 @@ pub fn quote(side: Side, size: u64, book: &Book, assets: &Assets, fees: Fees, st
     }
 }
 
+/// The refill bid: this far under the market, and at least this far under the bot's own sales.
+pub const REFILL_UNDER_MID: f64 = 0.01;
+pub const REFILL_UNDER_SALE: f64 = 0.02;
+
+/// A bid to buy back XBT the bot has sold (Mike, 2026-12-06): `REFILL_UNDER_MID` under `mid`, and
+/// never above `REFILL_UNDER_SALE` under `sale`, the average price (BTC per XBT) of the sales it
+/// undoes. Each XBT bought at it costs less than it was sold for, after the swap's own mining
+/// fees, so the round trip ends with more XBT. None unless the BTC wallet can absorb it (as
+/// [`absorbed`]) and the price is real.
+pub fn refill_quote(size: u64, mid: f64, sale: f64, fees: Fees, firm: Stock, cfg: &Config) -> Option<Quote> {
+    if !(sale.is_finite() && sale > 0.0) {
+        return None;
+    }
+    let target = (mid * (1.0 - REFILL_UNDER_MID)).min(sale * (1.0 - REFILL_UNDER_SALE));
+    let plain = Config { absorb_margin: 0.0, skew: 0.0, ..cfg.clone() };
+    absorbed(Side::BuyXbt, size, target, fees, firm, &plain)
+}
+
 /// What the wallets would ask (selling XBT) or give (buying) for `size` at this mid if they could
 /// absorb it, at the full stock skew: the amount `worst_over` watches. Recorded for a slot in a
 /// round where it has no quote for want of coins or of book, so that its price record goes on (deep
