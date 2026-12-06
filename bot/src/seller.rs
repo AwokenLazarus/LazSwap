@@ -199,6 +199,9 @@ pub struct Record {
     pub void_txids: Vec<Txid>,
     #[serde(default)]
     pub void_tx: Option<Transaction>,
+    /// The rate the refund was last signed again at, if it was (deep review, 2026-12-05).
+    #[serde(default)]
+    pub refund_bumped_rate: Option<u64>,
     /// The fee rate of the newest void sweep, and when it was last sent: a sweep left
     /// unconfirmed too long is replaced at a higher rate (review 3, R1).
     #[serde(default)]
@@ -508,7 +511,7 @@ impl<'a> Bot<'a> {
             paid_at: None,
             void_txid: None,
             void_txids: Vec::new(),
-            void_tx: None,
+            void_tx: None, refund_bumped_rate: None,
             void_rate: 0,
             void_sent: 0,
             void_confirmed: None,
@@ -929,6 +932,29 @@ impl<'a> Bot<'a> {
             if b.tip()?.mediantime > rec.refund_time.unwrap_or(u32::MAX) as u64 {
                 if let Some(refund) = &rec.refund_tx {
                     b.broadcast(refund);
+                }
+                // Still not in a block an hour after its time, with today's rate above the one it
+                // pays: signed again at today's rate and a half, to replace it (deep review,
+                // 2026-12-05). Never above `MAX_FEE_RATE`, nor a fee over a twentieth of the coin.
+                // Saved before it is sent; either version confirming ends the swap the same way.
+                let late = (self.clock)() > rec.refund_time.unwrap_or(u32::MAX) as u64 + 3600;
+                if late && spent.refund.as_ref().is_none_or(|r| r.confirmations == 0) {
+                    let going = self.chain(rec.terms.chain_b).fee_rate().unwrap_or(0);
+                    let paying = rec.refund_bumped_rate.unwrap_or(rec.terms.fee_rate_b);
+                    let rate = (going + going / 2).min(MAX_FEE_RATE);
+                    if going > paying && rate > paying + paying / 4 {
+                        if let (Some(f), Some(tx), Some(at)) = (rec.finisher.as_ref(), rec.lock_b_tx.as_ref(), rec.refund_time) {
+                            if let Ok(bumped) = rec.seller.refund_at(tx, &f.lock_b_script, at, rate) {
+                                let out: u64 = bumped.output.iter().map(|o| o.value.to_sat()).sum();
+                                if rec.terms.amount_b.saturating_sub(out) <= rec.terms.amount_b / 20 {
+                                    rec.refund_tx = Some(bumped.clone());
+                                    rec.refund_bumped_rate = Some(rate);
+                                    self.save(rec)?;
+                                    b.broadcast(&bumped);
+                                }
+                            }
+                        }
+                    }
                 }
                 self.note(rec, None, "The buyer did not collect in time; the refund has been sent.")?;
                 // Two hours on and still not in a block: a person looks (its fee is the listing's,

@@ -773,3 +773,14 @@ Whether a claim is out is asked of the chain (`Chain.anySees`: any explorer show
 |---|---|
 | Page: a seller's lock that reached the mempools and never confirmed left the record `locked` for good, saying the refund had been sent, with the coins still at the deposit address and no way to them | Past the refund time, with the lock absent by the explorers' agreement and no refund seen, the coins the lock would have spent are swept to the refund address (`seller_withdraw`), which also keeps the lock from confirming late; the record ends `expired` once that sweep is buried (`void_txid`). A refund that could not be published says so |
 | Bot: a paid listing waited for mining fees to come down until the take ran out of time, the buyer's coin locked a day or two | Three hours after the payment was first seen (`FEE_WAIT`), with fees on either chain still over twice the listing's rate, the bot declines: the payment is signed straight back |
+
+### Reviews 59 and 59c (both GREEN at `b04eea1`; deployed as v0.2.17-beta)
+
+The page's void spends exactly the lock's own inputs, all still unspent, and a lock or claim that is seen comes before its result.
+
+## Deep review, round 60
+
+| Finding | Fix |
+|---|---|
+| The bot's refund of lock B is signed once, at the listing's rate; while it does not confirm the buyer can still collect, after taking its own payment back | `Seller::refund_at` (engine): the refund signed again at another rate, same lock, time and refund script. Bot, phase `Locked`: an hour after the refund's time, still unconfirmed, with chain B's going rate above what it pays: signed at one and a half times the going rate (at most `MAX_FEE_RATE`, a fee of at most a twentieth of the coin), saved (`refund_tx`, `refund_bumped_rate`), then sent. Again later only if a quarter above the last. New wasm `c4626e98…` (the page does not call it) |
+| Wallet-absorbed quotes were priced from the book's mid, which a small order at the top of a thin book moves by up to the cross band (5%), more than the 4% margin | The mid used for a slot is the higher of the book's mid and the cross price when the bot sells XBT, the lower when it buys: a propped mid moves the bot's price only in the bot's favour |

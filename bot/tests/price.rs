@@ -281,3 +281,25 @@ fn a_slot_without_a_quote_keeps_its_price_record_and_lists_at_once_when_the_coin
     keep_watching(&mut g, 1_000_400, 2, window);
     assert_eq!(g, vec![(1_000_400, 2)]);
 }
+
+#[test]
+fn the_safer_mid_prices_the_absorbed_quote_only_and_the_book_quote_keeps_its_own_band() {
+    // Deep review round 60 and its review.
+    use lazswap_bot::price::listing_quote_at;
+    for (side, b) in [(Side::SellXbt, thin_asks()), (Side::BuyXbt, thin_bids())] {
+        let safer = if side == Side::SellXbt { b.mid * 1.03 } else { b.mid * 0.97 };
+        let plain = listing_quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), even(side, b.mid), &cfg()).unwrap();
+        let safe = listing_quote_at(side, SATS / 2, &b, safer, &assets(), FEES, even(side, b.mid), even(side, b.mid), &cfg()).unwrap();
+        assert_eq!(safe.book_xbt, 0, "{side:?}: absorbed");
+        // Dearer for whoever takes it, by about the 3% between the two prices.
+        match side {
+            Side::SellXbt => assert!(safe.amount_a as f64 > plain.amount_a as f64 * 1.025 && (safe.amount_a as f64) < plain.amount_a as f64 * 1.035),
+            Side::BuyXbt => assert!((safe.amount_b as f64) < plain.amount_b as f64 * 0.975 && safe.amount_b as f64 > plain.amount_b as f64 * 0.965),
+        }
+        // The book-backed quote is not touched by it: the same answer (here: none, the book is
+        // thin) whatever the safer mid, because its band is measured from the book's own mid.
+        assert!(quote(side, SATS / 2, &b, &assets(), FEES, even(side, b.mid), &cfg()).is_err());
+        let none = Stock { have: 0, target: 1, committed: 0 };
+        assert!(listing_quote_at(side, SATS / 2, &b, safer, &assets(), FEES, even(side, b.mid), none, &cfg()).is_err(), "{side:?}: not absorbed, and the book alone still cannot");
+    }
+}

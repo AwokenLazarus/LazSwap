@@ -322,8 +322,16 @@ pub fn absorbed(side: Side, size: u64, mid: f64, fees: Fees, stock: Stock, cfg: 
 /// `stock` prices the book quote's skew; `firm` (confirmed coins only) decides absorption.
 #[allow(clippy::too_many_arguments)]
 pub fn listing_quote(side: Side, size: u64, book: &Book, assets: &Assets, fees: Fees, stock: Stock, firm: Stock, cfg: &Config) -> Result<Quote, NoQuote> {
+    listing_quote_at(side, size, book, book.mid, assets, fees, stock, firm, cfg)
+}
+
+/// The same, with the wallet-absorbed quote priced from `absorb_mid` in place of the book's mid
+/// (the safer of the book's mid and the cross price). The book-backed quote keeps the book and
+/// its own mid, which is what its depth band and the refill are measured from (review 60).
+#[allow(clippy::too_many_arguments)]
+pub fn listing_quote_at(side: Side, size: u64, book: &Book, absorb_mid: f64, assets: &Assets, fees: Fees, stock: Stock, firm: Stock, cfg: &Config) -> Result<Quote, NoQuote> {
     let by_book = quote(side, size, book, assets, fees, stock, cfg);
-    let Some(a) = absorbed(side, size, book.mid, fees, firm, cfg) else { return by_book };
+    let Some(a) = absorbed(side, size, absorb_mid, fees, firm, cfg) else { return by_book };
     Ok(match by_book {
         Ok(b) if (side == Side::SellXbt && b.amount_a <= a.amount_a) || (side == Side::BuyXbt && b.amount_b >= a.amount_b) => b,
         _ => a,

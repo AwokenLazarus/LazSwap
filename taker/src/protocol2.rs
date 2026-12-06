@@ -515,6 +515,16 @@ impl Seller {
         Ok(Listing { ks: sign::pubkey(&self.ks)?, recv_a: self.recv_a.clone() })
     }
 
+    /// The seller's refund of its own lock B, signed again at another fee rate: for a refund that
+    /// is due and does not confirm at the listing's rate (deep review, 2026-12-05: until it does,
+    /// the buyer can still collect). Only the seller can make it; it pays the same refund script.
+    pub fn refund_at(&self, lock_b_tx: &Transaction, lock_b_script: &bitcoin::Script, refund_b_time: u32, fee_rate: u64) -> Result<Transaction, Error> {
+        let mut tx = swap2::refund_tx(lock_b_tx, lock_b_script, refund_b_time, self.refund_b.clone(), fee_rate)?;
+        let hash = self.terms.chain_b.sighash_p2wsh(&tx, lock_b_script, self.terms.amount_b)?;
+        tx.input.first_mut().ok_or(Error::Refused("no input"))?.witness = swap2::refund_witness(&self.terms.chain_b.sign(&self.ks, &hash)?, lock_b_script);
+        Ok(tx)
+    }
+
     /// The seller's one visit. `take.lock_a_tx` must be confirmed on chain A, which the caller
     /// has checked. Pays lock B from `utxos` at `deposit_key`'s address, with the change back
     /// to the refund address. `now` is the clock's time.

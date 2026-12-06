@@ -936,6 +936,18 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             // A live slot is repriced against the book less everyone else's reserve.
             let own_reserve: u64 = live.iter().map(|r| buyer::book_reserve(r, xbt_withdraw).1).sum();
             let mut left = b.clone();
+            // Priced from the less favourable to the bot's counterparty of the book's mid and the
+            // cross price (deep review, 2026-12-05): the mid is the best bid and ask with no size
+            // behind them, the two may differ by the cross band, and that band is wider than the
+            // margin a wallet-absorbed listing keeps. A mid propped by a small order then moves
+            // the bot's price only in the bot's favour.
+            // Only the absorbed quote and the watch sample use it: the book-backed quote keeps the
+            // book's own mid, from which its depth band and the refill are measured (review 60).
+            let safer_mid = match cross_seen.get().filter(|c| c.is_finite() && *c > 0.0) {
+                Some(c) if side == Side::SellXbt => b.mid.max(c),
+                Some(c) => b.mid.min(c),
+                None => b.mid,
+            };
             if side == Side::SellXbt {
                 left.asks = price::after(&b.asks, drawn.saturating_sub(own_reserve));
             } else {
@@ -949,7 +961,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
             let committed = owed_of(&owed, cb).saturating_sub(own) + *absorb_drawn.entry(side == Side::SellXbt).or_insert(0u64);
             let firm_total = held(&firm, Coin::Xbt) as f64 + held(&firm, Coin::Btc) as f64 / b.mid;
             let firm_target = if cb == Coin::Xbt { (firm_total / 2.0) as u64 } else { (firm_total / 2.0 * b.mid) as u64 };
-            let fresh = price::listing_quote(side, size, &left, assets, fees, Stock { have: held(&stock, cb), target, committed }, Stock { have: held(&firm, cb), target: firm_target, committed }, &cfg);
+            let fresh = price::listing_quote_at(side, size, &left, safer_mid, assets, fees, Stock { have: held(&stock, cb), target, committed }, Stock { have: held(&firm, cb), target: firm_target, committed }, &cfg);
             // All that undoing it would take from the book, fees included (none if absorbed). A
             // live listing keeps at least its whole size counted, whatever its fresh quote: it may
             // have been listed off the book (review 14, R14-3).
@@ -972,7 +984,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 }
                 Err(e) => {
                     // No quote for want of coins or of book: the price is still watched (deep review).
-                    if let Some(s) = price::watch_sample(side, size, b.mid, fees, &cfg) {
+                    if let Some(s) = price::watch_sample(side, size, safer_mid, fees, &cfg) {
                         price::keep_watching(saved.history.entry(slot_name.clone()).or_default(), t, s, WINDOW);
                     }
                     why_not = Some(format!("no quote: {e}"))
