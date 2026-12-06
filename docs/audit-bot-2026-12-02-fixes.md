@@ -867,3 +867,28 @@ Round 65's first condition (the losing swap's time) was already met by `626ec3e`
 
 - **An open position with no priced deal undid "any amount".** `undo` gave its nothing-open answer whenever `open_price` found no deal, also with a position open (a batch whose price is unknown). It now gives size 0 then, on both sides.
 - **An exchange sale left its payment's mining fee out of its deal.** `Rebalanced.sold` is now all the XBT that left the wallet: sent, plus the payment's fee, less what came back (`rebalance::batch_sold`), as a swap's deal counts its lock fee.
+
+## Round 67 (the owner's pick, 2026-12-06): a standing balance at the exchange, and hedging out of it
+
+The owner asked whether the bot should "have liquidity for XBT and SPM on nonkyc that stays there, so that when trades are taken on lazswap, we can execute the inverse trade (for profit) immediately", and chose to build it with at most **0.012 SPM + 1 XBT** kept there. Until now every buy-back on the exchange first sent coins there (confirmations, a withdrawal each way), and the price could move away in between.
+
+**The float.** What the bot keeps at the exchange is counted by its own books (`rebalance::Float`, the record `exchange-float`), never by the account's balance: the account is the owner's too. Top-ups add to the books, hedges and drains take from them, each once, by the batch's name. The target is the operator's to write (`hedge.json`: `{"xbt": sats, "btc": sats}`), and is never more than `FLOAT_MOST` (1 XBT, 0.012 BTC) whatever the file says. **Without the file there is no float and nothing below ever starts: the bot behaves as before.** Writing it is the owner's go-ahead to fund.
+
+**Three new kinds of batch** in the one state machine (`rebalance::Kind`; one batch at a time, every step saved first, as before):
+- `Hedge`: trades the float's coin at once, with no payment to the exchange first. Its baseline is the account less its own amount, so only that much is its own. Its order is marketable from the start, and goes no further than `undo`'s price for the bot's own deals (so never past break-even, all fees counted) nor more than 3% from the mid. The proceeds come home; what it did not spend stays as the float. It trades for half an hour at most; unfilled, it ends with the float whole and nothing booked.
+- `Topup`: one payment from the wallet to the pinned deposit address, to stay. BTC only from what the wallet has free beyond its own 0.02 float. Booked: its mining fee.
+- `Drain`: what the float holds beyond its target (all of it, with the file removed) is withdrawn to the bot's wallet, also while the bot is paused.
+
+**What is hedged.** Only the bot's swaps that are over (`buyer::unsettled` is left out): a sale still locked may yet be refunded. At least 1 XBT at a time, since the price a hedge may pay spreads the fixed fees over a batch of that size. A hedge that traded is booked as any batch is (`Rebalanced`, with its real BTC and XBT), so the position, the refill bid and the day's 9 XBT of batches all see it. While a batch is buying XBT, the board's refill bid leaves that amount out.
+
+**If the account holds less than the books say**, nothing starts and a person is told (`Hold`).
+
+**Costs, measured 2026-12-06:** reaching real depth on the book costs about 1.24% from the mid, the trade fee is 0.25%, and the exchange's XBT withdrawal fee is 0.0073 XBT (0.73% of a 1 XBT hedge, 0.24% of 3 XBT). The bot's last ten sales carried 3.4% to 10.6%.
+
+**Tests** (`bot/tests/rebalance.rs`): a sale bought back at once and the float refilled; a purchase sold; nothing hedged that is too small, unpriced, paused or beyond the float, with the owner's coins beside it untouched; an unfilled hedge; the drain; and a crash or lost answer at every single action of a hedge and its top-up, after which the account holds the owner's coins, the float by its books and at most dust, each batch booked once, nothing lost.
+
+### Round 67b: the reviewer's condition on round 67
+
+**A listing could be taken "to rebalance" for coins a hedge was already buying.** The takes' need came from the wallets alone; a batch's proceeds are in neither the wallets nor the position until home. While a hedge or an ordinary batch is fetching a coin, that coin's need is now none (`State::need_less_incoming`), held or not. Bargains taken on their own merits are unchanged.
+
+Noted, not changed: an unfilled hedge leaves no record, so it may be tried again each half hour (it costs nothing); a drain needs a price, and a `Hold` waits for `swapbot resume`, so removing `hedge.json` is not an emergency exit during a price outage (the coins stay at the exchange, counted).

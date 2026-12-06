@@ -509,6 +509,11 @@ fn status(ctx: &Ctx) {
             Err(e) => println!("wallet {}: {e}", name(c)),
         }
     }
+    if let Ok(Some(f)) = ctx.store.get::<rebalance::Float>("exchange-float") {
+        if f.pair() != (0, 0) {
+            println!("at the exchange (the hedging float, by the bot's books): {} XBT, {} BTC", coins(f.xbt), coins(f.btc));
+        }
+    }
     let recs = ctx.bot.records().unwrap_or_default();
     for (slot, side, size) in ladder() {
         let (cb, _) = coin_of(side);
@@ -996,6 +1001,11 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
         (price::float_excess(held(&stock, Coin::Btc), float).max(0) as f64 / b.mid) as u64
     });
     let mut refill_left = if covered { sold_open.max(over_float) } else { sold_open };
+    // What a batch on the exchange is buying back now is not bid for on the board as well: it
+    // becomes a deal only when it is home, and would be bought twice meanwhile.
+    if let Some(b) = rebal_state.batch().filter(|b| b.dir == rebalance::Dir::BtcToXbt && matches!(b.kind, rebalance::Kind::Deposit | rebalance::Kind::Hedge)) {
+        refill_left = refill_left.saturating_sub(b.xbt_value);
+    }
     for (slot_name, side, size) in ladder.clone() {
         let (cb, ca) = coin_of(side);
         // The deposit is the wallet of the coin given: never any other key. A slot's listing is
@@ -1281,7 +1291,7 @@ fn round(ctx: &mut Ctx, st: &mut LoopState) -> Result<(), Error> {
                 Ok((_, _, back)) => {
                     let (x, btc) = (held(&firm, Coin::Xbt) + back.0, held(&firm, Coin::Btc) + back.1);
                     let ((xt, _), (bt, _)) = price::targets(x as f64 + btc as f64 / b.mid, b.mid, &price::Config::default());
-                    (xt.saturating_sub(x), bt.saturating_sub(btc))
+                    rebal_state.need_less_incoming((xt.saturating_sub(x), bt.saturating_sub(btc)))
                 }
                 Err(_) => (0, 0),
             };
@@ -1527,6 +1537,16 @@ fn position(ctx: &Ctx) -> Result<Position, Error> {
     Ok((deals, net, back))
 }
 
+/// What the bot is to keep at the exchange for hedging, in sats: written by the operator as
+/// `hedge.json`. Absent: nothing is kept there.
+#[derive(Serialize, Deserialize)]
+struct HedgeTarget {
+    #[serde(default)]
+    xbt: u64,
+    #[serde(default)]
+    btc: u64,
+}
+
 /// One finished rebalancing batch, kept for the day's cap.
 #[derive(Serialize, Deserialize)]
 struct Rebalanced {
@@ -1600,6 +1620,12 @@ impl rebalance::Host for Hands<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &HashMap<&str, (u64, u64)>, spare: &HashMap<&str, Coins>, book: Option<(&price::Book, &price::Assets)>, fees: Option<price::Fees>, go: bool, reshaped: bool, board_first: bool, t: u64) -> Result<(), Error> {
     let state: rebalance::State = ctx.store.get("rebalance")?.unwrap_or_default();
+    // The float at the exchange, by the bot's own books. A hedge or a drain that had begun when the
+    // bot last stopped takes its amount out now, before anything else is read or done.
+    let mut float: rebalance::Float = ctx.store.get("exchange-float")?.unwrap_or_default();
+    if state.batch().is_some_and(|b| float.take(b)) {
+        ctx.store.put("exchange-float", &float)?;
+    }
     let idle = state == rebalance::State::Idle;
     // A batch starts only when both wallets were read this round and their coins are as read.
     let both = wallets.contains_key("XBT") && wallets.contains_key("BTC");
@@ -1677,8 +1703,44 @@ fn rebalance_round(ctx: &Ctx, ex: &NonKyc, pins: &rebalance::Pins, wallets: &Has
             cfg.first_btc_to_xbt &= r.bought < cfg.first_batch / 2;
         }
     }
+    // The standing balance at the exchange and what it may hedge (Mike, 2026-12-06). Its target is
+    // the operator's to write (`hedge.json`: sats of XBT and of BTC), and is never more than
+    // `FLOAT_MOST`; with none there is no float, and whatever the books still hold comes home.
+    // Hedged: the bot's own swaps that are over, as far as `undo` prices them (`buy_most`,
+    // `sell_most`); a sale still locked may yet be refunded, and waits.
+    let target = ctx.store.get::<HedgeTarget>("hedge")?.map_or((0, 0), |h| (h.xbt.min(rebalance::FLOAT_MOST.0), h.btc.min(rebalance::FLOAT_MOST.1)));
+    if target != (0, 0) || float.pair() != (0, 0) {
+        let (unsold, unbought) = buyer::unsettled(&ctx.bot.records()?, &ctx.bot.purchases()?);
+        let (open_sold, open_bought) = (net.max(0) as u64, (-net).max(0) as u64);
+        cfg.hedge = Some(rebalance::Hedge { float: float.pair(), target, buy: open_sold.saturating_sub(unsold), sell: open_bought.saturating_sub(unbought) });
+    }
     let (next, done) = rebalance::step(state, ex, &Hands { ctx, pins, spare }, w, market, done_today, go, t, &cfg);
-    if let Some(d) = done {
+    if next.batch().is_some_and(|b| float.take(b)) {
+        ctx.store.put("exchange-float", &float)?;
+    }
+    if let Some(d) = done.as_ref().filter(|d| d.b.kind != rebalance::Kind::Deposit) {
+        // A batch on the float. Its books first, by the batch's name (a crash before the state is
+        // saved repeats this, and changes nothing the second time).
+        if float.give(d) {
+            ctx.store.put("exchange-float", &float)?;
+        }
+        let cost = d.cost_xbt();
+        let sent = d.b.sats.saturating_sub(d.kept);
+        let traded = d.b.kind == rebalance::Kind::Hedge && rebalance::traded(d.b.dir, d.got_xbt, d.got_btc);
+        log(format!("rebalance: {:?} of {} XBT value ended: {} sats of XBT and {} of BTC came home, {} sats stay at the exchange; cost {cost} sats of XBT", d.b.kind, coins(d.b.xbt_value), d.got_xbt, d.got_btc, d.kept));
+        // A hedge that traded is a deal like any batch's, at what it really spent and got. One
+        // that did not, a top-up and a drain are no trade: only their fees are booked.
+        if traded {
+            ctx.store.put(&format!("rebal-{}", d.b.id), &Rebalanced { time: d.b.started, xbt: (d.b.xbt_value as u128 * sent as u128 / d.b.sats.max(1) as u128) as u64, traded: Some(true), share: Some(1.0), ended: t,
+                bought: if d.b.dir == rebalance::Dir::BtcToXbt { d.got_xbt } else { 0 },
+                sold: if d.b.dir == rebalance::Dir::XbtToBtc { rebalance::batch_sold(sent, 0, d.got_xbt, true) } else { 0 },
+                btc: Some(if d.b.dir == rebalance::Dir::XbtToBtc { d.got_btc } else { sent.saturating_sub(d.got_btc) }) })?;
+        }
+        if cost != 0 {
+            ctx.store.put(&format!("ledger-rebal-{}", d.b.id), &Entry { time: t, xbt: 0, pnl_xbt: -cost, mid: d.b.mid })?;
+        }
+    }
+    if let Some(d) = done.filter(|d| d.b.kind == rebalance::Kind::Deposit) {
         // Booked under the batch's own name before the batch is closed: a crash in between books
         // the same entries again, never twice over.
         let cost = d.cost_xbt();

@@ -14,6 +14,12 @@
 //! - the account is shared with Mike's own use: what it held when a batch began is never touched;
 //! - orders never go past a limit set when the batch begins: `max_slip` from the mid, or, undoing
 //!   the bot's own sales or purchases, as far as their price covers (`undo`);
+//! - a standing balance at the exchange (Mike, 2026-12-06: "have liquidity for XBT and SPM on
+//!   nonkyc that stays there, so that when trades are taken on lazswap, we can execute the inverse
+//!   trade (for profit) immediately") is the bot's `float` there: small, capped, counted by the
+//!   bot's own books and never by the account's balance. A `Hedge` batch trades out of it at once
+//!   and brings the proceeds home; a `Topup` batch refills it from the wallet; a `Drain` batch
+//!   brings what is beyond its target home. Without a target there is no float and none of these;
 //! - every stage has a deadline that runs with or without a price. Pausing the bot ends trading
 //!   and brings the coins home. Whatever cannot be finished ends in `Hold`, and a person is told.
 
@@ -44,6 +50,33 @@ impl Dir {
             Dir::BtcToXbt => Side::Buy,
         }
     }
+}
+
+/// What a batch is (see the module's notes on the float). Older records are `Deposit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    /// Wallet to exchange, trade, everything home.
+    #[default]
+    Deposit,
+    /// Trades the float's source coin at once; the proceeds come home, what is unspent stays.
+    Hedge,
+    /// Wallet to exchange, to stay: the float's refill. No trade.
+    Topup,
+    /// Float to wallet: what is beyond the target comes home. No trade.
+    Drain,
+}
+
+/// The standing balance and what may be hedged this round, in sats: (XBT, BTC).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Hedge {
+    /// What the bot's books say it keeps at the exchange.
+    pub float: (u64, u64),
+    /// What it is meant to keep there.
+    pub target: (u64, u64),
+    /// XBT of the bot's own finished sales still open, to buy back; of its finished purchases, to
+    /// sell. Only swaps that are over count: one still locked may yet be refunded.
+    pub buy: u64,
+    pub sell: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +118,13 @@ pub struct Cfg {
     pub trade_fee: f64,
     /// The smallest order worth placing, in sats of BTC.
     pub min_quote: u64,
+    /// The float at the exchange and what to hedge with it; `None`: no float (as before).
+    pub hedge: Option<Hedge>,
+    /// A hedge is at least this much, in sats of XBT value; it trades for at most `hedge_secs`,
+    /// and its order goes no further than `hedge_slip` from the mid (and never past `undo`'s price).
+    pub hedge_min: u64,
+    pub hedge_secs: u64,
+    pub hedge_slip: f64,
 }
 
 impl Default for Cfg {
@@ -109,6 +149,12 @@ impl Default for Cfg {
             lost_withdrawal_secs: 1800,
             trade_fee: 0.0025,
             min_quote: 2_000,
+            hedge: None,
+            // As `min_batch`: the price a hedge may pay (`undo`, `refill_keep`) spreads the fixed
+            // fees over a batch of that size, so a smaller one could cost more than it may.
+            hedge_min: SATS,
+            hedge_secs: 1800,
+            hedge_slip: 0.03,
         }
     }
 }
@@ -222,6 +268,8 @@ pub struct Batch {
     pub fee: u64,
     pub base: Base,
     pub started: u64,
+    #[serde(default)]
+    pub kind: Kind,
 }
 
 /// An order the bot means to have on the book under the name `cid`.
@@ -263,7 +311,81 @@ pub enum State {
     Hold { why: String, at: u64, was: Box<State> },
 }
 
+/// The most the bot may keep at the exchange, whatever its target says (Mike, 2026-12-06:
+/// "0.012 SPM + 1 XBT"): sats of XBT, of BTC.
+pub const FLOAT_MOST: (u64, u64) = (SATS, 1_200_000);
+
+/// The bot's own books of what it keeps at the exchange, in sats. The account is shared with its
+/// owner, so the balance there says nothing of whose the coins are: the float is what top-ups put
+/// there, less what hedges and drains took out. Each batch moves it once, by name.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Float {
+    pub xbt: u64,
+    pub btc: u64,
+    /// The moves already made ("out-<batch>", "in-<batch>"): the newest few.
+    #[serde(default)]
+    pub applied: Vec<String>,
+}
+
+impl Float {
+    pub fn pair(&self) -> (u64, u64) {
+        (self.xbt, self.btc)
+    }
+    fn once(&mut self, name: String) -> bool {
+        if self.applied.contains(&name) {
+            return false;
+        }
+        self.applied.push(name);
+        let n = self.applied.len();
+        self.applied.drain(..n.saturating_sub(40));
+        true
+    }
+    fn coin(&mut self, c: Coin) -> &mut u64 {
+        if c == Coin::Xbt { &mut self.xbt } else { &mut self.btc }
+    }
+    /// A hedge or a drain takes its whole amount out of the float when it begins. True if the
+    /// books changed (and must be saved before anything else is done).
+    pub fn take(&mut self, b: &Batch) -> bool {
+        if !matches!(b.kind, Kind::Hedge | Kind::Drain) || !self.once(format!("out-{}", b.id)) {
+            return false;
+        }
+        let c = self.coin(b.dir.source());
+        *c = c.saturating_sub(b.sats);
+        true
+    }
+    /// A finished hedge gives back what it did not spend; a top-up adds what it brought.
+    pub fn give(&mut self, d: &Done) -> bool {
+        if !matches!(d.b.kind, Kind::Hedge | Kind::Topup) || !self.once(format!("in-{}", d.b.id)) {
+            return false;
+        }
+        *self.coin(d.b.dir.source()) += d.kept.min(d.b.sats);
+        true
+    }
+}
+
 impl State {
+    /// The batch under way, held or not.
+    pub fn batch(&self) -> Option<&Batch> {
+        match self {
+            State::Idle => None,
+            State::Depositing { b, .. } | State::Trading { b, .. } | State::Settling { b, .. } => Some(b),
+            State::Hold { was, .. } => was.batch(),
+        }
+    }
+
+    /// What the wallets are short of (sats of XBT, of BTC) less what a batch on the exchange is
+    /// already fetching: a hedge or an ordinary batch buying XBT answers the XBT shortfall, one
+    /// selling answers the BTC shortfall, and until it is home neither the wallets nor the
+    /// position show it. A listing taken "to rebalance" meanwhile would buy the same coins twice
+    /// (review 67, Kimi). That side's need is none while such a batch runs, held or not.
+    pub fn need_less_incoming(&self, need: (u64, u64)) -> (u64, u64) {
+        match self.batch().filter(|b| matches!(b.kind, Kind::Deposit | Kind::Hedge)).map(|b| b.dir) {
+            Some(Dir::BtcToXbt) => (0, need.1),
+            Some(Dir::XbtToBtc) => (need.0, 0),
+            None => need,
+        }
+    }
+
     /// Wallet coins a payment to the exchange spends: nothing else may use them.
     /// Whether all the bot's coins are in its wallets (no batch away at the exchange). The loss
     /// pause counts only inventory beyond each coin's target when they are; while a batch is away
@@ -314,6 +436,9 @@ pub struct Done {
     pub b: Batch,
     pub got_xbt: u64,
     pub got_btc: u64,
+    /// Sats of the source coin that stay at the exchange as the bot's float: a hedge's unspent
+    /// part, a top-up's whole amount. 0 for a batch that brings everything home.
+    pub kept: u64,
 }
 
 /// Whether a finished batch traded at all: some of the other coin came back. A batch that came home
@@ -352,7 +477,8 @@ impl Done {
     /// What the batch cost, in sats of XBT at the mid it began at: fees, spread and slippage.
     pub fn cost_xbt(&self) -> i64 {
         let fee = if self.b.dir.source() == Coin::Xbt { self.b.fee as f64 } else { self.b.fee as f64 / self.b.mid };
-        (self.b.xbt_value as f64 + fee - self.got_xbt as f64 - self.got_btc as f64 / self.b.mid).round() as i64
+        let kept = if self.b.dir.source() == Coin::Xbt { self.kept as f64 } else { self.kept as f64 / self.b.mid };
+        (self.b.xbt_value as f64 + fee - self.got_xbt as f64 - self.got_btc as f64 / self.b.mid - kept).round() as i64
     }
 }
 
@@ -558,18 +684,75 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
             (state, None)
         }
         State::Idle => {
-            let Some(m) = market.filter(|_| go) else { return (State::Idle, None) };
-            let Some((dir, sats)) = plan(w, m.mid, done_today, cfg) else { return (State::Idle, None) };
-            let c = dir.source();
-            // Nothing is sent that the book could not trade near the mid now: in a thin market the
-            // coins would only travel there and back, for the fees.
-            let depth = if dir == Dir::XbtToBtc { m.takes.min(m.sell_most) } else { m.gives.min(m.buy_most) };
-            let value = if c == Coin::Xbt { sats } else { (sats as f64 / m.mid) as u64 };
-            if depth < cfg.min_batch {
-                host.log(format!("rebalance {dir:?}: wanted, but the exchange's book gives {depth} sats of XBT within the bot's price (a batch is at least {}); nothing sent", cfg.min_batch));
-                return (State::Idle, None);
+            let Some(m) = market else { return (State::Idle, None) };
+            let coin_of = |d: Dir| d.source();
+            let of = |pair: (u64, u64), c: Coin| if c == Coin::Xbt { pair.0 } else { pair.1 };
+            let value = |c: Coin, sats: u64| if c == Coin::Xbt { sats } else { (sats as f64 / m.mid) as u64 };
+            // What to do, in this order: hedge out of the float; an ordinary batch from the
+            // wallets; bring home what the float holds beyond its target; refill the float. A drain
+            // needs no `go`: a pause, or a target taken away, still brings the coins home.
+            let mut job: Option<(Kind, Dir, u64, f64)> = None;
+            if let (Some(h), true) = (cfg.hedge, go) {
+                for (dir, want) in [(Dir::BtcToXbt, h.buy), (Dir::XbtToBtc, h.sell)] {
+                    let c = coin_of(dir);
+                    let float = of(h.float, c);
+                    // Its order is marketable, and goes no further than the bot's own price for
+                    // the deals it undoes (`undo`), nor far from the mid.
+                    let (limit, depth) = match dir {
+                        Dir::BtcToXbt => (m.cap.min(m.mid * (1.0 + cfg.hedge_slip)), m.gives.min(m.buy_most)),
+                        Dir::XbtToBtc => (m.floor.max(m.mid * (1.0 - cfg.hedge_slip)), m.takes.min(m.sell_most)),
+                    };
+                    let xbt = want.min(depth).min(cfg.per_day.saturating_sub(done_today));
+                    let sats = match dir {
+                        Dir::BtcToXbt => ((xbt as f64 * limit * (1.0 + cfg.trade_fee)) as u64).min(float),
+                        Dir::XbtToBtc => xbt.min(float),
+                    };
+                    if job.is_none() && value(c, sats) >= cfg.hedge_min {
+                        job = Some((Kind::Hedge, dir, sats, limit));
+                    }
+                }
             }
-            let sats = if depth < value { (sats as f64 * (depth as f64 / value as f64)) as u64 } else { sats };
+            if job.is_none() && go {
+                if let Some((dir, sats)) = plan(w, m.mid, done_today, cfg) {
+                    let c = dir.source();
+                    // Nothing is sent that the book could not trade near the mid now: in a thin market the
+                    // coins would only travel there and back, for the fees.
+                    let depth = if dir == Dir::XbtToBtc { m.takes.min(m.sell_most) } else { m.gives.min(m.buy_most) };
+                    if depth < cfg.min_batch {
+                        host.log(format!("rebalance {dir:?}: wanted, but the exchange's book gives {depth} sats of XBT within the bot's price (a batch is at least {}); nothing sent", cfg.min_batch));
+                    } else {
+                        let v = value(c, sats);
+                        let sats = if depth < v { (sats as f64 * (depth as f64 / v as f64)) as u64 } else { sats };
+                        job = Some((Kind::Deposit, dir, sats, if dir == Dir::XbtToBtc { m.floor } else { m.cap }));
+                    }
+                }
+            }
+            if let (None, Some(h)) = (job, cfg.hedge) {
+                for dir in [Dir::BtcToXbt, Dir::XbtToBtc] {
+                    let c = coin_of(dir);
+                    let (float, target) = (of(h.float, c), of(h.target, c));
+                    // Beyond the target by more than a tenth of it (or any of it, with no target).
+                    if job.is_none() && float > target + target / 10 && value(c, float - target) >= cfg.hedge_min / 5 {
+                        job = Some((Kind::Drain, dir, float - target, 0.0));
+                    }
+                }
+                for dir in [Dir::BtcToXbt, Dir::XbtToBtc] {
+                    let c = coin_of(dir);
+                    let (float, target) = (of(h.float, c), of(h.target, c));
+                    // A fifth or more short: refilled from what the wallet has free beyond its own
+                    // float (BTC), never from coins a listing or a swap has a claim to.
+                    let spare = match c {
+                        Coin::Xbt => w.xbt_free,
+                        Coin::Btc => w.btc_free.min(w.btc.saturating_sub(cfg.btc_float.unwrap_or(0))),
+                    };
+                    let sats = target.saturating_sub(float).min(spare);
+                    if job.is_none() && go && float + target / 5 <= target && value(c, sats) >= cfg.hedge_min / 5 && sats * 5 >= target.saturating_sub(float) {
+                        job = Some((Kind::Topup, dir, sats, 0.0));
+                    }
+                }
+            }
+            let Some((kind, dir, sats, limit)) = job else { return (State::Idle, None) };
+            let c = dir.source();
             let (addr, bal) = match (ex.deposit_address(c), ex.balances()) {
                 (Ok(a), Ok(b)) => (a, b),
                 (a, b) => {
@@ -583,6 +766,33 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                 host.log("rebalance: the exchange account has open orders; no batch starts until it has none".into());
                 return (State::Idle, None);
             }
+            let xbt_value = value(c, sats);
+            let id = format!("{now:x}");
+            if matches!(kind, Kind::Hedge | Kind::Drain) {
+                // Out of the float: the coins are there already. The batch's baseline is the
+                // account less its own amount, so that exactly that much is its own. If the account
+                // holds less than the books say, nothing starts and a person is told.
+                let mut base = Base::of(&bal);
+                let there = if c == Coin::Xbt { &mut base.xbt } else { &mut base.btc };
+                if *there < sats {
+                    return hold(State::Idle, format!("the exchange account holds {} sats of {c:?}, less than the {sats} of the bot's float this batch would use", *there));
+                }
+                *there -= sats;
+                let b = Batch { id, dir, sats, xbt_value, mid: m.mid, limit, fee: 0, base, started: now, kind };
+                let next = if kind == Kind::Hedge {
+                    host.log(format!("rebalance {dir:?}: hedging {xbt_value} sats of XBT value out of the float at the exchange, no further than {limit:.8}"));
+                    // Marketable from the first order: stage 3 is the limit itself.
+                    State::Trading { b, at: now, stage: 3, seq: 0, order: None, ending: false }
+                } else {
+                    host.log(format!("rebalance: bringing {sats} sats of {c:?} home from the float at the exchange"));
+                    State::Settling { b, at: now, asks: Vec::new() }
+                };
+                if let Err(e) = host.save(&next) {
+                    host.log(format!("rebalance: the record cannot be saved ({e}); nothing started"));
+                    return (State::Idle, None);
+                }
+                return (next, None);
+            }
             if addr != host.deposit_pin(c) {
                 return hold(State::Idle, format!("the exchange's {c:?} deposit address is {addr}, not the pinned {}", host.deposit_pin(c)));
             }
@@ -593,9 +803,8 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                     return (State::Idle, None);
                 }
             };
-            let xbt_value = if c == Coin::Xbt { sats } else { (sats as f64 / m.mid) as u64 };
-            let b = Batch { id: format!("{now:x}"), dir, sats, xbt_value, mid: m.mid, limit: if dir == Dir::XbtToBtc { m.floor } else { m.cap }, fee, base: Base::of(&bal), started: now };
-            host.log(format!("rebalance {dir:?}: sending {sats} sats of {c:?} to the exchange ({})", tx.compute_txid()));
+            let b = Batch { id, dir, sats, xbt_value, mid: m.mid, limit, fee, base: Base::of(&bal), started: now, kind };
+            host.log(format!("rebalance {dir:?}: sending {sats} sats of {c:?} to the exchange ({}){}", tx.compute_txid(), if kind == Kind::Topup { ", to stay there as the float" } else { "" }));
             let next = State::Depositing { b, tx: tx.clone() };
             if let Err(e) = host.save(&next) {
                 host.log(format!("rebalance: the record cannot be saved ({e}); nothing sent"));
@@ -616,6 +825,11 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                 // The exchange takes no deposit fee; a hair is allowed for rounding.
                 Ok(bal) if b.base.ours(&bal, c) + b.sats / 1000 >= b.sats => {
                     host.log(format!("rebalance {:?}: the deposit is credited", b.dir));
+                    if b.kind == Kind::Topup {
+                        // It stays: the float's refill. The caller adds it to the books.
+                        let kept = b.sats;
+                        return (State::Idle, Some(Done { b, got_xbt: 0, got_btc: 0, kept }));
+                    }
                     return (State::Trading { b, at: now, stage: 0, seq: 0, order: None, ending: !go }, None);
                 }
                 Ok(_) => {}
@@ -632,7 +846,7 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
         }
         State::Trading { b, at, stage, seq, order, ending } => {
             let moved = market.is_some_and(|m| (m.mid / b.mid - 1.0).abs() > cfg.max_move);
-            let late = now.saturating_sub(at) > cfg.trade_secs;
+            let late = now.saturating_sub(at) > if b.kind == Kind::Hedge { cfg.hedge_secs } else { cfg.trade_secs };
             let ending = ending || !go || moved || late;
             let keep = |order: Option<Resting>| State::Trading { b: b.clone(), at, stage, seq, order, ending };
             if now.saturating_sub(at) > cfg.trade_secs + cfg.withdraw_secs {
@@ -777,6 +991,10 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                             if asks.iter().any(|a| a.xbt == xbt) {
                                 continue; // one withdrawal of each coin a batch
                             }
+                            // A hedge's unspent source coin stays at the exchange: it is the float.
+                            if b.kind == Kind::Hedge && c == b.dir.source() {
+                                continue;
+                            }
                             let fee = match ex.withdraw_fee(c) {
                                 Ok(f) => f,
                                 Err(e) => {
@@ -819,7 +1037,9 @@ pub fn step(state: State, ex: &dyn Exchange, host: &dyn Host, w: Wallets, market
                         // 3. All home: nothing of the batch is left there, and every withdrawal has arrived.
                         if trouble.is_empty() && asks.iter().all(|a| a.got.is_some()) {
                             let sum = |xbt: bool| asks.iter().filter(|a| a.xbt == xbt).filter_map(|a| a.got).sum::<u64>();
-                            let done = Done { b: b.clone(), got_xbt: sum(true), got_btc: sum(false) };
+                            // No more than it began with: a hedge keeps what it did not spend.
+                            let kept = if b.kind == Kind::Hedge { b.base.ours(&bal, b.dir.source()).min(b.sats) } else { 0 };
+                            let done = Done { b: b.clone(), got_xbt: sum(true), got_btc: sum(false), kept };
                             // Half of it missing is not a fee.
                             if done.cost_xbt() > b.xbt_value as i64 / 2 {
                                 let why = format!("only {} sats of XBT and {} of BTC came back of {} XBT value", done.got_xbt, done.got_btc, b.xbt_value);

@@ -593,7 +593,7 @@ fn a_batch_that_traded_nothing_holds_the_next_for_six_hours_either_way() {
 #[test]
 fn only_an_idle_rebalancer_lets_the_loss_pause_count_by_inventory() {
     use lazswap_bot::rebalance::{Ask, Base, Batch, Dir, State};
-    let b = |dir: Dir| Batch { id: "b".into(), dir, sats: 300_000_000, xbt_value: 300_000_000, mid: 0.003, limit: 0.0, fee: 0, base: Base::default(), started: 1 };
+    let b = |dir: Dir| Batch { kind: Kind::Deposit, id: "b".into(), dir, sats: 300_000_000, xbt_value: 300_000_000, mid: 0.003, limit: 0.0, fee: 0, base: Base::default(), started: 1 };
     let ask = |xbt: bool| Ask { xbt, sats: 1, at: 2, id: None, before: vec![], got: None };
     let tx = bitcoin::Transaction { version: bitcoin::transaction::Version::TWO, lock_time: bitcoin::absolute::LockTime::ZERO, input: vec![], output: vec![] };
     assert!(State::Idle.all_home());
@@ -733,4 +733,283 @@ fn an_open_position_with_no_priced_deal_undoes_nothing_and_a_sale_counts_its_pay
     // buy-back has the fee to recover too.
     let (xbt, btc) = open_price(&[(x, b)], x).unwrap();
     assert!(btc / (xbt as f64) < 170_000.0 / 60_000_000.0);
+}
+
+// ---- The float at the exchange: hedges, top-ups and drains (Mike, 2026-12-06) ----
+
+const OWNER_BTC: u64 = 500_000;
+const OWNER_XBT: u64 = 2 * X;
+const TARGET: (u64, u64) = (X, 1_200_000);
+
+/// A round as `rebalance_round` runs it: the float's books move once per batch, by name, around
+/// the step. The books are a second file on the bot's disk: a crash in the step leaves them as
+/// they were written.
+#[allow(clippy::too_many_arguments)]
+fn hround(w: &World, float: &RefCell<Float>, target: (u64, u64), buy: u64, sell: u64, wal: Wallets, go: bool, now: u64) -> Option<Done> {
+    let s = w.disk.borrow().clone();
+    if let Some(b) = s.batch() {
+        float.borrow_mut().take(b);
+    }
+    let pair = float.borrow().pair();
+    // What was booked before the state was saved stays booked through a crash at the save, as the
+    // bot's own records do (they are written under the batch's name first).
+    let booked: RefCell<Option<Done>> = RefCell::new(None);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let cfg = Cfg { first_xbt_to_btc: false, first_btc_to_xbt: false, btc_float: Some(2_000_000), hedge: Some(Hedge { float: pair, target, buy, sell }), ..Cfg::default() };
+        let (next, done) = step(s, w, w, wal, market(MID), 0, go, now, &cfg);
+        if let Some(b) = next.batch() {
+            float.borrow_mut().take(b);
+        }
+        if let Some(d) = &done {
+            float.borrow_mut().give(d);
+        }
+        *booked.borrow_mut() = done;
+        let _ = w.save(&next);
+    }));
+    booked.into_inner()
+}
+
+/// The account as it stands with the owner's own coins and the bot's float on it.
+fn with_float(float: (u64, u64)) -> (World, RefCell<Float>) {
+    let w = World::default();
+    {
+        let mut b = w.bal.borrow_mut();
+        b.xbt.available = OWNER_XBT + float.0;
+        b.btc.available = OWNER_BTC + float.1;
+    }
+    (w, RefCell::new(Float { xbt: float.0, btc: float.1, applied: Vec::new() }))
+}
+
+/// The wallets of a bot that keeps its BTC float at home and has some to spare.
+fn wallets() -> Wallets {
+    Wallets { xbt: 10 * X, xbt_free: 10 * X, btc: 3_000_000, btc_free: 3_000_000 }
+}
+
+/// What the account holds beyond the owner's coins and the float's books: (XBT, BTC), signed.
+fn beyond(w: &World, float: &RefCell<Float>) -> (i64, i64) {
+    let (b, f) = (*w.bal.borrow(), float.borrow().pair());
+    ((b.xbt.available + b.xbt.held) as i64 - (OWNER_XBT + f.0) as i64, (b.btc.available + b.btc.held) as i64 - (OWNER_BTC + f.1) as i64)
+}
+
+/// A sale of 1 XBT to buy back (`sale` true) or a purchase of 1 XBT to sell: rounds until the
+/// hedge is done and the float is whole again, or 300 have passed. The position is hedged once.
+fn hedge_run(w: &World, float: &RefCell<Float>, sale: bool) -> Vec<Done> {
+    let (mut done, mut now) = (Vec::new(), 1_000);
+    for _ in 0..300 {
+        now += 90;
+        let hedged = done.iter().any(|d: &Done| d.b.kind == Kind::Hedge && (d.got_xbt > 0 || d.got_btc > 0));
+        let open = if hedged { 0 } else { X };
+        if let Some(d) = hround(w, float, TARGET, if sale { open } else { 0 }, if sale { 0 } else { open }, wallets(), true, now) {
+            // Booked under the batch's name: a second booking of the same batch replaces the first.
+            done.retain(|x: &Done| x.b.id != d.b.id);
+            done.push(d);
+        }
+        w.tick();
+        let whole = float.borrow().xbt * 10 >= TARGET.0 * 9 && float.borrow().btc * 10 >= TARGET.1 * 9;
+        if hedged && whole && *w.disk.borrow() == State::Idle || matches!(*w.disk.borrow(), State::Hold { .. }) {
+            break;
+        }
+    }
+    done
+}
+
+#[test]
+fn a_finished_sale_is_bought_back_at_once_out_of_the_float_and_the_float_is_refilled_from_the_wallet() {
+    let (w, float) = with_float(TARGET);
+    // The first round: an order at once, with nothing sent to the exchange first.
+    hround(&w, &float, TARGET, X, 0, wallets(), true, 1_000);
+    assert!(matches!(*w.disk.borrow(), State::Trading { .. }), "{:?}", w.log.borrow());
+    hround(&w, &float, TARGET, X, 0, wallets(), true, 1_001);
+    assert_eq!(w.orders.borrow().len(), 1, "{:?}", w.log.borrow());
+    assert!(w.deposits.borrow().is_empty());
+    let (side, price, xbt) = { let o = &w.orders.borrow()[0]; (o.side, o.price, o.xbt) };
+    assert_eq!(side, Side::Buy);
+    // No further than the bot's own price for the sale (the cap), and for about 1 XBT.
+    assert!(price <= MID * 1.015 + 1e-12 && price > MID);
+    assert!(xbt > 95 * X / 100 && xbt <= X, "{xbt}");
+    // While it trades, its amount is out of the float's books.
+    assert!(float.borrow().btc < TARGET.1 - 250_000);
+    let done = hedge_run(&w, &float, true);
+    assert_eq!(*w.disk.borrow(), State::Idle, "{:?}", w.log.borrow());
+    let hedge = done.iter().find(|d| d.b.kind == Kind::Hedge).expect("a hedge");
+    // The XBT came home; no BTC was withdrawn (what was not spent stays).
+    assert!(hedge.got_xbt > 98 * X / 100 && hedge.got_btc == 0, "{hedge:?}");
+    assert!(hedge.cost_xbt() > 0 && hedge.cost_xbt() < X as i64 / 30, "cost {}", hedge.cost_xbt());
+    // Then the float was refilled by one payment from the wallet, which stays there.
+    let top = done.iter().find(|d| d.b.kind == Kind::Topup).expect("a top-up");
+    assert_eq!((top.got_xbt, top.got_btc, top.kept), (0, 0, top.b.sats));
+    assert!((top.cost_xbt() - (top.b.fee as f64 / MID).round() as i64).abs() <= 1, "a top-up costs its mining fee only: {}", top.cost_xbt());
+    assert_eq!(w.deposits.borrow().len(), 1);
+    assert_eq!(float.borrow().pair(), TARGET, "whole again");
+    // The account: the owner's coins and the float, to the sat in BTC; no XBT of the bot's left
+    // but dust under a withdrawal's fee.
+    let (x, b) = beyond(&w, &float);
+    assert_eq!(b, 0);
+    assert!((0..=2 * FEE_X as i64).contains(&x), "{x}");
+}
+
+#[test]
+fn a_finished_purchase_is_sold_at_once_out_of_the_float() {
+    let (w, float) = with_float(TARGET);
+    let done = hedge_run(&w, &float, false);
+    assert_eq!(*w.disk.borrow(), State::Idle, "{:?}", w.log.borrow());
+    let hedge = done.iter().find(|d| d.b.kind == Kind::Hedge).expect("a hedge");
+    assert_eq!(w.orders.borrow()[0].side, Side::Sell);
+    assert!(w.orders.borrow()[0].price >= MID * 0.985 - 1e-12);
+    assert!(hedge.got_btc > 270_000 && hedge.got_xbt == 0, "{hedge:?}");
+    assert!(done.iter().any(|d| d.b.kind == Kind::Topup && d.b.dir == Dir::XbtToBtc));
+    assert_eq!(float.borrow().pair(), TARGET);
+    let (x, b) = beyond(&w, &float);
+    assert_eq!(x, 0);
+    assert!((0..=2 * FEE_B as i64).contains(&b), "{b}");
+}
+
+#[test]
+fn nothing_is_hedged_that_is_too_small_unpriced_or_beyond_the_float_and_the_owners_coins_are_never_used() {
+    // Too small a position: no order, nothing moves.
+    let (w, float) = with_float(TARGET);
+    hround(&w, &float, TARGET, X / 2, 0, wallets(), true, 1_000);
+    assert_eq!(*w.disk.borrow(), State::Idle);
+    assert!(w.orders.borrow().is_empty());
+    // A position the bot's own prices do not cover (`undo` gives 0): nothing.
+    let m = Market { buy_most: 0, sell_most: 0, ..market(MID).unwrap() };
+    let cfg = Cfg { btc_float: Some(2_000_000), hedge: Some(Hedge { float: TARGET, target: TARGET, buy: X, sell: X }), ..Cfg::default() };
+    let balanced = Wallets { xbt: 10 * X, xbt_free: 10 * X, btc: 2_000_000, btc_free: 2_000_000 };
+    assert_eq!(step(State::Idle, &w, &w, balanced, Some(m), 0, true, 1_000, &cfg).0, State::Idle);
+    // A sale larger than the float buys back only what the float pays for: with 0.004 BTC there
+    // that is about 1.4 XBT at this price, and the owner's 0.005 BTC beside it is untouched.
+    let small = (0, 400_000);
+    let (w, float) = with_float(small);
+    hround(&w, &float, small, 3 * X, 0, wallets(), true, 1_000);
+    hround(&w, &float, small, 3 * X, 0, wallets(), true, 1_001);
+    let b = *w.bal.borrow();
+    assert_eq!(b.btc.available + b.btc.held, OWNER_BTC + 400_000);
+    assert!(b.btc.available >= OWNER_BTC, "the owner's BTC is not in the order: {b:?}");
+    assert!(w.orders.borrow()[0].xbt < 3 * X / 2);
+    // A float too small for a whole batch (the fixed fees are priced over 1 XBT): no hedge.
+    let (w, float) = with_float((0, 120_000));
+    hround(&w, &float, (0, 120_000), 3 * X, 0, Wallets { btc: 2_000_000, btc_free: 2_000_000, ..wallets() }, true, 1_000);
+    assert_eq!(*w.disk.borrow(), State::Idle);
+    // Paused: no hedge starts.
+    let (w, float) = with_float(TARGET);
+    hround(&w, &float, TARGET, X, 0, wallets(), false, 1_000);
+    assert_eq!(*w.disk.borrow(), State::Idle);
+    // The books say more than the account holds: nothing starts, and a person is told.
+    let (w, float) = with_float(TARGET);
+    w.bal.borrow_mut().btc.available = 100_000;
+    hround(&w, &float, TARGET, X, 0, wallets(), true, 1_000);
+    assert!(matches!(&*w.disk.borrow(), State::Hold { why, .. } if why.contains("less than")), "{:?}", w.disk.borrow());
+    assert_eq!(float.borrow().pair(), TARGET, "the books are as they were");
+}
+
+#[test]
+fn a_hedge_that_does_not_fill_ends_with_the_float_whole_and_nothing_booked() {
+    let (w, float) = with_float(TARGET);
+    w.no_fill.set(true);
+    let (mut done, mut now) = (Vec::new(), 1_000);
+    for _ in 0..40 {
+        now += 90;
+        done.extend(hround(&w, &float, TARGET, X, 0, wallets(), true, now));
+        w.tick();
+        if !done.is_empty() { break; }
+    }
+    assert_eq!(done.len(), 1, "{:?}", w.log.borrow());
+    assert!(now - 1_000 >= 1800 && now - 1_000 < 1800 + 900, "over after half an hour: {}", now - 1_000);
+    assert_eq!((done[0].got_xbt, done[0].got_btc, done[0].kept), (0, 0, done[0].b.sats));
+    assert_eq!(done[0].cost_xbt(), 0);
+    assert_eq!(float.borrow().pair(), TARGET);
+    assert_eq!(beyond(&w, &float), (0, 0));
+    assert!(w.orders.borrow().iter().all(|o| o.closed), "no order left on the book");
+    assert!(w.paid.borrow().is_empty() && w.deposits.borrow().is_empty());
+}
+
+#[test]
+fn with_its_target_taken_away_the_float_comes_home_also_while_paused() {
+    let (w, float) = with_float(TARGET);
+    let (mut done, mut now) = (Vec::new(), 1_000);
+    for _ in 0..80 {
+        now += 90;
+        done.extend(hround(&w, &float, (0, 0), 0, 0, wallets(), false, now));
+        w.tick();
+    }
+    assert_eq!(*w.disk.borrow(), State::Idle, "{:?}", w.log.borrow());
+    assert_eq!(done.len(), 2, "one drain of each coin: {done:?}");
+    assert!(done.iter().all(|d| d.b.kind == Kind::Drain && d.kept == 0));
+    assert_eq!(float.borrow().pair(), (0, 0));
+    assert_eq!(w.home.get(), (TARGET.0 - FEE_X, TARGET.1 - FEE_B), "all of it, less the exchange's withdrawal fees");
+    assert_eq!(beyond(&w, &float), (0, 0));
+    assert!(w.orders.borrow().is_empty() && w.deposits.borrow().is_empty());
+    // A top-up: none while paused; and never more than the target, from what the wallet has
+    // beyond its own 0.02 BTC float.
+    let (w, float) = with_float((0, 0));
+    hround(&w, &float, TARGET, 0, 0, wallets(), false, 1_000);
+    assert_eq!(*w.disk.borrow(), State::Idle);
+    hround(&w, &float, TARGET, 0, 0, wallets(), true, 1_000);
+    let now = w.disk.borrow().clone();
+    match now {
+        State::Depositing { b, .. } => assert_eq!((b.kind, b.dir, b.sats), (Kind::Topup, Dir::BtcToXbt, 1_000_000)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_crash_or_a_lost_answer_at_any_action_of_a_hedge_keeps_the_books_and_the_account_in_step() {
+    std::panic::set_hook(Box::new(|i| { if std::env::var("SHOW").is_ok() && !i.to_string().contains("crash") { eprintln!("{i}") } }));
+    let mut tried = 0;
+    for sale in [true, false] {
+        let (clean, float) = with_float(TARGET);
+        hedge_run(&clean, &float, sale);
+        assert!(clean.writes.get() > 5);
+        for n in 1..=clean.writes.get() + 3 {
+            for f in [Fault::CrashBefore, Fault::CrashAfter, Fault::LostDone, Fault::LostNotDone, Fault::Refused] {
+                let (w, float) = with_float(TARGET);
+                w.fault.set(Some((n, f)));
+                let done = hedge_run(&w, &float, sale);
+                tried += 1;
+                let at = format!("sale {sale}, action {n}, {f:?}: {:?} float {:?}\n{}", w.disk.borrow(), float.borrow(), w.log.borrow().join("\n"));
+                assert_eq!(*w.disk.borrow(), State::Idle, "did not finish: {at}");
+                // Each batch is booked once.
+                let mut ids: Vec<&str> = done.iter().map(|d| d.b.id.as_str()).collect();
+                ids.sort();
+                ids.dedup();
+                assert_eq!(ids.len(), done.len(), "a batch finished twice: {at}");
+                // The account holds the owner's coins, the float by its books, and at most dust.
+                let (x, b) = beyond(&w, &float);
+                assert!((0..=2 * FEE_X as i64).contains(&x) && (0..=2 * FEE_B as i64).contains(&b), "beyond the books: {x} XBT sats, {b} BTC sats: {at}");
+                let left = *w.bal.borrow();
+                assert_eq!(left.xbt.held + left.btc.held, 0, "{at}");
+                assert!(float.borrow().xbt <= TARGET.0 && float.borrow().btc <= TARGET.1, "never more than the target: {at}");
+                // Nothing lost: wallets, float and what is on its way add up, but for fees and spread.
+                let value = |(x, b): (u64, u64)| x as f64 + b as f64 / MID;
+                let before = value(TARGET);
+                let after = value(float.borrow().pair()) + value(w.home.get()) - value(w.out.get());
+                assert!(after > before - 0.04 * X as f64 && after < before + 0.01 * X as f64, "before {before}, after {after}: {at}");
+            }
+        }
+    }
+    let _ = std::panic::take_hook();
+    assert!(tried > 80, "{tried}");
+}
+
+#[test]
+fn while_a_batch_fetches_a_coin_no_listing_is_taken_to_rebalance_that_coin() {
+    // Review 67 (Kimi): a finished sale leaves the XBT wallet short; a hedge is buying it back.
+    let short = (3 * X, 500_000);
+    assert_eq!(State::Idle.need_less_incoming(short), short);
+    let (w, float) = with_float(TARGET);
+    hround(&w, &float, TARGET, X, 0, wallets(), true, 1_000);
+    let hedging = w.disk.borrow().clone();
+    assert!(matches!(hedging.batch(), Some(b) if b.kind == Kind::Hedge && b.dir == Dir::BtcToXbt));
+    assert_eq!(hedging.need_less_incoming(short), (0, 500_000), "no XBT is bought on the board for it as well");
+    // Held, it is the same: its coins are still on their way.
+    let held = State::Hold { why: "x".into(), at: 1, was: Box::new(hedging.clone()) };
+    assert_eq!(held.need_less_incoming(short), (0, 500_000));
+    // A batch selling XBT answers the BTC side; a top-up and a drain fetch nothing.
+    let b = hedging.batch().unwrap().clone();
+    let selling = State::Settling { b: Batch { dir: Dir::XbtToBtc, kind: Kind::Deposit, ..b.clone() }, at: 1, asks: Vec::new() };
+    assert_eq!(selling.need_less_incoming(short), (3 * X, 0));
+    for kind in [Kind::Topup, Kind::Drain] {
+        let s = State::Settling { b: Batch { kind, ..b.clone() }, at: 1, asks: Vec::new() };
+        assert_eq!(s.need_less_incoming(short), short);
+    }
 }

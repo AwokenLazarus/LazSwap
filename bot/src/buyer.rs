@@ -207,6 +207,20 @@ pub fn deals(records: &[crate::seller::Record], takes: &[Purchase]) -> (Vec<Deal
     (out, back)
 }
 
+/// XBT of the bot's deals whose swap is not over yet, (sold, bought): a sale still locked may be
+/// refunded, a purchase still under way may come back. The hedge on the exchange leaves these
+/// alone until they are done. Counted at the full amount, never less than `deals` counts them.
+pub fn unsettled(records: &[crate::seller::Record], takes: &[Purchase]) -> (u64, u64) {
+    let (mut sold, mut bought) = (0u64, 0u64);
+    for r in records.iter().filter(|r| r.lock_b_tx.is_some() && !r.phase.is_final()) {
+        if r.terms.chain_b == Coin::Xbt { sold += r.terms.amount_b + at(r.terms.fee_rate_b, price::VB_LOCK) } else { bought += r.terms.amount_a }
+    }
+    for p in takes.iter().filter(|p| !p.phase.is_final()) {
+        if p.terms.chain_a == Coin::Xbt { sold += p.terms.amount_a + p.pay_fee } else { bought += p.terms.amount_b }
+    }
+    (sold, bought)
+}
+
 impl Purchase {
     /// Its size in sats of XBT.
     pub fn xbt(&self) -> u64 {
