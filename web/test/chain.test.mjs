@@ -532,3 +532,37 @@ test("coins are agreed on by their confirmed set; every unconfirmed coin any exp
   assert.deepEqual((await chain({ [A]: withUtxo([ok]), [B]: withUtxo([ok]), [C]: liar }).utxos("addr")).filter((u) => u.confirmed).length, 1);
   await assert.rejects(chain({ [A]: withUtxo([ok]), [B]: liar, [C]: withUtxo([]) }).utxos("addr"), NoQuorum);
 });
+
+// A raw transaction with one input spending `txid:vout` (and one empty output).
+const rawSpending = (txid, vout) => "02000000" + "01" + txid.match(/../g).reverse().join("") + vout.toString(16).padStart(2, "0") + "000000" + "00" + "ffffffff" + "01" + "0000000000000000" + "00" + "00000000";
+
+test("a payment can be copied to the other chain only while every coin it spends is still unspent there", async () => {
+  // A buyer's report, 2026-12-06: refused although the coin had been moved on XBT weeks before.
+  const { replayable, inputsOf } = await import("../chain.mjs");
+  const COIN = "c1".repeat(32), PAY = "d2".repeat(32), MOVE = "e3".repeat(32);
+  const payHex = rawSpending(COIN, 0);
+  assert.deepEqual(inputsOf(payHex), [[COIN, 0]]);
+  // The other chain: the coin's transaction is there (shared history), deep in the chain.
+  const base = () => ({ ...honest(), [`/tx/${COIN}/hex`]: "0200", [`/tx/${COIN}/status`]: { confirmed: true, block_height: 10, block_hash: HASH } });
+  const all = (ex) => chain({ [A]: ex(), [B]: ex(), [C]: ex() });
+  // Unspent there: it can be copied.
+  const unspent = () => ({ ...base(), [`/tx/${COIN}/outspends`]: [{ spent: false }] });
+  assert.equal(await replayable(all(unspent), PAY, payHex), true);
+  // Moved there in a buried block, by a transaction whose bytes spend it: never copyable.
+  const moved = (height) => () => ({ ...base(), [`/tx/${COIN}/outspends`]: [{ spent: true, txid: MOVE }], [`/tx/${MOVE}/hex`]: rawSpending(COIN, 0), [`/tx/${MOVE}/status`]: { confirmed: true, block_height: height, block_hash: HASH } });
+  assert.equal(await replayable(all(moved(50)), PAY, payHex), false);
+  // Moved only just now (shallow), or only in a mempool: it may yet come back, so still copyable.
+  assert.equal(await replayable(all(moved(99)), PAY, payHex), true);
+  const pending = () => ({ ...base(), [`/tx/${COIN}/outspends`]: [{ spent: true, txid: MOVE }], [`/tx/${MOVE}/hex`]: rawSpending(COIN, 0) });
+  assert.equal(await replayable(all(pending), PAY, payHex), true);
+  // An explorer that names a spender whose bytes do not spend the coin proves nothing.
+  const liar = () => ({ ...base(), [`/tx/${COIN}/outspends`]: [{ spent: true, txid: MOVE }], [`/tx/${MOVE}/hex`]: rawSpending("f4".repeat(32), 0), [`/tx/${MOVE}/status`]: { confirmed: true, block_height: 50, block_hash: HASH } });
+  assert.equal(await replayable(all(liar), PAY, payHex), true);
+  // A coin the other chain never had: nothing to copy with.
+  assert.equal(await replayable(all(honest), PAY, payHex), false);
+  // Already there itself: a copy exists.
+  const copied = () => ({ ...unspent(), [`/tx/${PAY}/hex`]: payHex, [`/tx/${PAY}/status`]: { confirmed: true, block_height: 90, block_hash: HASH } });
+  assert.equal(await replayable(all(copied), PAY, payHex), true);
+  // The other chain unreadable is not an answer.
+  await assert.rejects(replayable(chain({ [A]: "down", [B]: "down", [C]: unspent() }), PAY, payHex));
+});

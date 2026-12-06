@@ -784,3 +784,13 @@ The page's void spends exactly the lock's own inputs, all still unspent, and a l
 |---|---|
 | The bot's refund of lock B is signed once, at the listing's rate; while it does not confirm the buyer can still collect, after taking its own payment back | `Seller::refund_at` (engine): the refund signed again at another rate, same lock, time and refund script. Bot, phase `Locked`: an hour after the refund's time, still unconfirmed, with chain B's going rate above what it pays: signed at one and a half times the going rate (at most `MAX_FEE_RATE`, a fee of at most a twentieth of the coin), saved (`refund_tx`, `refund_bumped_rate`), then sent. Again later only if a quarter above the last. New wasm `c4626e98…` (the page does not call it) |
 | Wallet-absorbed quotes were priced from the book's mid, which a small order at the top of a thin book moves by up to the cross band (5%), more than the 4% margin | The mid used for a slot is the higher of the book's mid and the cross price when the bot sells XBT, the lower when it buys: a propped mid moves the bot's price only in the bot's favour |
+
+## The replay check refused coins already moved on XBT (a buyer's report, 2026-12-06)
+
+A buyer paying SPM was told "your payment was made from coins that also exist on the XBT chain" and the swap stopped. They had moved those coins on XBT weeks before (to split them), so the payment could not be copied there.
+
+| Cause | Fix |
+|---|---|
+| The page (`web/flow.mjs`, phase `pay`) and the server (`take`) asked only whether the payment's parent transactions existed on XBT. That is true of every coin from before the split, moved or not | `replayable(there, txid, hex)` in `web/chain.mjs`, used by both: a payment can be copied if it is already on the other chain, or if every coin it spends exists there and has not been spent there in a buried block. `Chain.spentFor(txid, vout, depth = 6)`: any explorer may name the spender; the spender is read by quorum, must be `depth` blocks deep, and its bytes must spend that output. Unspent, spent only in a mempool or shallowly, or unknown: still treated as copyable. The other chain unreadable is still no answer |
+
+Checked against the live XBT explorers with the buyer's payment: copyable = false, so it would now be taken.

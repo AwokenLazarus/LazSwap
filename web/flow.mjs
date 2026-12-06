@@ -13,7 +13,7 @@
 //   store   { get(key), set(key, value), keys() } kept on the user's device
 //   clock   () -> Unix seconds
 
-import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE, inputsOf, paidBy, depositCoins, depositNeed } from "./chain.mjs";
+import { lockSpends, payOut, CLAIM_BUMP_AFTER, CLAIM_BUMP_ALL_BEFORE, inputsOf, paidBy, depositCoins, depositNeed, replayable } from "./chain.mjs";
 export { inputsOf, paidBy };
 
 // XBT: 6 (Mike, 2026-12-04; was 3): a reorg on the smaller chain is the risk.
@@ -609,7 +609,7 @@ export class Flow {
       const there = this.chains[OTHER[terms.chain_a]];
       let twin = false;
       try {
-        for (const txid of [chosen.txid, ...inputsOf(seen.hex).map(([t]) => t)]) if ((twin = !!(await there.tx(txid)))) break;
+        twin = await replayable(there, chosen.txid, seen.hex);
       } catch (e) {
         return this.save(this.note(rec, null, `Payment confirmed. Checking that it cannot be copied to the ${OTHER[terms.chain_a] === "btc" ? "SPM" : "XBT"} chain (${e.message}); trying again.`));
       }

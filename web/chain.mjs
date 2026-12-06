@@ -91,6 +91,26 @@ export class Chain {
     return { txid, hex, confirmations, blockHash };
   }
 
+  // Whether output `vout` of `txid` has been spent on this chain by a transaction buried
+  // `depth` blocks deep. Any explorer may name the spender; the spender itself is then read by
+  // quorum, must have the depth, and its bytes must spend that output. False when no such spender
+  // is found (unspent, spent only in a mempool, or not known), which callers treat as "may still
+  // be spent later". Throws when the chain cannot be read.
+  async spentFor(txid, vout, depth = 6) {
+    const answers = await this.#all(`/tx/${txid}/outspends`, "json");
+    if (answers.length < this.quorum) throw new NoQuorum(`explorers do not answer for /tx/${txid}/outspends (${answers.length} answered)`);
+    const named = new Set();
+    for (const [, list] of answers) {
+      const e = Array.isArray(list) ? list[vout] : null;
+      if (e?.spent === true && typeof e.txid === "string" && /^[0-9a-f]{64}$/.test(e.txid)) named.add(e.txid);
+    }
+    for (const id of named) {
+      const s = await this.tx(id);
+      if (s && s.confirmations >= depth && inputsOf(s.hex).some(([t, v]) => t === txid && v === vout)) return true;
+    }
+    return false;
+  }
+
   // Whether ANY explorer shows this transaction, in a block or in its mempool. Not agreement: one
   // answer is enough, and one explorer can say yes to anything. For the one question where a
   // single sighting matters: has a transaction that carries a secret reached anyone at all.
@@ -257,6 +277,24 @@ export async function payOut(chain, ladder, { firstSent, now, refundTime, after 
     sent = await chain.broadcast(ladder[step].hex);
   }
   return { txid: ladder[step].txid, confirmations: 0, step, sent };
+}
+
+// Whether a payment made on one chain can be copied onto the other (`there`): the two chains
+// share their history up to the split, so a payment that spends only coins from before it is
+// valid on both. It can be copied if it is already there, or if every coin it spends exists
+// there and is not spent there for good. A coin the other chain never had, or one already spent
+// there in a buried block (its owner moved it, as people do to split their coins), makes the
+// copy impossible for ever (2026-12-06: the check asked only whether the spent coins' parent
+// transactions existed on the other chain, which is true of every coin from before the split,
+// moved or not; a buyer who had split their coins weeks earlier was refused). Throws when the
+// other chain cannot be read: that is not an answer.
+export async function replayable(there, txid, hex) {
+  if (await there.tx(txid)) return true;
+  for (const [t, v] of inputsOf(hex)) {
+    if (!(await there.tx(t))) return false;
+    if (await there.spentFor(t, v)) return false;
+  }
+  return true;
 }
 
 // ---- Raw transactions (shared by the page and the server)

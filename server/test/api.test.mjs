@@ -23,6 +23,8 @@ class FakeChain {
   }
   async tip() { return { height: 1000, hash: "00", time: this.time, mediantime: this.time - 3600 }; }
   async tx(txid) { return this.txs.get(txid) || null; }
+  // Outputs spent on this chain in a buried block: "txid:vout".
+  async spentFor(txid, vout) { return (this.gone ||= new Set()).has(`${txid}:${vout}`); }
   async utxos(address) { return this.coins.get(address) || []; }
   // As web/chain.mjs `spends`: what looks like a spend of the output, unproven.
   async spends(txid, vout) {
@@ -1586,6 +1588,12 @@ test("a Bitcoin payment spending a coin the XBT chain also has is refused, and a
   const parent = [...env.chains.xbt.txs.keys()][0];
   env.chains.xbt.txs.set("cc".repeat(32), env.chains.xbt.txs.get(parent));
   await assert.rejects(post(env, `/api/listings/${id}/take`, request), (e) => e.status === 400 && /copied to the XBT chain/.test(e.message));
+  // The same coin, already moved on XBT in a buried block (its owner split their coins): the
+  // payment can never be copied there, and the take goes through (a buyer's report, 2026-12-06:
+  // refused although the coin had been moved on XBT weeks before).
+  (env.chains.xbt.gone ||= new Set()).add(`${"cc".repeat(32)}:0`);
+  await post(env, `/api/listings/${id}/take`, request);
+  assert.equal((await get(env, `/api/listings/${id}`)).status, "taken");
   // XBT unreadable: not "no copy", a refusal for now.
   const env2 = world();
   const two = await list(env2, null);

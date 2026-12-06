@@ -1,7 +1,7 @@
 // The LazSwap server: a listings board, a mailbox between the two parties of a swap, and a
 // watchtower (watch.mjs). It never holds a key or a coin. What it stores can at worst be
 // withheld: every transaction it keeps pays an address fixed by the party that signed it.
-import { inputsOf, depositCoins } from "../../web/chain.mjs";
+import { depositCoins, replayable } from "../../web/chain.mjs";
 //
 // `env` is { store, swap, chains: {btc, xbt}, now(), mail(to, subject, text), network }.
 //   swap   the wasm function (web/lazswap.mjs)
@@ -402,11 +402,11 @@ async function take(env, id, body, ip) {
   // The payment itself, or any coin it spends, on XBT: either can be copied there (review 18b).
   // An unreadable XBT chain refuses the take for now: never "not a copy" by default.
   if (l.terms.chain_a === "btc") {
-    for (const txid of [checked.lock_a_txid, ...inputsOf(seen.hex).map(([t]) => t)]) {
-      let there;
-      try { there = await env.chains.xbt.tx(txid); } catch { throw new HttpError(503, "the XBT chain cannot be read right now, try again"); }
-      if (there) throw bad("this payment can be copied to the XBT chain (it spends coins from before the split): it is refunded, not taken");
-    }
+    // Copyable only if it is there already, or every coin it spends is still unspent there: a
+    // coin already moved on XBT in a buried block cannot be spent there again (2026-12-06).
+    let copy;
+    try { copy = await replayable(env.chains.xbt, checked.lock_a_txid, seen.hex); } catch { throw new HttpError(503, "the XBT chain cannot be read right now, try again"); }
+    if (copy) throw bad("this payment can be copied to the XBT chain (it spends coins from before the split that are still unspent there): it is refunded, not taken");
   }
   // The refund the watchtower will hold: it must be a spend of that same payment.
   const vout = env.swap({ op: "find_output", tx: seen.hex, script: checked.lock_a_script }).vout;

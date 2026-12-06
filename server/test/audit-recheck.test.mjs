@@ -19,6 +19,7 @@ const sha = async (text) => [...new Uint8Array(await crypto.subtle.digest("SHA-2
 class Chain {
   constructor() { this.txs = new Map(); this.coins = new Map(); this.time = NOW; }
   async tx(txid) { return this.txs.get(txid) || null; }
+  async spentFor() { return false; }
   async utxos(address) { return this.coins.get(address) || []; }
   async tip() { return { height: 1000, time: this.time, mediantime: this.time - 3600 }; }
   async spends() { return { unspent: true, candidates: [] }; }
